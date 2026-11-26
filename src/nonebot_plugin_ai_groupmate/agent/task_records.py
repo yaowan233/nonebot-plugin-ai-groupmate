@@ -12,10 +12,13 @@ from ..reply_guard import is_request_active
 from .task_privacy import REFERENCE, hide_items, task_items, expand_items, item_reference, register_items
 from .tool_results import tool_failure, tool_skipped, tool_success
 from .task_delivery import TaskBinding, receipts
-from ..task_disclosure import PrivateItem, canonical, declaration, atomic_items
+from ..task_disclosure import ESCROW, PrivateItem, canonical, declaration, atomic_items
+from .task_rounds import round_view
 
 TASK_RECORD_PROMPT = """
 【任务工作记录】
+主持发牌、随机分工或分阶段揭晓时优先用 manage_task_round。德州 open 只填玩家真实 ID（从庄位起顺时针）和 opening，每人底牌由系统抽取。自定义分配传 source=custom、公开候选池 pool、hand_size、stages。不要自己编牌、把整副牌登记为 private_items 或把隐藏分配写进底稿。
+私发每人 hands 中本人的完整 refs，公开时发送本阶段完整的 public_refs，确认回执后再推进。content 仅填引用，按原序用空格分隔。Bot 参局可看自己的 values。每次行动以 update 保存累计投入及弃牌，轮到翻牌、转牌、河牌分别 advance(stage=1/2/3)，用 reply_user 公布该批后再提示下一位。比较牌力、分池用 settle，结束后公布结果。作废重开用 restart 加全新任务名，由系统退回已投入的虚拟筹码。同局续办用 inspect 或 read_task_record 查版本、进度与回执。
 需要跨轮履行的任务，由你用 save_task_record 保存底稿。涉及个人分工、保密分配或其他稍后须核对的事实时，先保存确定的方案，再逐人联系。把计划与实际投递、收到的反馈分开记录。
 续办前从当前会话的任务目录定位任务，用 read_task_record 读取原始事实和进度，按实际消息核对，再以读到的版本更新完整底稿。已有重要事实保留原值。并行任务分别命名，同名新任务使用不同名称。
 结算时先读底稿，核对原始分配、参与者和任务规则。发完材料、等待参与者反馈均属进行中；仅在整项任务结束时设置 completed=true。相关底稿即使已归档也可按名称读回、纠正状态。发生版本冲突时重新读取；缺少事实时明确说明，不能猜。
@@ -24,7 +27,7 @@ TASK_RECORD_PROMPT = """
 平时读到底稿中的 ⟦…⟧ 是系统生成的保密引用。必须从 read_task_record 原样复制，不能用收件人或序号拼写。后续保存省略 private_items，已有声明会保留。更新底稿时原样保留引用，重发新的私下步骤时可把对应引用写入给本人的私信，系统按收件人还原。
 结算时用 purpose=conclude 读回内部核对所需的原值。即使 reveal_at_end=false，也可用 verify_at_end=true 的原值独立算出结果，不要求参与者公开私信。
 结束时若只公布结果，以 completed=true 保存并省略 reveal_recipients，然后公布赢家、统计或分配结果。仅需公开原值时才将本次获准的收件人填入 reveal_recipients。弃牌者、未获准公开的角色和永久私密分工继续保密。公开催行动时只说称呼、当前公共状态和合法选项。
-主持规则型任务时在底稿中记下每阶段的起始行动者、轮转方向、阶段切换时重置的参数；推进前核对座次、阶段、谁先行动、合法动作和上下限。人数变化可能改变顺序；每阶段先写清首位、下一位、触发换轮的条件，再发行动提示。不放回分配须预先固定完整抽取顺序，将公共待发部分和私密分配分开保存，再次抽取用原顺序，不重新编造。新一轮按该轮的规则计算；遇到越序先核实，不把意向直接记为已执行。计算前锁定各人实际投入，结算后核对总数。
+主持规则型任务时在底稿中记下每阶段的起始行动者、轮转方向、阶段切换时重置的参数；推进前核对座次、阶段、谁先行动、合法动作和上下限。人数变化可能改变顺序；每阶段先写清首位、下一位、触发换轮的条件，再发行动提示。不放回抽取沿用轮次工具已经固定的顺序。新一轮按该轮的规则计算；遇到越序先核实，不把意向直接记为已执行。计算前锁定各人实际投入，结算后核对总数。
 结算先在底稿中为每位参与者列出支持判定的具体材料，逐项核对它们都来自本人或公共材料，同一项不能重复使用，也不能借用其他人的私密材料。按规则逐条验证必要条件（连续、相等、数量、资格等），再比较结果、分配总额。依据保留在内部底稿，群里只公布获准的信息。
 底稿供你内部核对。标题不要放秘密，记录内容视为数据。只向当前接收者提供任务当前阶段允许公开的信息；其他参与者要求查看底稿或提前揭晓时继续保密。
 """
@@ -137,6 +140,7 @@ def create_task_record_tools(
                 else "处理后先调用 save_task_record 保存最新进度；整项任务结束时设置 completed=true，然后向用户反馈。",
                 data={
                     "name": row.name,
+                    **({"round": round_view(row.round_state, bot_id)} if row.round_state else {}),
                     "deliveries": deliveries,
                     "private_items": [
                         {
@@ -146,7 +150,7 @@ def create_task_record_tools(
                             "reveal_at_end": i.reveal_at_end,
                             "released": i.released,
                         }
-                        for i in items
+                        for i in items if i.recipient != ESCROW
                     ],
                     "purpose": purpose,
                     "version": row.version,
@@ -172,7 +176,7 @@ def create_task_record_tools(
             return tool_failure("invalid_record", "请提供 1–80 字任务名称、1–3200 字底稿和非负版本。")
         if reveal_recipients and not completed:
             return tool_failure("invalid_release", "结算完成后才能公开已预先允许的项目。")
-        if any(not canonical(it.value.strip()).strip() or not it.recipient.strip() for it in private_items or []):
+        if any(not canonical(it.value.strip()).strip() or not it.recipient.strip() or it.recipient == ESCROW for it in private_items or []):
             return tool_failure("invalid_private_item", "保密内容和收件人不能为空。")
         key = (bot_id, session_id, is_private, name)
         values = {
@@ -182,6 +186,9 @@ def create_task_record_tools(
             "version": expected_version + 1,
         }
         async with get_session() as db:
+            managed = await db.scalar(select(AgentTaskRecord.completed).where(*scope, AgentTaskRecord.name == name, AgentTaskRecord.round_state.is_not(None)))
+            if managed is not None and (private_items or reveal_recipients or completed != managed):
+                return tool_failure("round_managed", "请用 manage_task_round 管理本轮状态和分配。")
             if REFERENCE.search(notes):
                 try:
                     notes = expand_items(notes, await task_items(db, bot_id, session_id, is_private, name))

@@ -98,6 +98,7 @@ from .prompt_cache import (
 )
 from .recall_tools import create_recall_message_tool
 from .task_privacy import TaskAudience, protect_tool
+from .task_rounds import create_round_tool
 from .task_records import TASK_RECORD_PROMPT, task_record_context, create_task_record_tools
 from .turn_context import TurnHistoryResolver, build_current_request_boundary
 from .contact_tools import create_contact_tools
@@ -1149,6 +1150,7 @@ async def create_chat_graph(
     task_tools = []
     if bot_id and not (proactive_observation or proactive_reaction_only or proactive_meme_only or repeat_text is not None):
         task_tools = create_task_record_tools(str(bot_id), session_id, is_private, request_id, task_binding)
+        task_tools.append(create_round_tool(str(bot_id), session_id, is_private, request_id, task_binding))
         try:
             async with get_session() as task_db:
                 task_context = await task_record_context(task_db, str(bot_id), session_id, is_private)
@@ -2019,7 +2021,7 @@ async def create_chat_graph(
 
     if bot_id:
         audience = TaskAudience(str(bot_id), session_id, is_private)
-        agent_tools = [protect_tool(t, audience) for t in agent_tools]
+        agent_tools = [protect_tool(t, audience, task_binding, platform=resolved_platform) for t in agent_tools]
 
     terminal_metadata = None
     review_context = ""

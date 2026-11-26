@@ -141,6 +141,32 @@ async def receipts(db, bot_id, origin, private, name):
     return results
 
 
+async def locked_task_record(db, bot_id, origin, private, name):
+    # SQLite ignores SELECT FOR UPDATE. Both supported backends serialize this no-op write.
+    await db.execute(
+        update(AgentTaskRecord)
+        .where(
+            AgentTaskRecord.bot_id == bot_id,
+            AgentTaskRecord.session_id == origin,
+            AgentTaskRecord.is_private == private,
+            AgentTaskRecord.name == name,
+        )
+        .values(version=AgentTaskRecord.version)
+    )
+    return await db.get(AgentTaskRecord, (bot_id, origin, private, name), populate_existing=True)
+
+
+async def _check_open_delivery(db, bot_id, origin, private, name, material_step):
+    row = await locked_task_record(db, bot_id, origin, private, name)
+    if not row:
+        return tool_failure("missing_task", "请先读取或创建本会话的对应任务。")
+    if row.round_state and row.round_state["status"] == "void":
+        return tool_failure("round_closed", "该轮已作废，请读回最新轮次。")
+    if material_step and (not row.round_state or row.round_state["status"] not in {"active", "showdown"}):
+        return tool_failure("round_closed", "该轮已结束，请读回最新轮次。")
+    return None
+
+
 async def reserve(
     bot_id,
     origin,
@@ -156,13 +182,16 @@ async def reserve(
     platform="unknown",
     kind="private",
     sender_bot_id=None,
+    material_step="",
 ):
     """Commit the claim before transport I/O. A crash leaves delivery unknown."""
     scope = (*_scope(bot_id, origin, private), TaskDelivery.destination_kind == kind)
     async with get_session() as db:
-        if name and not await db.get(AgentTaskRecord, (bot_id, origin, private, name)):
-            return None, tool_failure("missing_task", "请先读取或创建本会话的对应任务。")
-        if not name:
+        if name:
+            blocked = await _check_open_delivery(db, bot_id, origin, private, name, material_step)
+            if blocked:
+                return None, blocked
+        else:
             prior = await db.scalar(
                 select(TaskDelivery.id)
                 .where(*scope, TaskDelivery.recipient == recipient, TaskDelivery.state == "unknown")
@@ -203,10 +232,12 @@ async def reserve(
                     "invalid_predecessor", "后续联络必须引用同一任务、同一收件人已确认送达的前一条回执。"
                 )
         step = ["task", name, after] if name else ["message", request_id or uuid4().hex, content]
+        if material_step:
+            step = ["allocation", name, material_step]
         if kind != "private":
             step = [kind, step]
         key = hashlib.sha256(json.dumps([bot_id, origin, private, recipient, step]).encode()).hexdigest()
-        if name and kind == "private":
+        if name and kind == "private" and not material_step:
             await register_items(db, bot_id, origin, private, name, labeled_items(recipient, content))
         attempt = await new_attempt(db, recipient, kind, platform, content)
         db.add(
@@ -233,6 +264,10 @@ async def reserve(
             if row is None:
                 raise
             if row.state == "rejected" and row.sender_bot_id == (sender_bot_id or bot_id):
+                if name:
+                    blocked = await _check_open_delivery(db, bot_id, origin, private, name, material_step)
+                    if blocked:
+                        return None, blocked
                 retry = Attempt(row.id, uuid4().hex)
                 claimed = await start_attempt(db, retry.id, send_token=retry.token, now=utcnow(), retry_rejected=True)
                 if claimed:

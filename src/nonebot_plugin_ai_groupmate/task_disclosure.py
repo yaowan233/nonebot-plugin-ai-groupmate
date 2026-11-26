@@ -8,6 +8,10 @@ import unicodedata
 from pydantic import Field, BaseModel
 
 
+ROUND_REF = re.compile(r"⟦r:[0-9a-f]{32}⟧")
+ESCROW = "@system:round-material"
+
+
 class PrivateItem(BaseModel):
     recipient: str = Field(min_length=1, max_length=255, description="可接收此秘密的用户 ID")
     value: str = Field(min_length=1, max_length=200, description="需要保护的具体词、短语或单张牌")

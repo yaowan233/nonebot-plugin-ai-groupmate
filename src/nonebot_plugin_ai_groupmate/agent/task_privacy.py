@@ -1,7 +1,7 @@
 import re
 from functools import wraps
 
-from sqlalchemy import or_, and_, select
+from sqlalchemy import or_, and_, null, select
 from nonebot.log import logger
 from sqlalchemy.exc import IntegrityError
 from nonebot_plugin_orm import get_session
@@ -9,7 +9,9 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ..model import TaskDelivery, AgentTaskRecord, TaskPrivateItem
-from .tool_results import tool_failure
+from .tool_results import parse_tool_result, tool_failure
+from ..message_metadata import is_reliable_platform_id
+from ..task_disclosure import ROUND_REF, ESCROW
 from ..task_disclosure import matches, canonical, declaration, card_pattern
 
 
@@ -95,7 +97,7 @@ class TaskAudience:
         self.session_id = session_id
         self.is_private = is_private
 
-    async def check(self, content, destination, private):
+    async def check(self, content, destination, private, *, material_pool=None):
         text = canonical(content)
         if REFERENCE.search(text):
             return tool_failure(
@@ -121,7 +123,7 @@ class TaskAudience:
             ).exists()
             scope = or_(scope, routed)
         query = (
-            select(item, AgentTaskRecord.completed)
+            select(item, AgentTaskRecord.completed, AgentTaskRecord.round_state["pool_id"].as_string() if material_pool else null())
             .outerjoin(
                 AgentTaskRecord,
                 and_(
@@ -146,11 +148,15 @@ class TaskAudience:
             )
 
         permissions = {}
-        for rule, completed in rows:
+        for rule, completed, pool_id in rows:
+            # Exempt only scoped allocations drawn from the very same public candidate pool.
+            if (material_pool and rule.recipient == ESCROW and pool_id == material_pool
+                    and (rule.bot_id, rule.origin, rule.private_origin) == (self.bot_id, self.session_id, self.is_private)):
+                continue
             if not matches(rule.value, text):
                 continue
             key = (rule.bot_id, rule.origin, rule.private_origin, rule.task_name, rule.value)
-            allowed = (private and destination == rule.recipient) or (
+            allowed = (private and destination == rule.recipient and rule.recipient != ESCROW) or (
                 completed
                 and rule.released
                 and rule.reveal_at_end
@@ -179,7 +185,7 @@ def _strings(value):
             yield from _strings(element)
 
 
-def protect_tool(tool, audience):
+def protect_tool(tool, audience, binding=None, *, platform="unknown"):
     """Guard the executable tool, including direct-text and budget fallback invocations."""
     name = tool.name
     if name == "send_private_message":  # Its factory checks the resolved member ID.
@@ -209,6 +215,19 @@ def protect_tool(tool, audience):
             destination, private = kwargs.get("group_id", kwargs.get("target_group_id", "")), False
         elif name == "request_friend":
             destination, private = kwargs.get("target_user_id", ""), True
+        material = kwargs.get("content", "") if name == "reply_user" else ""
+        is_board = bool(binding and binding.name and ROUND_REF.search(material))
+        if is_board:
+            from .task_rounds import render_material
+            from .task_delivery import reserve, set_delivery_state
+            round_name = binding.name
+            try:
+                rendered = await render_material(audience.bot_id, destination, private, round_name, material)
+            except ValueError as error:
+                return tool_failure("task_content_private", str(error), retryable=True, delivery_state="not_attempted")
+            if kwargs.get("meme_intent") or kwargs.get("meme_only"):
+                return tool_failure("invalid_material_message", "公开材料请直接发送文字。", retryable=True, delivery_state="not_attempted")
+            kwargs = {**kwargs, "content": ""}
         pieces = list(_strings(args))
         pieces.extend(_strings({k: v for k, v in kwargs.items() if k != "runtime"}))
         # Ordered text segments may together spell a protected value.
@@ -218,6 +237,23 @@ def protect_tool(tool, audience):
         blocked = await audience.check("\n".join(pieces), destination, private)
         if blocked:
             return blocked
+        if is_board:
+            ticket, blocked = await reserve(audience.bot_id, destination, private, round_name, destination,
+                "", None, "", False, rendered, kind="board", material_step=" ".join(material.split()), platform=platform)
+            if blocked:
+                return blocked
+            kwargs["content"] = rendered
+            reply = await original(*args, **kwargs)
+            outcome = parse_tool_result(reply) or {}
+            message_id = (outcome.get("data") or {}).get("message_id")
+            if outcome.get("ok") and message_id is not None and is_reliable_platform_id(str(message_id)):
+                await set_delivery_state(ticket, "sent", str(message_id))
+            elif outcome.get("delivery_state") == "not_attempted":
+                await set_delivery_state(ticket, "rejected")
+            else:
+                await set_delivery_state(ticket, "delivery_unknown")
+                return tool_failure("send_unconfirmed", "公共材料的发送回执不明，请核实后再推进。", delivery_state="unknown")
+            return reply
         return await original(*args, **kwargs)
 
     return tool.model_copy(update={"coroutine": checked})

@@ -94,6 +94,7 @@ class AgentTaskRecord(NulSafeModel):
     is_private: Mapped[bool] = mapped_column(Boolean, primary_key=True)
     name: Mapped[str] = mapped_column(String(80), primary_key=True)
     notes: Mapped[str] = mapped_column(Text)
+    round_state: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     version: Mapped[int] = mapped_column(Integer)
     completed: Mapped[bool] = mapped_column(Boolean)
     updated_at: Mapped[datetime]

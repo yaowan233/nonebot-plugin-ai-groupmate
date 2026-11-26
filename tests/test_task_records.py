@@ -117,6 +117,8 @@ def test_task_record_migration(delivery_table):
         expected = set(table.columns.keys())
         if delivery_table:  # Schema before the shared-journal migration.
             expected = expected - {"destination_kind", "relay_id", "sender_bot_id"} | {"state", "message_id"}
+        else:
+            expected.remove("round_state")
         assert {c["name"] for c in schema.get_columns(table.name)} == expected
         assert schema.get_pk_constraint(table.name)["constrained_columns"] == table.primary_key.columns.keys()
         assert {i["name"] for i in schema.get_indexes(table.name)} == {i.name for i in table.indexes}

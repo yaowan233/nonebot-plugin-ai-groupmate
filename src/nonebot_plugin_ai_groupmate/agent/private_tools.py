@@ -14,6 +14,8 @@ from ..model import ChatHistory
 from .delivery import OutboundIdentity, finalize_delivery
 from ..reply_guard import is_request_active
 from .task_privacy import REFERENCE, TaskAudience, task_items, expand_items
+from ..task_disclosure import ROUND_REF
+from .task_rounds import render_material
 from .tool_results import tool_failure, tool_skipped, tool_success
 from .contact_tools import receipt_message_id, shared_group_members
 from .task_delivery import TaskBinding, reserve, set_delivery_state
@@ -156,7 +158,13 @@ def create_private_message_tool(
         if is_private and target_id == requester:
             return tool_skipped("current_chat", "请使用 reply_user 回复当前私聊。")
         name = task_name.strip() or (binding.name if binding and not standalone else "")
-        if REFERENCE.search(content):
+        material = bool(ROUND_REF.search(content))
+        if material:
+            try:
+                content = await render_material(str(bot_id), session_id, is_private, name, content, target_id)
+            except ValueError as error:
+                return tool_failure("invalid_private_reference", str(error), retryable=True, delivery_state="not_attempted")
+        elif REFERENCE.search(content):
             async with get_session() as db:
                 items = await task_items(db, str(bot_id), session_id, is_private, name)
             try:
@@ -164,7 +172,7 @@ def create_private_message_tool(
             except ValueError as error:
                 return tool_failure("invalid_private_reference", str(error), retryable=True, delivery_state="not_attempted")
         if bot_id:
-            blocked = await TaskAudience(str(bot_id), session_id, is_private).check(content, target_id, True)
+            blocked = await TaskAudience(str(bot_id), session_id, is_private).check(reply_topic if material else content, target_id, True)
             if blocked:
                 return blocked
         # Preserve the return route in the recipient's conversation.
@@ -238,6 +246,7 @@ def create_private_message_tool(
                     content,
                     platform=platform,
                     sender_bot_id=sender_id,
+                    material_step="hand" if material else "",
                 )
                 if blocked:
                     return blocked

@@ -28,6 +28,7 @@ from .tool_results import (
     tool_result_status,
 )
 from ..message_trace import trace_id
+from ..task_disclosure import ROUND_REF
 
 MAX_REPLY_COUNT = 5
 MAX_TOOL_COUNT = 30
@@ -54,7 +55,7 @@ BUDGET_FINALIZATION_FALLBACK = (
 )
 TOOL_MARKUP_FALLBACK = "本轮未能完成操作，请让我继续处理。"
 SIDE_EFFECT_TOOL_NAMES = frozenset({
-    "save_task_record", "send_group_message", "request_friend",
+    "save_task_record", "manage_task_round", "send_group_message", "request_friend",
     "request_cross_group_coordination",
     "add_message_reaction",
     "cancel_scheduled_task",
@@ -1124,6 +1125,8 @@ def _track_task_update(pending: dict[str, str], result: dict[str, Any]) -> None:
     name = data.get("name")
     if not name or not result.get("ok"):
         return
+    if data.get("replaced_task") and result["reason_code"] == "task_saved":
+        pending.pop(data["replaced_task"], None)
     if result["reason_code"] == "task_read":
         if data["purpose"] == "inspect":
             pending.pop(name, None)
@@ -1336,7 +1339,7 @@ def _make_tool_node(
                     results.append(ToolMessage(content=tool_skipped("task_save_pending", task_reminder), tool_call_id=tool_call_id))
                     continue
 
-            if needs_distribution_record and name == "send_private_message" and not any(
+            if needs_distribution_record and name == "send_private_message" and not ROUND_REF.search(str(args.get("content", ""))) and not any(
                 key.startswith("save_task_record:") for key in completed_side_effect_keys
             ):
                 deferred_private_send = True
@@ -1520,7 +1523,7 @@ def _make_tool_node(
                 continue
 
             effect_key: str | None = None
-            if name in SIDE_EFFECT_TOOL_NAMES:
+            if name in SIDE_EFFECT_TOOL_NAMES and not (name == "manage_task_round" and args.get("action") == "inspect"):
                 effect_key = _side_effect_key(name, args)
                 if effect_key in completed_side_effect_keys:
                     side_effect_duplicate_count += 1
@@ -1673,7 +1676,7 @@ def _make_tool_node(
                 tool_content, extra_content = _normalize_tool_result(result)
                 tool_status = _tool_result_status(tool_content)
                 parsed_tool_result = parse_tool_result(tool_content)
-                if parsed_tool_result and name in {"read_task_record", "save_task_record"}:
+                if parsed_tool_result and name in {"read_task_record", "save_task_record", "manage_task_round"}:
                     _track_task_update(pending_task_updates, parsed_tool_result)
                 provider_reported_timeout = (
                     name.startswith("search_")
