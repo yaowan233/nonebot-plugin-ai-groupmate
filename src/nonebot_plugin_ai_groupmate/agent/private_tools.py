@@ -1,8 +1,10 @@
 from typing import Any
 
+from nonebot import get_bots
 from sqlalchemy import Select
 from nonebot.log import logger
 from langchain.tools import tool
+from nonebot.adapters import Bot
 from nonebot.exception import ActionFailed
 from nonebot_plugin_orm import get_session
 from nonebot_plugin_uninfo import SceneType, QryItrface
@@ -16,6 +18,7 @@ from .tool_results import tool_failure, tool_skipped, tool_success
 from .contact_tools import receipt_message_id, shared_group_members
 from .task_delivery import TaskBinding, reserve, set_delivery_state
 from ..runtime_config import get_runtime_config
+from .private_routing import private_sender, send_account_text
 from ..message_rollout import message_pilot_enabled
 from ..message_metadata import is_reliable_platform_id
 
@@ -28,6 +31,7 @@ def create_private_message_tool(
     *,
     bot_id: str | None,
     bot_name: str,
+    bot: Bot | None = None,
     group_members: list[Any] | None = None,
     is_private: bool = False,
     requester: str | None = None,
@@ -104,6 +108,7 @@ def create_private_message_tool(
         给当前群或指定共同群的成员发送私聊消息。
 
         适用于私下询问、个人分工、收集反馈和传递私密信息。代为询问时在正文中说明反馈去向。
+        QQ 私聊自动按好友关系和任务回执绑定发送账号。需要加好友时转告工具给出的 QQ 号，回执不明时勿重发。
         不要群发，不要骚扰，不要绕过用户明确拒绝。
 
         Args:
@@ -203,6 +208,22 @@ def create_private_message_tool(
             await db_session.commit()
             if request_id is not None and not await is_request_active(session_id, request_id):
                 return tool_skipped("request_expired", "请求已结束。", delivery_state="not_attempted")
+            sender = None
+            sender_id = bot_id
+            host = bot or get_bots().get(str(bot_id))
+            if platform == "OneBot V11" or (host is not None and host.adapter.get_name() == "OneBot V11"):
+                if host is None or str(host.self_id) != str(bot_id):
+                    return tool_failure("friend_route_unavailable", "主持账号暂时不可用。", retryable=True, delivery_state="not_attempted")
+                try:
+                    sender, blocked = await private_sender(host, session_id, is_private, name, target_id)
+                except Exception as error:
+                    logger.warning(f"读取私聊账号失败 error_type={type(error).__name__}")
+                    return tool_failure("friend_route_unavailable", "暂时无法核对私聊账号，请稍后重试。", retryable=True, delivery_state="not_attempted")
+                if blocked:
+                    return blocked
+                sender_id = str(sender.self_id)
+                if request_id is not None and not await is_request_active(session_id, request_id):
+                    return tool_skipped("request_expired", "请求已结束。", delivery_state="not_attempted")
             if bot_id:
                 ticket, blocked = await reserve(
                     bot_id,
@@ -216,11 +237,15 @@ def create_private_message_tool(
                     standalone,
                     content,
                     platform=platform,
+                    sender_bot_id=sender_id,
                 )
                 if blocked:
                     return blocked
-            target = Target(id=target_id, private=True, self_id=bot_id)
-            result = await UniMessage.text(content).send(target=target)
+            if sender is not None:
+                result = await send_account_text(sender, target_id, content, private=True)
+            else:
+                target = Target(id=target_id, private=True, self_id=bot_id)
+                result = await UniMessage.text(content).send(target=target)
             msg_id = receipt_message_id(result.msg_ids)
             if ticket:
                 if not is_reliable_platform_id(msg_id):
@@ -251,7 +276,7 @@ def create_private_message_tool(
                 target_id,
                 result,
                 record=record,
-                outbound_identity=OutboundIdentity(platform, "private", bot_id or bot_name, bot_name),
+                outbound_identity=OutboundIdentity(platform, "private", sender_id or bot_name, bot_name),
                 outbound_message=UniMessage.text(content),
                 recovery_enabled=message_pilot_enabled(get_runtime_config(), target_id, is_private=True),
             )
@@ -261,6 +286,7 @@ def create_private_message_tool(
                 receipt.note or f"已主动私聊用户 {target_id}。",
                 data={
                     "target_user_id": target_id,
+                    "sender_bot_id": sender_id,
                     "message_id": msg_id,
                     "history_saved": receipt.history_saved,
                     "delivery_id": ticket.id if ticket else None,

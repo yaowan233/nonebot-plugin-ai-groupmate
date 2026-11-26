@@ -8,7 +8,7 @@ from nonebot_plugin_orm import get_session
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from ..model import AgentTaskRecord, TaskPrivateItem
+from ..model import TaskDelivery, AgentTaskRecord, TaskPrivateItem
 from .tool_results import tool_failure
 from ..task_disclosure import matches, canonical, declaration, card_pattern
 
@@ -110,6 +110,16 @@ class TaskAudience:
         scope = and_(item.origin == self.session_id, item.private_origin == self.is_private)
         if self.is_private:
             scope = or_(scope, item.recipient == self.session_id)
+        scope = and_(item.bot_id == self.bot_id, scope)
+        if self.is_private:
+            # Replies on a sibling account inherit the original task's disclosure rules.
+            routed = select(TaskDelivery.id).where(
+                TaskDelivery.sender_bot_id == self.bot_id, TaskDelivery.recipient == self.session_id,
+                TaskDelivery.destination_kind == "private", TaskDelivery.bot_id == item.bot_id,
+                TaskDelivery.origin == item.origin, TaskDelivery.private_origin == item.private_origin,
+                TaskDelivery.task_name == item.task_name,
+            ).exists()
+            scope = or_(scope, routed)
         query = (
             select(item, AgentTaskRecord.completed)
             .outerjoin(
@@ -121,7 +131,7 @@ class TaskAudience:
                     AgentTaskRecord.name == item.task_name,
                 ),
             )
-            .where(item.bot_id == self.bot_id, scope)
+            .where(scope)
         )
         try:
             async with get_session() as db:
@@ -139,7 +149,7 @@ class TaskAudience:
         for rule, completed in rows:
             if not matches(rule.value, text):
                 continue
-            key = (rule.origin, rule.private_origin, rule.task_name, rule.value)
+            key = (rule.bot_id, rule.origin, rule.private_origin, rule.task_name, rule.value)
             allowed = (private and destination == rule.recipient) or (
                 completed
                 and rule.released

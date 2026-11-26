@@ -85,6 +85,7 @@ def _receipt(row):
         "delivery_id": row.id,
         "recipient": row.recipient,
         "destination_kind": row.destination_kind,
+        "sender_bot_id": row.sender_bot_id,
         "state": row.state,
         "message_id": row.message_id,
         "reply_state": row.reply_state,
@@ -154,6 +155,7 @@ async def reserve(
     *,
     platform="unknown",
     kind="private",
+    sender_bot_id=None,
 ):
     """Commit the claim before transport I/O. A crash leaves delivery unknown."""
     scope = (*_scope(bot_id, origin, private), TaskDelivery.destination_kind == kind)
@@ -212,6 +214,7 @@ async def reserve(
                 id=attempt.id,
                 operation_key=key,
                 bot_id=bot_id,
+                sender_bot_id=sender_bot_id or bot_id,
                 origin=origin,
                 private_origin=private,
                 task_name=name,
@@ -229,7 +232,7 @@ async def reserve(
             row = await db.scalar(select(TaskDelivery).where(TaskDelivery.operation_key == key))
             if row is None:
                 raise
-            if row.state == "rejected":
+            if row.state == "rejected" and row.sender_bot_id == (sender_bot_id or bot_id):
                 retry = Attempt(row.id, uuid4().hex)
                 claimed = await start_attempt(db, retry.id, send_token=retry.token, now=utcnow(), retry_rejected=True)
                 if claimed:
@@ -261,7 +264,7 @@ async def _pending(db, bot_id, user_id):
             await db.scalars(
                 select(TaskDelivery)
                 .where(
-                    TaskDelivery.bot_id == bot_id,
+                    TaskDelivery.sender_bot_id == bot_id,
                     TaskDelivery.recipient == user_id,
                     TaskDelivery.private_origin.is_(False),
                     TaskDelivery.destination_kind == "private",
@@ -297,7 +300,7 @@ async def _closed_quote(db, bot_id, user_id, quoted, rows):
     return await db.scalar(
         select(TaskDelivery.id)
         .where(
-            TaskDelivery.bot_id == bot_id,
+            TaskDelivery.sender_bot_id == bot_id,
             TaskDelivery.recipient == user_id,
             TaskDelivery.private_origin.is_(False),
             TaskDelivery.destination_kind == "private",
@@ -334,13 +337,13 @@ def _select_reply(rows, text, quoted):
 
 
 async def claim_reply(
-    bot_id, recipient, group, text, quoted, event_id, feedback, explicit_destination=False, platform="unknown"
+    bot_id, recipient, group, text, quoted, event_id, feedback, explicit_destination=False, platform="unknown", verify_route=None
 ):
     async with get_session() as db:
         if event_id and await db.scalar(
             select(TaskDelivery.id)
             .where(
-                TaskDelivery.bot_id == bot_id,
+                TaskDelivery.sender_bot_id == bot_id,
                 TaskDelivery.recipient == recipient,
                 TaskDelivery.reply_event == event_id,
             )
@@ -353,7 +356,7 @@ async def claim_reply(
         if not any(r.origin == group for r in rows) and await db.scalar(
             select(TaskDelivery.id)
             .where(
-                TaskDelivery.bot_id == bot_id,
+                TaskDelivery.sender_bot_id == bot_id,
                 TaskDelivery.recipient == recipient,
                 TaskDelivery.origin == group,
                 TaskDelivery.reply_state == "relaying",
@@ -376,6 +379,8 @@ async def claim_reply(
             )
         row = matches[0]
         ticket = row.id
+        if verify_route is not None and (blocked := await verify_route(row.bot_id)):
+            return None, blocked
         try:
             attempt = await new_attempt(db, group, "group_feedback", platform, feedback)
             result = await db.execute(
@@ -392,7 +397,7 @@ async def claim_reply(
             if not event_id or not await db.scalar(
                 select(TaskDelivery.id)
                 .where(
-                    TaskDelivery.bot_id == bot_id,
+                    TaskDelivery.sender_bot_id == bot_id,
                     TaskDelivery.recipient == recipient,
                     TaskDelivery.reply_event == event_id,
                 )

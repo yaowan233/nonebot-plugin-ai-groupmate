@@ -783,7 +783,7 @@ def test_animation_migration_upgrades_both_existing_heads(groupmate_head):
         with Operations.context(context):
             context.run_migrations()
             context.run_migrations()
-        assert set(connection.execute(text("SELECT version_num FROM alembic_version")).scalars()) == {"491de30b85a1"}
+        assert set(connection.execute(text("SELECT version_num FROM alembic_version")).scalars()) == {"32bf7a51cdc3"}
         assert connection.execute(text("SELECT description, animation_version FROM nonebot_plugin_ai_groupmate_mediastorage")).one() == ("旧描述", 0)
     engine.dispose()
 

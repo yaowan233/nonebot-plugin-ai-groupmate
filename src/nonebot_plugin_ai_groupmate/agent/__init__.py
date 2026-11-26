@@ -1644,7 +1644,7 @@ async def create_chat_graph(
             session_id,
             request_id,
             interface,
-            bot_id=bot_id,
+            bot_id=bot_id, bot=bot,
             bot_name=plugin_config.bot_name,
             group_members=member_snapshot, platform=resolved_platform,
             is_private=is_private, requester=str(user_id), binding=task_binding,

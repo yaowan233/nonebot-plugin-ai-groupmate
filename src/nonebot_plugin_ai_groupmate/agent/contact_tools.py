@@ -3,11 +3,13 @@ from nonebot.adapters import Bot
 from nonebot.exception import ActionFailed, ApiNotAvailable
 from nonebot_plugin_uninfo import SceneType, QryItrface
 from nonebot_plugin_alconna import Target, UniMessage
+from nonebot_plugin_uninfo.params import get_interface
 
 from ..model import ChatHistory
 from ..reply_guard import is_request_active
 from .tool_results import tool_failure, tool_skipped, tool_success
 from .task_delivery import TaskBinding, reserve, claim_reply, finish_reply, set_delivery_state, release_rejected_reply
+from .private_routing import send_account_text, connected_accounts
 from ..message_metadata import is_reliable_platform_id
 
 
@@ -80,18 +82,28 @@ def create_contact_tools(
             return tool_failure("missing_arguments", "请提供目标群号和消息正文。")
         if not is_private and group_id == session_id:
             return tool_skipped("current_group", "当前群消息请用 reply_user。")
-        try:
-            members = await shared_group_members(interface, group_id, requester)
-        except Exception:
-            members = []
-        if not members:
-            return tool_failure("group_unavailable", "无法确认该群是共同群。", delivery_state="not_attempted")
         if result := await expired():
             return result
         origin = f"用户 {requester} 的私聊" if is_private else f"群 {session_id}"
         outgoing = f"【来自{origin}】\n{content}"
         ticket = None
         attempt = None
+        group_bot = bot
+
+        async def verify_route(owner_id):
+            nonlocal group_bot
+            group_interface = interface
+            try:
+                if owner_id != str(bot.self_id):
+                    group_bot = connected_accounts(bot).get(owner_id)
+                    group_interface = get_interface(group_bot) if group_bot else None
+                members = await shared_group_members(group_interface, group_id, requester) if group_interface else []
+            except Exception:
+                members = []
+            if not members:
+                return tool_failure("group_unavailable", "主持账号离线或无法确认该群是共同群。", retryable=True, delivery_state="not_attempted")
+            return await expired()
+
         if is_private:
             ticket, blocked = await claim_reply(
                 bot.self_id,
@@ -102,11 +114,14 @@ def create_contact_tools(
                 inbound_id,
                 content,
                 explicit_destination=group_id in named_destinations,
+                verify_route=verify_route,
                 platform=platform,
             )
             if blocked:
                 return blocked
         if not ticket:
+            if blocked := await verify_route(str(bot.self_id)):
+                return blocked
             attempt, blocked = await reserve(
                 str(bot.self_id),
                 session_id,
@@ -124,9 +139,12 @@ def create_contact_tools(
             if blocked:
                 return blocked
         try:
-            receipt = await UniMessage.text(outgoing).send(
-                target=Target(id=group_id, private=False, self_id=bot.self_id), bot=bot
-            )
+            if group_bot is not bot:
+                receipt = await send_account_text(group_bot, group_id, outgoing, private=False)
+            else:
+                receipt = await UniMessage.text(outgoing).send(
+                    target=Target(id=group_id, private=False, self_id=bot.self_id), bot=bot
+                )
         except (ActionFailed, ApiNotAvailable):
             if attempt:
                 await set_delivery_state(attempt, "rejected")

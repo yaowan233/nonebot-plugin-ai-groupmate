@@ -127,6 +127,7 @@ class TaskDelivery(NulSafeModel):
     id: Mapped[str] = mapped_column(String(32), ForeignKey("nonebot_plugin_ai_groupmate_brainaction.action_id", name="fk_task_delivery_action"), primary_key=True)
     operation_key: Mapped[str] = mapped_column(String(64), unique=True)
     bot_id: Mapped[str] = mapped_column(String(255))
+    sender_bot_id: Mapped[str] = mapped_column(String(255), default=lambda ctx: ctx.get_current_parameters()["bot_id"])
     origin: Mapped[str] = mapped_column(String(255))
     private_origin: Mapped[bool]
     task_name: Mapped[str] = mapped_column(String(80))
@@ -146,9 +147,9 @@ class TaskDelivery(NulSafeModel):
     created_at: Mapped[datetime] = mapped_column(default=datetime.now)
 
     __table_args__ = (
-        Index("ix_task_delivery_inbox", "bot_id", "recipient", "reply_state"),
+        Index("ix_task_delivery_inbox", "sender_bot_id", "recipient", "reply_state"),
         Index("ix_task_delivery_origin", "bot_id", "origin", "private_origin", "task_name"),
-        UniqueConstraint("bot_id", "recipient", "reply_event", name="uq_task_delivery_reply_event"),
+        UniqueConstraint("sender_bot_id", "recipient", "reply_event", name="uq_task_delivery_reply_event"),
     )
 
 
