@@ -97,6 +97,7 @@ from .prompt_cache import (
     should_use_explicit_prompt_cache,
 )
 from .recall_tools import create_recall_message_tool
+from .task_privacy import TaskAudience, protect_tool
 from .task_records import TASK_RECORD_PROMPT, task_record_context, create_task_record_tools
 from .turn_context import TurnHistoryResolver, build_current_request_boundary
 from .contact_tools import create_contact_tools
@@ -2015,6 +2016,10 @@ async def create_chat_graph(
             if agent_tool.name not in known_tool_names:
                 agent_tools.append(agent_tool)
                 known_tool_names.add(agent_tool.name)
+
+    if bot_id:
+        audience = TaskAudience(str(bot_id), session_id, is_private)
+        agent_tools = [protect_tool(t, audience) for t in agent_tools]
 
     terminal_metadata = None
     review_context = ""

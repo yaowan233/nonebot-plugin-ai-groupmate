@@ -103,6 +103,25 @@ class AgentTaskRecord(NulSafeModel):
     )
 
 
+class TaskPrivateItem(NulSafeModel):
+    """An immutable recipient and release policy for one protected task value."""
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    bot_id: Mapped[str] = mapped_column(String(255))
+    origin: Mapped[str] = mapped_column(String(255))
+    private_origin: Mapped[bool]
+    task_name: Mapped[str] = mapped_column(String(80))
+    recipient: Mapped[str] = mapped_column(String(255))
+    value: Mapped[str] = mapped_column(Text)
+    literal: Mapped[str] = mapped_column(Text)
+    reveal_at_end: Mapped[bool]
+    released: Mapped[bool] = mapped_column(Boolean, default=False)
+    __table_args__ = (
+        Index("ix_task_private_origin", "bot_id", "origin", "private_origin"),
+        Index("ix_task_private_recipient", "bot_id", "recipient"),
+    )
+
+
 class TaskDelivery(NulSafeModel):
     id: Mapped[str] = mapped_column(String(32), ForeignKey("nonebot_plugin_ai_groupmate_brainaction.action_id", name="fk_task_delivery_action"), primary_key=True)
     operation_key: Mapped[str] = mapped_column(String(64), unique=True)

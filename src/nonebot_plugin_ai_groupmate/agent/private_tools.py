@@ -4,12 +4,14 @@ from sqlalchemy import Select
 from nonebot.log import logger
 from langchain.tools import tool
 from nonebot.exception import ActionFailed
+from nonebot_plugin_orm import get_session
 from nonebot_plugin_uninfo import SceneType, QryItrface
 from nonebot_plugin_alconna import Target, UniMessage
 
 from ..model import ChatHistory
 from .delivery import OutboundIdentity, finalize_delivery
 from ..reply_guard import is_request_active
+from .task_privacy import REFERENCE, TaskAudience, task_items, expand_items
 from .tool_results import tool_failure, tool_skipped, tool_success
 from .contact_tools import receipt_message_id, shared_group_members
 from .task_delivery import TaskBinding, reserve, set_delivery_state
@@ -148,9 +150,20 @@ def create_private_message_tool(
 
         if is_private and target_id == requester:
             return tool_skipped("current_chat", "请使用 reply_user 回复当前私聊。")
+        name = task_name.strip() or (binding.name if binding and not standalone else "")
+        if REFERENCE.search(content):
+            async with get_session() as db:
+                items = await task_items(db, str(bot_id), session_id, is_private, name)
+            try:
+                content = expand_items(content, items, target_id)
+            except ValueError as error:
+                return tool_failure("invalid_private_reference", str(error), delivery_state="not_attempted")
+        if bot_id:
+            blocked = await TaskAudience(str(bot_id), session_id, is_private).check(content, target_id, True)
+            if blocked:
+                return blocked
         # Preserve the return route in the recipient's conversation.
         origin = f"共同群 {group_id} 的用户 {requester}" if is_private else f"群 {session_id}"
-        name = task_name.strip() or (binding.name if binding and not standalone else "")
         topic = reply_topic.strip()
         if binding and not name and topic and not is_private:
             return tool_failure(

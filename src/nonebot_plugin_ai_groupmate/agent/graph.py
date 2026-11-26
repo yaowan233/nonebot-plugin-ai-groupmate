@@ -1235,6 +1235,7 @@ def _make_tool_node(
             )
             task_reminder = _task_save_reminder(pending_task_updates)
             waiting_for_save = bool(task_reminder and not state.get("budget_finalization_attempted"))
+            retry_private_reply = False
             if waiting_for_save:
                 results.append(HumanMessage(content=task_reminder))
             elif required_action_pending:
@@ -1266,6 +1267,10 @@ def _make_tool_node(
                         logger.info(f"[AgentTrace] 工具 session={session_id} trace={trace_id(str(session_id), request_id)} "
                                     f"tool=reply_user duration_ms={(time.perf_counter() - started_at) * 1000:.0f} "
                                     f"status={status or 'unknown'} fallback=True")
+                        parsed = parse_tool_result(_normalize_tool_result(result)[0])
+                        if parsed and parsed.get("reason_code") == "task_content_private":
+                            retry_private_reply = True
+                            results.append(HumanMessage(content=parsed["message"]))
                         if status in {None, "succeeded"}:
                             reply_count += 1
                             await observe_terminal(None)
@@ -1281,7 +1286,7 @@ def _make_tool_node(
                 "reply_this_round": reply_this_round,
                 "reply_requires_continuation": reply_requires_continuation,
                 "reaction_this_round": reaction_this_round,
-                "called_finish": 0 if required_action_pending or waiting_for_save else 1,
+                "called_finish": 0 if required_action_pending or waiting_for_save or retry_private_reply else 1,
                 "tool_timeout_count": tool_timeout_count,
                 "tool_timeout_names": tool_timeout_names,
                 "tool_result_truncation_count": tool_result_truncation_count,

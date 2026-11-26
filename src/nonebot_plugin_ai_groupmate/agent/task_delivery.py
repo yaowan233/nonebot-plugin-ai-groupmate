@@ -10,8 +10,10 @@ from sqlalchemy.exc import IntegrityError
 from nonebot_plugin_orm import get_session
 
 from ..model import BrainTask, BrainWait, BrainAction, TaskDelivery, AgentTaskRecord
+from .task_privacy import register_items
 from .tool_results import tool_failure, tool_skipped
 from ..brain.actions import confirm, start_attempt
+from ..task_disclosure import labeled_items
 
 
 @dataclass
@@ -202,6 +204,8 @@ async def reserve(
         if kind != "private":
             step = [kind, step]
         key = hashlib.sha256(json.dumps([bot_id, origin, private, recipient, step]).encode()).hexdigest()
+        if name and kind == "private":
+            await register_items(db, bot_id, origin, private, name, labeled_items(recipient, content))
         attempt = await new_attempt(db, recipient, kind, platform, content)
         db.add(
             TaskDelivery(

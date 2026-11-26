@@ -78,13 +78,13 @@ async def test_two_workers_cannot_overwrite_each_other(tmp_path, monkeypatch):
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from nonebot_plugin_ai_groupmate.agent import task_records
-    from nonebot_plugin_ai_groupmate.model import BrainTask, BrainWait, BrainAction, TaskDelivery, AgentTaskRecord
+    from nonebot_plugin_ai_groupmate.model import BrainTask, BrainWait, BrainAction, TaskDelivery, AgentTaskRecord, TaskPrivateItem
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/tasks.sqlite")
     try:
         async with engine.begin() as conn:
             await conn.run_sync(AgentTaskRecord.__table__.create)
-            for table in (BrainTask, BrainWait, BrainAction, TaskDelivery):
+            for table in (BrainTask, BrainWait, BrainAction, TaskDelivery, TaskPrivateItem):
                 await conn.run_sync(table.__table__.create)
         monkeypatch.setattr(task_records, "get_session", async_sessionmaker(engine))
         read, save = tools_for("bot", "scene")

@@ -344,6 +344,28 @@ async def test_direct_text_fallback_logs_correlated_tool_stage(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_blocked_direct_text_can_be_rewritten_before_delivery():
+    from nonebot_plugin_ai_groupmate.agent.graph import build_chat_graph
+    from nonebot_plugin_ai_groupmate.agent.tool_results import tool_failure
+
+    delivered = []
+
+    @tool("reply_user")
+    async def reply_user(content: str, next_step: str = "end") -> str:
+        """Capture delivered public text."""
+        if "Qd" in content:
+            return tool_failure("task_content_private", "请只报告公开进度。", retryable=True, delivery_state="not_attempted")
+        delivered.append(content)
+        return "sent"
+
+    model = _ToolSpyModel([AIMessage(content="星禾，你手上有Qd。"), AIMessage(content="星禾，轮到你了。")])
+    graph = build_chat_graph(model, [reply_user], "system")
+    result = await graph.ainvoke(_state(AIMessage(content="轮到谁行动？")))
+    assert delivered == ["星禾，轮到你了。"]
+    assert result["reply_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_tool_limit_is_enforced_before_execution(monkeypatch):
     from nonebot_plugin_ai_groupmate.agent import graph as graph_module
 
