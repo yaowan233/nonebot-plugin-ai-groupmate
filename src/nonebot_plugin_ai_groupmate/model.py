@@ -104,7 +104,7 @@ class AgentTaskRecord(NulSafeModel):
 
 
 class TaskPrivateItem(NulSafeModel):
-    """An immutable recipient and release policy for one protected task value."""
+    """Recipient, internal verification and disclosure rules for one protected task value."""
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     bot_id: Mapped[str] = mapped_column(String(255))
@@ -114,6 +114,7 @@ class TaskPrivateItem(NulSafeModel):
     recipient: Mapped[str] = mapped_column(String(255))
     value: Mapped[str] = mapped_column(Text)
     literal: Mapped[str] = mapped_column(Text)
+    verify_at_end: Mapped[bool] = mapped_column(Boolean, default=False)
     reveal_at_end: Mapped[bool]
     released: Mapped[bool] = mapped_column(Boolean, default=False)
     __table_args__ = (

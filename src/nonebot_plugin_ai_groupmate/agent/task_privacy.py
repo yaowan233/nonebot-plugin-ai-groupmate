@@ -16,6 +16,7 @@ from ..task_disclosure import matches, canonical, declaration, card_pattern
 async def register_items(db, bot_id, origin, private, name, items):
     for item in items:
         values = declaration(bot_id, origin, private, name, item)
+        values["verify_at_end"] = item.verification_allowed
         dialect = db.get_bind().dialect.name
         insert = {"sqlite": sqlite_insert, "postgresql": pg_insert}.get(dialect)
         if insert:
@@ -31,7 +32,8 @@ async def register_items(db, bot_id, origin, private, name, items):
                     raise
 
 
-REFERENCE = re.compile(r"⟦([0-9a-f]{16})⟧")
+# Treat malformed and incomplete references as reserved syntax too. Only a stored key can resolve.
+REFERENCE = re.compile(r"⟦[^⟦⟧]*⟧|[⟦⟧]")
 
 
 async def task_items(db, bot, origin, private, name):
@@ -84,7 +86,7 @@ def expand_items(text, items, recipient=None):
     try:
         return REFERENCE.sub(lambda m: available[m[0]], text)
     except KeyError:
-        raise ValueError("保密引用与当前任务或收件人不符。") from None
+        raise ValueError("请用 read_task_record 读取本任务的真实引用，按原收件人重试；请勿自行编写引用。") from None
 
 
 class TaskAudience:
@@ -149,7 +151,7 @@ class TaskAudience:
         if False in permissions.values():
             return tool_failure(
                 "task_content_private",
-                "这条消息含有当前接收者不能查看的任务内容，尚未发送。重新组织回复，进行中只说公开进度、轮到谁和可选行动。如果已按原规则进入结算，先用 purpose=conclude 核对底稿，再以 completed=true 和获准的 reveal_recipients 保存后发送。",
+                "这条消息含有当前接收者不能查看的任务内容，尚未发送。重新组织回复，进行中只说公开进度、轮到谁和可选行动。结算时用 purpose=conclude 内部核对；只需公布结果时，以 completed=true 保存并省略 reveal_recipients，只发送结果。",
                 retryable=True,
                 delivery_state="not_attempted",
             )

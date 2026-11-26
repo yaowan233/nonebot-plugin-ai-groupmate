@@ -157,7 +157,7 @@ def create_private_message_tool(
             try:
                 content = expand_items(content, items, target_id)
             except ValueError as error:
-                return tool_failure("invalid_private_reference", str(error), delivery_state="not_attempted")
+                return tool_failure("invalid_private_reference", str(error), retryable=True, delivery_state="not_attempted")
         if bot_id:
             blocked = await TaskAudience(str(bot_id), session_id, is_private).check(content, target_id, True)
             if blocked:

@@ -11,7 +11,15 @@ from pydantic import Field, BaseModel
 class PrivateItem(BaseModel):
     recipient: str = Field(min_length=1, max_length=255, description="可接收此秘密的用户 ID")
     value: str = Field(min_length=1, max_length=200, description="需要保护的具体词、短语或单张牌")
+    verify_at_end: bool | None = Field(
+        default=None, description="主持人结算时需要用原值计算或核对就填 true。只作交付的口令填 false。"
+    )
     reveal_at_end: bool = Field(default=False, description="仅当任务原规则要求结算时在原群公开，才设为 true")
+
+    @property
+    def verification_allowed(self) -> bool:
+        # Preserve the settlement access of callers that only specify a release policy.
+        return self.reveal_at_end if self.verify_at_end is None else self.verify_at_end
 
 
 _RANK = r"(?:10|[2-9tjqka])"
@@ -51,14 +59,14 @@ def labeled_items(recipient: str, content: str):
     for label, raw in _LABEL.findall(content):
         if label in {"底牌", "手牌"}:
             for match in _CARD.finditer(canonical(raw)):
-                yield PrivateItem(recipient=recipient, value=match[0])
+                yield PrivateItem(recipient=recipient, value=match[0], verify_at_end=True)
         else:
             value = raw.strip(" ：:“”「」【】《》'\"*")
             identifier = re.match(r"([A-Za-z0-9][A-Za-z0-9_-]*)(?=[(（，,。；;！!\s]|$)", value)
             if identifier:
                 value = identifier[1]
             if 0 < len(value) <= 200:
-                yield PrivateItem(recipient=recipient, value=value)
+                yield PrivateItem(recipient=recipient, value=value, verify_at_end=label in {"卧底词", "平民词", "身份词"})
 
 
 def atomic_items(item: PrivateItem):
