@@ -17,6 +17,7 @@ from .task_rounds import round_view
 
 TASK_RECORD_PROMPT = """
 【任务工作记录】
+每个轮次只有一份同名底稿。manage_task_round(open) 已建立它。主持规则、待行动者、每街行动顺序等备注用该轮次的同名 save_task_record 更新；无需另建主持任务。账本、阶段和结算一律以 round 为准。
 主持发牌、随机分工或分阶段揭晓时优先用 manage_task_round。德州 open 只填玩家真实 ID（从庄位起顺时针）和 opening，每人底牌由系统抽取。自定义分配传 source=custom、公开候选池 pool、hand_size、stages。不要自己编牌、把整副牌登记为 private_items 或把隐藏分配写进底稿。
 私发每人 hands 中本人的完整 refs，公开时发送本阶段完整的 public_refs，确认回执后再推进。content 仅填引用，按原序用空格分隔。Bot 参局可看自己的 values。每次行动以 update 保存累计投入及弃牌，轮到翻牌、转牌、河牌分别 advance(stage=1/2/3)，用 reply_user 公布该批后再提示下一位。比较牌力、分池用 settle，结束后公布结果。作废重开用 restart 加全新任务名，由系统退回已投入的虚拟筹码。同局续办用 inspect 或 read_task_record 查版本、进度与回执。
 需要跨轮履行的任务，由你用 save_task_record 保存底稿。涉及个人分工、保密分配或其他稍后须核对的事实时，先保存确定的方案，再逐人联系。把计划与实际投递、收到的反馈分开记录。
@@ -135,7 +136,8 @@ def create_task_record_tools(
                     delivery["feedback"] = hide_items(delivery["feedback"], hidden)
             return tool_success(
                 "task_read",
-                "已读取任务底稿。"
+                "已读取轮次。请用 manage_task_round 推进或结算，同名底稿记录主持备注。"
+                if row.round_state else "已读取任务底稿。"
                 if purpose == "inspect"
                 else "处理后先调用 save_task_record 保存最新进度；整项任务结束时设置 completed=true，然后向用户反馈。",
                 data={

@@ -313,7 +313,7 @@ def create_round_tool(bot_id, origin, private, request_id, binding):
             data["replaced_task"] = replaced
         if action == "inspect":
             return tool_success("task_read", "已读取轮次。", data={**data, "purpose": "inspect"})
-        return tool_success("task_saved", "已保存轮次。", data=data)
+        return tool_success("task_saved", "已保存到同名底稿。主持备注可用该名称和版本更新。", data=data)
 
     @tool("manage_task_round")
     async def manage_task_round(
