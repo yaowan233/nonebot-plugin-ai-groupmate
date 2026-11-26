@@ -290,7 +290,7 @@ async def test_private_delivery_recovers_both_histories_without_resending(monkey
         snapshot = await db.scalar(Select(StructuredMessage).where(StructuredMessage.session_id == target))
         assert snapshot is not None
         assert snapshot.scope == "private"
-        assert snapshot.parts == [{"type": "text", "text": "私聊内容"}]
+        assert snapshot.parts == [{"type": "text", "text": f"【来自群 {group}】\n私聊内容"}]
     assert sender.await_count == 1
 
 

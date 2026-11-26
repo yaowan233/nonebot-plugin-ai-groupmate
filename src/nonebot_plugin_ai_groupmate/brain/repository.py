@@ -30,6 +30,9 @@ class TaskInput:
     request: str
     deadline: datetime
     transport_bot_id: str | None = None
+    submission_key: str | None = None
+    record_name: str | None = None
+    requested_target: str | None = None
 
 
 async def submit(db: AsyncSession, item: TaskInput, *, now: datetime) -> tuple[BrainTask, bool]:
@@ -39,13 +42,14 @@ async def submit(db: AsyncSession, item: TaskInput, *, now: datetime) -> tuple[B
         raise ValueError("Task deadline must be in the future")
     query = select(BrainTask).where(
         BrainTask.brain_id == item.brain_id, BrainTask.platform == item.platform,
-        BrainTask.source_scene == item.source_scene, BrainTask.source_message == item.source_message,
+        BrainTask.source_scene == item.source_scene, BrainTask.submission_key == (item.submission_key or item.source_message),
     )
     existing = await db.scalar(query)
     if existing is not None:
         return existing, False
     task = BrainTask(task_id=uuid4().hex, brain_id=item.brain_id, bot_id=item.transport_bot_id or item.brain_id, platform=item.platform,
-                     source_scene=item.source_scene, source_message=item.source_message, source_user=item.source_user,
+                     source_scene=item.source_scene, source_message=item.source_message, source_user=item.source_user, submission_key=item.submission_key or item.source_message,
+                     record_name=item.record_name, requested_target=item.requested_target,
                      request=item.request, status="queued", failure_reason=None, revision=0, deadline=item.deadline,
                      claim_token=None, lease_until=None, created_at=now, updated_at=now)
     dialect = db.get_bind().dialect.name
@@ -53,7 +57,7 @@ async def submit(db: AsyncSession, item: TaskInput, *, now: datetime) -> tuple[B
         insert = sqlite_insert if dialect == "sqlite" else postgres_insert
         values = {column.name: getattr(task, column.name) for column in BrainTask.__table__.columns}
         result = await db.execute(insert(BrainTask).values(**values).on_conflict_do_nothing(
-            index_elements=["brain_id", "platform", "source_scene", "source_message"],
+            index_elements=["brain_id", "platform", "source_scene", "submission_key"],
         ))
         saved = await db.scalar(query)
         if saved is None:

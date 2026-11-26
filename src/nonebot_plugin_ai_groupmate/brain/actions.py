@@ -15,6 +15,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..model import BrainTask, BrainAction
+from ..message_metadata import is_reliable_platform_id
 
 
 @dataclass(frozen=True)
@@ -76,14 +77,20 @@ async def claim_send(db: AsyncSession, action_id: str, *, task_token: str, send_
     ).values(revision=BrainTask.revision + 1, updated_at=now))
     if not cast(CursorResult, owner).rowcount:
         return False
+    return await start_attempt(db, action_id, send_token=send_token, now=now, lease_seconds=lease_seconds)
+
+
+async def start_attempt(db: AsyncSession, action_id: str, *, send_token: str, now: datetime,
+                        lease_seconds: int = 180, retry_rejected: bool = False) -> bool:
+    """Atomically claim one attempt after its owner has authorized the destination."""
     result = await db.execute(update(BrainAction).where(
-        BrainAction.action_id == action_id, BrainAction.status == "prepared",
+        BrainAction.action_id == action_id, BrainAction.status == ("rejected" if retry_rejected else "prepared"),
     ).values(status="sending", claim_token=send_token, lease_until=now + timedelta(seconds=lease_seconds), updated_at=now))
     return bool(cast(CursorResult, result).rowcount)
 
 
 async def confirm(db: AsyncSession, action_id: str, *, send_token: str, message_id: str, now: datetime) -> bool:
-    if not send_token or not message_id:
+    if not send_token or not is_reliable_platform_id(message_id):
         raise ValueError("Send token and platform receipt are required")
     # Even a cancelled task must record a confirmed send that already happened.
     result = await db.execute(update(BrainAction).where(

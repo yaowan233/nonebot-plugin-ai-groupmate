@@ -2558,3 +2558,60 @@ async def test_delivery_reply_guidance_only_follows_confirmed_current_file_deliv
     await module._make_agent_node(model, [], "system", {}, module.AgentRunLimits())(state)
     injected = any(DELIVERED_FILE_REPLY_RULE in str(message.content) for message in model.invoke_messages[0])
     assert injected is (outcome == "completed")
+
+
+@pytest.mark.asyncio
+async def test_task_conclusion_requires_committed_archive_before_reply():
+    from nonebot_plugin_ai_groupmate.agent import graph as module
+
+    pending = {}
+    def track(code, **data):
+        module._track_task_update(pending, {"ok": True, "reason_code": code, "data": data})
+
+    track("task_read", name="排班", completed=False, purpose="conclude")
+    state = _state(AIMessage(content="排班结束"))
+    state["pending_task_updates"] = pending
+    node = module._make_tool_node({}, [], {}, module.AgentRunLimits())
+    result = await node(state)
+    assert result["called_finish"] == 0
+    assert result["reply_count"] == 0
+    assert "排班" in result["messages"][0].content
+    for name, completed in [("其他任务", True), ("排班", False)]:
+        track("task_saved", name=name, completed=completed)
+        assert pending == {"排班": "conclude"}
+    track("task_saved", name="排班", completed=True)
+    assert not pending
+    track("task_read", name="排班", completed=False, purpose="inspect")
+    assert not pending
+
+
+@pytest.mark.asyncio
+async def test_personalized_distribution_waits_for_saved_record():
+    from nonebot_plugin_ai_groupmate.agent import graph as module
+    from nonebot_plugin_ai_groupmate.agent.tool_results import tool_success
+
+    delivered = []
+
+    @tool
+    async def send_private_message(target_user_id: str, content: str) -> str:
+        """Deliver a test message."""
+        delivered.append((target_user_id, content))
+        return tool_success("sent", "sent", delivery_state="completed")
+
+    @tool
+    async def save_task_record() -> str:
+        """Commit the allocation."""
+        return tool_success("task_saved", "saved")
+
+    tools = [send_private_message, save_task_record]
+    node = module._make_tool_node({t.name: t for t in tools}, tools, {}, module.AgentRunLimits())
+    sends = [{"name": "send_private_message", "args": {"target_user_id": str(i), "content": f"分工{i}"}, "id": f"dm{i}"} for i in range(2)]
+    result = await node(_state(AIMessage(content="", tool_calls=sends)))
+    assert delivered == []
+    assert [json.loads(m.content)["reason_code"] for m in result["messages"]] == ["distribution_record_required"] * 2
+    save_call = {"name": "save_task_record", "args": {}, "id": "save"}
+    await node(_state(AIMessage(content="", tool_calls=[save_call, *sends])))
+    assert delivered == [("0", "分工0"), ("1", "分工1")]
+    # A one-off personal message is still immediately deliverable.
+    await node(_state(AIMessage(content="", tool_calls=sends[:1])))
+    assert len(delivered) == 3

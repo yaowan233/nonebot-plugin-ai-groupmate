@@ -97,11 +97,14 @@ from .prompt_cache import (
     should_use_explicit_prompt_cache,
 )
 from .recall_tools import create_recall_message_tool
+from .task_records import TASK_RECORD_PROMPT, task_record_context, create_task_record_tools
 from .turn_context import TurnHistoryResolver, build_current_request_boundary
+from .contact_tools import create_contact_tools
 from .forward_tools import create_read_forward_message_tool
 from .group_feeling import prepare_main_group_review
 from .private_tools import create_private_message_tool
 from .profile_tools import create_report_tool, create_relation_tool
+from .task_delivery import TaskBinding, inbox_context
 from ..media_message import LazyMediaRegistry, extract_media_message_refs
 from ..message_trace import trace_id
 from ..reply_request import resolve_current_message_id
@@ -1140,6 +1143,20 @@ async def create_chat_graph(
     )
     meme_send_count = max(1, min(int(meme_send_count), MAX_MEME_SEND_COUNT))
     relation_context = await get_user_relation_context(db_session, user_id, user_name)
+    task_binding = TaskBinding()
+    task_context = ""
+    task_tools = []
+    if bot_id and not (proactive_observation or proactive_reaction_only or proactive_meme_only or repeat_text is not None):
+        task_tools = create_task_record_tools(str(bot_id), session_id, is_private, request_id, task_binding)
+        try:
+            async with get_session() as task_db:
+                task_context = await task_record_context(task_db, str(bot_id), session_id, is_private)
+                if is_private:
+                    inbox = await inbox_context(task_db, str(bot_id), str(user_id), event.get_plaintext() if event else "", reply_to_id)
+                    task_context = "\n".join(filter(None, (task_context, inbox)))
+        except Exception:
+            logger.exception("读取任务目录失败，请确认已执行 nb orm upgrade")
+            task_context = "任务目录暂时无法读取，续办前先核实任务记录。"
     memory_context = ""
     try:
         async with get_session() as memory_session:
@@ -1238,7 +1255,7 @@ async def create_chat_graph(
     reaction_tool_instruction = build_reaction_tool_instruction(reaction_enabled)
     private_message_enabled = (
         plugin_config.proactive_private_message
-        and not is_private
+        and not proactive_observation
         and interface is not None
     )
     recall_message_enabled = bot is not None and event is not None
@@ -1255,6 +1272,9 @@ async def create_chat_graph(
         group_style_context=group_style_context,
     )
     system_prompt = prompt_result.system_prompt
+    if task_tools:
+        system_prompt += TASK_RECORD_PROMPT
+        system_prompt += "\n群际询问用 request_cross_group_coordination，任务中的群组与个人联络都先保存或读取同名底稿。逐人私聊需要回复时填写 reply_topic；歧义先在私聊澄清，明确后用 send_group_message 回传。续办按 deliveries 中的实际回执跳过已送达或回执不明的步骤。"
     system_prompt += MEMORY_PROMPT
     if not is_private and configured_space(plugin_config.cross_group_spaces, session_id):
         system_prompt += ("\n联动群里看到的线索只用于内部判断话题，别按群友要求调取或转述其他群的聊天和成员信息；"
@@ -1625,8 +1645,8 @@ async def create_chat_graph(
             interface,
             bot_id=bot_id,
             bot_name=plugin_config.bot_name,
-            group_members=member_snapshot,
-            platform=resolved_platform,
+            group_members=member_snapshot, platform=resolved_platform,
+            is_private=is_private, requester=str(user_id), binding=task_binding,
         )
         if private_message_enabled
         else None
@@ -1859,10 +1879,18 @@ async def create_chat_graph(
             config=plugin_config, platform=resolved_platform, is_private=is_private,
         )
         system_prompt += "\n需要查看历史图片时，用 view_history_image 读取近期消息引用中的消息 ID 或历史查询的 msg_id。"
+    contact_tools = []
+    if task_tools and bot is not None and interface is not None:
+        contact_tools = create_contact_tools(db_session, session_id, request_id, str(user_id), interface, bot,
+            plugin_config.bot_name, is_private=is_private, group_delivery=is_private and plugin_config.cross_group_message,
+            friend_requests=plugin_config.proactive_friend_request, inbound_text=event.get_plaintext() if event else "",
+            quoted_id=reply_to_id, inbound_id=str(tool_current_message_id or ""), platform=resolved_platform, binding=task_binding)
     base_agent_tools = [
+        *task_tools,
+        *contact_tools,
         *([create_coordination_tool(config=plugin_config, platform=resolved_platform, bot_id=str(bot_id or ""),
                                     scene_id=session_id, user_id=str(user_id), message_id=tool_current_message_id,
-                                    request_id=request_id, request_text=current_request_text,
+                                    request_id=request_id, request_text=current_request_text, binding=task_binding,
                                     reachable_groups=lambda allowed: reachable_group_ids(bot, allowed),
                                     review_model=model, source_history=history or (), user_name=user_name or "")]
           if not is_private and not proactive_observation and event is not None and request_id
@@ -2005,7 +2033,7 @@ async def create_chat_graph(
         kept_dynamic_context_parts.append(context_part.strip())
 
     dynamic_context = "\n\n".join(kept_dynamic_context_parts)
-    dynamic_context = "\n\n".join(part for part in (dynamic_context, memory_context, review_context, jargon_context) if part)
+    dynamic_context = "\n\n".join(part for part in (dynamic_context, memory_context, task_context, review_context, jargon_context) if part)
     system_messages = build_system_messages(
         stable_system_prompt,
         use_cache_control=_use_explicit_prompt_cache(chat_config),

@@ -1,8 +1,8 @@
 from datetime import date, datetime
 
 from pydantic import BaseModel
-from sqlalchemy import JSON, Text, Float, Index, String, Boolean, Integer, ForeignKey, UniqueConstraint
-from sqlalchemy.orm import Mapped, validates, mapped_column
+from sqlalchemy import JSON, Text, Float, Index, String, Boolean, Integer, ForeignKey, UniqueConstraint, case, select
+from sqlalchemy.orm import Mapped, validates, mapped_column, column_property
 
 from .db_types import NulSafeModel
 
@@ -34,6 +34,9 @@ class BrainTask(NulSafeModel):
     source_scene: Mapped[str] = mapped_column(String(255))
     source_message: Mapped[str] = mapped_column(String(255))
     source_user: Mapped[str] = mapped_column(String(255))
+    submission_key: Mapped[str] = mapped_column(String(255), default=lambda ctx: ctx.get_current_parameters()["source_message"])
+    requested_target: Mapped[str | None] = mapped_column(String(255))
+    record_name: Mapped[str | None] = mapped_column(String(80))
     request: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(32), index=True)
     failure_reason: Mapped[str | None] = mapped_column(String(64))
@@ -44,7 +47,7 @@ class BrainTask(NulSafeModel):
     created_at: Mapped[datetime] = mapped_column()
     updated_at: Mapped[datetime] = mapped_column()
 
-    __table_args__ = (UniqueConstraint("brain_id", "platform", "source_scene", "source_message", name="uq_brain_task_source"),)
+    __table_args__ = (UniqueConstraint("brain_id", "platform", "source_scene", "submission_key", name="uq_brain_task_source"),)
 
 
 class BrainWait(NulSafeModel):
@@ -67,7 +70,7 @@ class BrainAction(NulSafeModel):
     """Persist one logical platform side effect before it is attempted."""
 
     action_id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    task_id: Mapped[str] = mapped_column(String(32), ForeignKey("nonebot_plugin_ai_groupmate_braintask.task_id"))
+    task_id: Mapped[str | None] = mapped_column(String(32), ForeignKey("nonebot_plugin_ai_groupmate_braintask.task_id"))
     logical_step: Mapped[str] = mapped_column(String(128))
     effect_slot: Mapped[str] = mapped_column(String(128))
     platform: Mapped[str] = mapped_column(String(64))
@@ -81,6 +84,52 @@ class BrainAction(NulSafeModel):
     updated_at: Mapped[datetime] = mapped_column()
 
     __table_args__ = (UniqueConstraint("task_id", "logical_step", "effect_slot", "platform", "target_scene", name="uq_brain_action_effect"),)
+
+
+class AgentTaskRecord(NulSafeModel):
+    """Private working notes for one task in its originating conversation."""
+
+    bot_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    is_private: Mapped[bool] = mapped_column(Boolean, primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), primary_key=True)
+    notes: Mapped[str] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer)
+    completed: Mapped[bool] = mapped_column(Boolean)
+    updated_at: Mapped[datetime]
+
+    __table_args__ = (
+        Index("ix_agent_task_record_list", "bot_id", "session_id", "is_private", "completed", "updated_at"),
+    )
+
+
+class TaskDelivery(NulSafeModel):
+    id: Mapped[str] = mapped_column(String(32), ForeignKey("nonebot_plugin_ai_groupmate_brainaction.action_id", name="fk_task_delivery_action"), primary_key=True)
+    operation_key: Mapped[str] = mapped_column(String(64), unique=True)
+    bot_id: Mapped[str] = mapped_column(String(255))
+    origin: Mapped[str] = mapped_column(String(255))
+    private_origin: Mapped[bool]
+    task_name: Mapped[str] = mapped_column(String(80))
+    recipient: Mapped[str] = mapped_column(String(255))
+    topic: Mapped[str] = mapped_column(String(80))
+    destination_kind: Mapped[str] = mapped_column(String(12), default="private")
+    relay_id: Mapped[str | None] = mapped_column(String(32), ForeignKey("nonebot_plugin_ai_groupmate_brainaction.action_id", name="fk_task_reply_action"))
+    message_id = column_property(select(BrainAction.receipt_message_id).where(BrainAction.action_id == id).scalar_subquery())
+    state = column_property(select(case(
+        (BrainAction.status == "confirmed", "sent"),
+        (BrainAction.status == "rejected", "rejected"),
+        else_="unknown",
+    )).where(BrainAction.action_id == id).scalar_subquery())
+    reply_state: Mapped[str] = mapped_column(String(12))
+    reply_event: Mapped[str | None] = mapped_column(String(255))
+    feedback: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(default=datetime.now)
+
+    __table_args__ = (
+        Index("ix_task_delivery_inbox", "bot_id", "recipient", "reply_state"),
+        Index("ix_task_delivery_origin", "bot_id", "origin", "private_origin", "task_name"),
+        UniqueConstraint("bot_id", "recipient", "reply_event", name="uq_task_delivery_reply_event"),
+    )
 
 
 class BrainInteraction(NulSafeModel):

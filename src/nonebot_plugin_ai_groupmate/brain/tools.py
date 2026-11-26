@@ -2,6 +2,7 @@
 
 import json
 import asyncio
+import hashlib
 from uuid import uuid4
 from typing import Literal
 from datetime import datetime, timezone, timedelta
@@ -10,7 +11,7 @@ from sqlalchemy import func, select
 from langchain.tools import tool
 from nonebot_plugin_orm import get_session
 
-from ..model import BrainTask, BrainAction, ChatHistory
+from ..model import BrainTask, BrainAction, ChatHistory, AgentTaskRecord
 from .repository import TaskInput, submit
 from .coordinator import review_direct_send
 from ..reply_guard import is_request_active
@@ -32,13 +33,14 @@ _submission_lock = asyncio.Lock()
 def create_coordination_tool(*, config, platform: str, bot_id: str, scene_id: str, user_id: str,
                              message_id: str | None, request_id: str | None, request_text: str,
                              reachable_groups: ReachableGroups | None = None,
-                             review_model=None, source_history=(), user_name: str = ""):
+                             review_model=None, source_history=(), user_name: str = "", binding=None):
     @tool("request_cross_group_coordination")
     async def request_cross_group_coordination(reason: str, operation: Literal["ask", "send"] = "ask",
-                                               target_group_id: str = "", message: str = "") -> str:
+                                               target_group_id: str = "", message: str = "", after_delivery_id: str = "") -> str:
         """按用户当前要求去联动群询问或发送消息；reason 说明结合当前对话理解的完整意图。
 
         询问并等待回答用 ask；只发消息用 send，填写目标群号 target_group_id 和实际要发送的 message。
+        同名任务同一目标只投递一次；确有新一轮联络时 after_delivery_id 填同群上一步的成功回执。
         用户允许自行拟文时可以自然拟一句；message 只填正文，系统会注明来源和发起人。
         目标不明确先用 query_platform 的 list_groups 查找或询问。
         发送前会结合两群聊天判断，拒绝时把原因自然告知用户；登记不代表发出。
@@ -51,6 +53,26 @@ def create_coordination_tool(*, config, platform: str, bot_id: str, scene_id: st
             return tool_failure("source_unavailable", "当前消息无法可靠关联，未创建任务。")
         target = target_group_id.strip()
         content = message.strip()
+        name = binding.name if binding else ""
+        submission_key = str(message_id)
+        if name:
+            if not target:
+                return tool_failure("missing_target", "底稿中的群联络需要指定目标群号，以便逐群记录进度。", retryable=True)
+            if target == scene_id or await check_linked_group(scene_id, target, lambda: config.cross_group_spaces, reachable_groups):
+                return tool_failure("group_not_allowed", "目标需要是可达的另一个联动群。")
+            async with get_session() as db:
+                if not await db.get(AgentTaskRecord, (bot_id, scene_id, False, name)):
+                    return tool_failure("missing_task", "请先保存或读取对应底稿。")
+                if after_delivery_id:
+                    parent = await db.scalar(select(BrainAction.action_id).join(BrainTask).where(
+                        BrainAction.action_id == after_delivery_id, BrainAction.status == "confirmed",
+                        BrainAction.target_scene == target, BrainTask.bot_id == bot_id,
+                        BrainAction.platform == platform, BrainTask.source_scene == scene_id, BrainTask.record_name == name))
+                    if not parent:
+                        return tool_failure("invalid_predecessor", "请引用本任务同一目标群的已送达回执。")
+            step = json.dumps([name, target, operation, after_delivery_id])
+            submission_key = "task:" + hashlib.sha256(step.encode()).hexdigest()
+
         if operation == "ask" and asks_for_group_records(request_text):
             return tool_failure("cross_group_history_private", "不能替其他群成员索取或搬运该群的聊天记录。")
         if operation == "ask" and (contains_personal_data(request_text) or asks_for_personal_data(request_text)):
@@ -72,7 +94,7 @@ def create_coordination_tool(*, config, platform: str, bot_id: str, scene_id: st
             async with get_session() as db:
                 existing = await db.scalar(select(BrainTask).where(
                     BrainTask.brain_id == bot_id, BrainTask.platform == platform,
-                    BrainTask.source_scene == scene_id, BrainTask.source_message == str(message_id),
+                    BrainTask.source_scene == scene_id, BrainTask.submission_key == submission_key,
                 ))
                 if existing is not None:
                     prior = await db.scalar(select(BrainAction).where(
@@ -120,7 +142,7 @@ def create_coordination_tool(*, config, platform: str, bot_id: str, scene_id: st
             async with get_session() as db:
                 existing = await db.scalar(select(BrainTask).where(
                     BrainTask.brain_id == bot_id, BrainTask.platform == platform,
-                    BrainTask.source_scene == scene_id, BrainTask.source_message == str(message_id),
+                    BrainTask.source_scene == scene_id, BrainTask.submission_key == submission_key,
                 ))
                 count = await db.scalar(select(func.count()).select_from(BrainTask).where(
                     BrainTask.created_at >= now - timedelta(hours=1), BrainTask.created_at <= now,
@@ -130,7 +152,8 @@ def create_coordination_tool(*, config, platform: str, bot_id: str, scene_id: st
                 task_request = json.dumps({"current_user_message": request_text[:3000], "conversation_context": reason[:800]}, ensure_ascii=False)
                 item = TaskInput(brain_id=bot_id, platform=platform, source_scene=scene_id,
                                  source_message=str(message_id), source_user=user_id, request=task_request,
-                                 deadline=now + timedelta(minutes=2 if operation == "send" else 30), transport_bot_id=bot_id)
+                                 deadline=now + timedelta(minutes=2 if operation == "send" else 30), transport_bot_id=bot_id,
+                                 submission_key=submission_key, record_name=name or None, requested_target=target if name else None)
                 task, created = await submit(db, item, now=now)
                 if not created and operation == "ask":
                     prior_send = await db.scalar(select(BrainAction).where(BrainAction.task_id == task.task_id, BrainAction.logical_step == "send"))

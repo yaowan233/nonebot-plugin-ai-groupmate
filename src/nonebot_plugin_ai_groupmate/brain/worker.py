@@ -210,6 +210,8 @@ async def run_task(task_id: str, *, spaces: Spaces, model, sender: Sender,
         task = await db.get(BrainTask, task_id, populate_existing=True)
         waiting = await db.get(BrainWait, task_id)
         assert task is not None
+        requested_target = task.requested_target
+        record_name = task.record_name
         snapshot = (task.platform, task.bot_id, task.source_scene, task.source_message, task.request, task.deadline)
         answer = (waiting.answer_text, waiting.target_scene) if waiting and waiting.status == "answered" else None
         direct = await db.scalar(select(BrainAction).where(BrainAction.task_id == task_id, BrainAction.logical_step == "send"))
@@ -244,7 +246,7 @@ async def run_task(task_id: str, *, spaces: Spaces, model, sender: Sender,
                             target_names = await asyncio.wait_for(name_resolver(platform, bot_id, allowed), 4)
                         except Exception:
                             pass
-                    proposal = await asyncio.wait_for(plan_request(model, request=request, source_scene=source, target_scenes=allowed,
+                    proposal = await asyncio.wait_for(plan_request(model, request=request, source_scene=source, target_scenes=((requested_target,) if requested_target else allowed),
                                                                     target_names=target_names), 60)
                 except Exception:
                     async with get_session() as db:
@@ -252,6 +254,8 @@ async def run_task(task_id: str, *, spaces: Spaces, model, sender: Sender,
                         await db.commit()
                     return "finalizing" if recorded else "unavailable"
                 target = proposal.target_scene if proposal.kind == "ask" else source
+                if proposal.kind == "ask" and requested_target and target != requested_target:
+                    raise ValueError("Unexpected task destination")
                 text = proposal.text
                 if proposal.kind == "ask" and asks_for_group_records(text):
                     target, text = source, "我不会跨群索取或搬运其他群的聊天记录。"
@@ -260,6 +264,8 @@ async def run_task(task_id: str, *, spaces: Spaces, model, sender: Sender,
                 elif proposal.kind == "ask":
                     text = f"来自另一群{CROSS_GROUP_REPLY_DISCLOSURE}{text}"
             assert target is not None
+            if step == "return":
+                text = hide_other_group_ids(text, target, current_spaces)
             async with get_session() as db:
                 action, _ = await prepare(db, ActionSpec(task_id, step, "message", platform, target, text),
                                           task_token=token, now=clock())
@@ -307,6 +313,9 @@ async def run_task(task_id: str, *, spaces: Spaces, model, sender: Sender,
         async with get_session() as db:
             if target == source:
                 completed = await finish(db, task_id, token, now=clock())
+                if completed and answer and record_name:
+                    from ..agent.task_delivery import append_feedback
+                    await append_feedback(db, bot_id, source, False, record_name, answer[1], text)
                 await db.commit()
                 return "completed" if completed else "unavailable"
             assert receipt_id is not None

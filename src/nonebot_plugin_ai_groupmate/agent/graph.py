@@ -54,6 +54,7 @@ BUDGET_FINALIZATION_FALLBACK = (
 )
 TOOL_MARKUP_FALLBACK = "本轮未能完成操作，请让我继续处理。"
 SIDE_EFFECT_TOOL_NAMES = frozenset({
+    "save_task_record", "send_group_message", "request_friend",
     "request_cross_group_coordination",
     "add_message_reaction",
     "cancel_scheduled_task",
@@ -278,6 +279,7 @@ class AgentState(TypedDict):
     required_side_effect_success_count: int
     required_side_effect_target_count: int
     image_input_disabled: bool
+    pending_task_updates: NotRequired[dict[str, str]]
     file_delivery_notice_pending: NotRequired[bool]
 
 
@@ -1117,6 +1119,44 @@ def _make_budget_finalizer_node(
     return finalizer_node
 
 
+def _track_task_update(pending: dict[str, str], result: dict[str, Any]) -> None:
+    data = result.get("data", {})
+    name = data.get("name")
+    if not name or not result.get("ok"):
+        return
+    if result["reason_code"] == "task_read":
+        if data["purpose"] == "inspect":
+            pending.pop(name, None)
+        else:
+            pending[name] = data["purpose"]
+    elif result["reason_code"] == "task_saved" and (pending.get(name) != "conclude" or data["completed"]):
+        pending.pop(name, None)
+
+
+def _task_save_reminder(pending: dict[str, str]) -> str:
+    if not pending:
+        return ""
+    return "以下正在办理的任务还需保存：" + "、".join(pending) + "。请先保存本轮进度；结算时务必设置 completed=true。若仅查阅且没有任何进度变化，可用 purpose=inspect 核实。"
+
+
+def _has_personalized_private_deliveries(messages: Sequence[BaseMessage]) -> bool:
+    recipients: set[str] = set()
+    contents: set[str] = set()
+    for message in messages:
+        if not isinstance(message, AIMessage):
+            continue
+        for call in message.tool_calls:
+            if call["name"] != "send_private_message":
+                continue
+            args = call["args"]
+            recipient = args.get("target_user_id") or args.get("target_name")
+            content = args.get("content")
+            if recipient and content:
+                recipients.add(str(recipient).strip())
+                contents.add(str(content).strip())
+    return len(recipients) > 1 and len(contents) > 1
+
+
 def _make_tool_node(
     tools_by_name: dict[str, BaseTool],
     base_tools: list[BaseTool],
@@ -1157,6 +1197,7 @@ def _make_tool_node(
         tool_timeout_names = list(state.get("tool_timeout_names", []))
         tool_result_truncation_count = state.get("tool_result_truncation_count", 0)
         side_effect_duplicate_count = state.get("side_effect_duplicate_count", 0)
+        pending_task_updates = dict(state.get("pending_task_updates", {}))
         completed_side_effect_keys = list(state.get("completed_side_effect_keys", []))
         required_side_effect_completed = state.get(
             "required_side_effect_completed", False
@@ -1192,7 +1233,11 @@ def _make_tool_node(
                 and not required_side_effect_completed
                 and not required_side_effect_unavailable
             )
-            if required_action_pending:
+            task_reminder = _task_save_reminder(pending_task_updates)
+            waiting_for_save = bool(task_reminder and not state.get("budget_finalization_attempted"))
+            if waiting_for_save:
+                results.append(HumanMessage(content=task_reminder))
+            elif required_action_pending:
                 logger.warning(
                     f"[AgentTrace] 拦截文字替代必需动作 session={session_id} "
                     f"required_tool={required_side_effect_tool}"
@@ -1236,7 +1281,7 @@ def _make_tool_node(
                 "reply_this_round": reply_this_round,
                 "reply_requires_continuation": reply_requires_continuation,
                 "reaction_this_round": reaction_this_round,
-                "called_finish": 0 if required_action_pending else 1,
+                "called_finish": 0 if required_action_pending or waiting_for_save else 1,
                 "tool_timeout_count": tool_timeout_count,
                 "tool_timeout_names": tool_timeout_names,
                 "tool_result_truncation_count": tool_result_truncation_count,
@@ -1251,6 +1296,13 @@ def _make_tool_node(
             }
 
         parallel_outcomes: dict[int, _ToolInvocationOutcome] = {}
+
+        needs_distribution_record = (
+            "save_task_record" in tools_by_name
+            and any(call["name"] == "send_private_message" for call in tool_calls)
+            and _has_personalized_private_deliveries(messages)
+        )
+        deferred_private_send = False
 
         for tc_index, tc in enumerate(tool_calls):
             name: str = tc["name"]
@@ -1272,6 +1324,26 @@ def _make_tool_node(
                     continue
 
             await _recover_db_session(db_session)
+
+            if name in {"reply_user", "send_ordered_message", "finish"} and not state.get("budget_finalization_attempted"):
+                task_reminder = _task_save_reminder(pending_task_updates)
+                if task_reminder:
+                    results.append(ToolMessage(content=tool_skipped("task_save_pending", task_reminder), tool_call_id=tool_call_id))
+                    continue
+
+            if needs_distribution_record and name == "send_private_message" and not any(
+                key.startswith("save_task_record:") for key in completed_side_effect_keys
+            ):
+                deferred_private_send = True
+                results.append(ToolMessage(
+                    content=tool_failure("distribution_record_required", "本条私聊尚未发送。请先用 save_task_record 保存整项任务的接收人、各自内容和判定规则，再发送尚未投递的消息。",
+                                         retryable=True, delivery_state="not_attempted"),
+                    tool_call_id=tool_call_id,
+                ))
+                continue
+            if deferred_private_send and name in {"reply_user", "send_ordered_message", "finish"}:
+                results.append(ToolMessage(content=tool_skipped("distribution_pending", "本批仍有私聊待投递，请先保存分配方案。"), tool_call_id=tool_call_id))
+                continue
 
             reserved_delivery = state.get("budget_finalization_attempted", False) and name == "send_file" and tool_count < MAX_TOOL_COUNT + 3
             if tool_count >= MAX_TOOL_COUNT and not reserved_delivery:
@@ -1596,6 +1668,8 @@ def _make_tool_node(
                 tool_content, extra_content = _normalize_tool_result(result)
                 tool_status = _tool_result_status(tool_content)
                 parsed_tool_result = parse_tool_result(tool_content)
+                if parsed_tool_result and name in {"read_task_record", "save_task_record"}:
+                    _track_task_update(pending_task_updates, parsed_tool_result)
                 provider_reported_timeout = (
                     name.startswith("search_")
                     and isinstance(parsed_tool_result, dict)
@@ -1793,6 +1867,7 @@ def _make_tool_node(
             "tool_timeout_names": tool_timeout_names,
             "tool_result_truncation_count": tool_result_truncation_count,
             "side_effect_duplicate_count": side_effect_duplicate_count,
+            "pending_task_updates": pending_task_updates,
             "completed_side_effect_keys": completed_side_effect_keys,
             "active_skills": active_skills,
             "required_side_effect_completed": required_side_effect_completed,

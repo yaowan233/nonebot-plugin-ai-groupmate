@@ -38,6 +38,8 @@ class ScopedConfig(BaseModel):
     repeat_probability: float = Field(default=0.15, ge=0.0, le=1.0)
     proactive_reaction_probability: float = Field(default=0.05, ge=0.0, le=1.0)
     proactive_meme_probability: float = Field(default=0.02, ge=0.0, le=1.0)
+    cross_group_message: bool = True
+    proactive_friend_request: bool = True
     proactive_private_message: bool = True
     continuous_conversation_minutes: float = 5.0
     group_style_learning_enabled: bool = True

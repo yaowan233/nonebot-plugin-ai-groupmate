@@ -775,11 +775,15 @@ def test_animation_migration_upgrades_both_existing_heads(groupmate_head):
         connection.execute(text("INSERT INTO nonebot_plugin_ai_groupmate_mediastorage VALUES (1, '旧描述')"))
         connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
         connection.execute(text("INSERT INTO alembic_version VALUES (:head),('d6b9a3e2c710')"), {"head": groupmate_head})
+        if groupmate_head == "a8b9c0d1e2f3":
+            from nonebot_plugin_ai_groupmate.migrations import a8b9c0d1e2f3_add_brain_tasks
+            with Operations.context(MigrationContext.configure(connection)):
+                a8b9c0d1e2f3_add_brain_tasks.upgrade()
         context = MigrationContext.configure(connection, opts={"fn": lambda heads, ctx: script._upgrade_revs("heads", heads)})
         with Operations.context(context):
             context.run_migrations()
             context.run_migrations()
-        assert set(connection.execute(text("SELECT version_num FROM alembic_version")).scalars()) == {"b1e2a3c4d5f6", "d6b9a3e2c710"}
+        assert set(connection.execute(text("SELECT version_num FROM alembic_version")).scalars()) == {"f19a2d0ce941"}
         assert connection.execute(text("SELECT description, animation_version FROM nonebot_plugin_ai_groupmate_mediastorage")).one() == ("旧描述", 0)
     engine.dispose()
 
