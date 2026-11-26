@@ -1,6 +1,8 @@
 import re
 import json
 import hashlib
+from typing import cast
+from sqlalchemy.engine import CursorResult
 from uuid import uuid4
 from datetime import datetime, timezone
 from dataclasses import dataclass
@@ -423,7 +425,7 @@ async def claim_reply(
                 .where(TaskDelivery.id == ticket, TaskDelivery.reply_state == "waiting")
                 .values(relay_id=attempt.id, reply_state="relaying", reply_event=event_id or None, feedback=feedback)
             )
-            if result.rowcount != 1:
+            if cast(CursorResult, result).rowcount != 1:
                 await db.rollback()
                 return None, tool_skipped("reply_claimed", "这一反馈已在处理，请勿重复发送。")
             await db.commit()
@@ -469,7 +471,7 @@ async def finish_reply(claim, message_id):
             )
             .values(reply_state="answered")
         )
-        if claimed.rowcount and row.task_name:
+        if cast(CursorResult, claimed).rowcount and row is not None and row.task_name:
             await append_feedback(
                 db, row.bot_id, row.origin, row.private_origin, row.task_name, row.recipient, row.feedback
             )

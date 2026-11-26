@@ -52,6 +52,7 @@ async def test_find_and_deliver_to_shared_group(contacts, monkeypatch):
     args["group_id"] = "101"
     result = json.loads(await tools["send_group_message"].ainvoke(args))
     assert result["data"]["message_id"] == "32"
+    assert send.await_args is not None
     assert send.await_args.kwargs["target"].id == "101"
     assert send.await_args.kwargs["bot"] is bot
     received, audit = [call.args[0] for call in db.add.call_args_list]
@@ -95,6 +96,7 @@ async def test_private_to_private_requires_shared_membership(contacts, monkeypat
     send.assert_not_awaited()
     args["shared_group_id"] = "101"
     assert json.loads(await private.ainvoke(args))["ok"]
+    assert send.await_args is not None
     target = send.await_args.kwargs["target"]
     assert target.private
     assert target.id == "20"

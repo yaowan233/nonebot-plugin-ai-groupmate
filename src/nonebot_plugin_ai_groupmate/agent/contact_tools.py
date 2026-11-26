@@ -138,6 +138,9 @@ def create_contact_tools(
             )
             if blocked:
                 return blocked
+        delivery_attempt = ticket[1] if ticket else attempt
+        if delivery_attempt is None:
+            return tool_failure("missing_delivery_claim", "尚未取得投递记录，请稍后重试。", retryable=True, delivery_state="not_attempted")
         try:
             if group_bot is not bot:
                 receipt = await send_account_text(group_bot, group_id, outgoing, private=False)
@@ -152,16 +155,16 @@ def create_contact_tools(
                 await release_rejected_reply(ticket)
             return tool_failure("group_message_rejected", "协议端拒绝发送，待答事项已保留。")
         except Exception:
-            await set_delivery_state(ticket[1] if ticket else attempt, "delivery_unknown")
+            await set_delivery_state(delivery_attempt, "delivery_unknown")
             return tool_failure("send_unconfirmed", "未取得群消息投递回执，请勿重复发送。", delivery_state="unknown")
         message_id = receipt_message_id(receipt.msg_ids)
         if not is_reliable_platform_id(message_id):
-            await set_delivery_state(ticket[1] if ticket else attempt, "delivery_unknown")
+            await set_delivery_state(delivery_attempt, "delivery_unknown")
             return tool_failure("send_unconfirmed", "未取得群消息回执，请勿重复发送。", delivery_state="unknown")
         if ticket:
             await finish_reply(ticket, message_id)
         else:
-            await set_delivery_state(attempt, "sent", message_id)
+            await set_delivery_state(delivery_attempt, "sent", message_id)
         db_session.add(
             ChatHistory(
                 session_id=group_id,
@@ -186,7 +189,7 @@ def create_contact_tools(
             data={
                 "group_id": group_id,
                 "message_id": message_id,
-                "delivery_id": (ticket[1] if ticket else attempt).id,
+                "delivery_id": delivery_attempt.id,
             },
             delivery_state="completed",
         )

@@ -219,7 +219,7 @@ async def test_private_settlement_uses_sealed_bids_without_releasing_them():
     assert all(it["value"] in internal["notes"] for it in bids)
     assert credential["value"] not in str(internal)
     values = {i["recipient"]: int(i["value"]) for i in internal["private_items"] if i["verify_at_end"]}
-    assert min(values, key=values.get) == "甲"
+    assert min(values, key=values.__getitem__) == "甲"
     audience = TaskAudience(bot, "group", False)
     for bid in bids:
         assert await audience.check(bid["value"], "group", False)

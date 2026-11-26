@@ -216,11 +216,10 @@ def protect_tool(tool, audience, binding=None, *, platform="unknown"):
         elif name == "request_friend":
             destination, private = kwargs.get("target_user_id", ""), True
         material = kwargs.get("content", "") if name == "reply_user" else ""
-        is_board = bool(binding and binding.name and ROUND_REF.search(material))
-        if is_board:
+        round_name = binding.name if binding else ""
+        rendered = None
+        if round_name and ROUND_REF.search(material):
             from .task_rounds import render_material
-            from .task_delivery import reserve, set_delivery_state
-            round_name = binding.name
             try:
                 rendered = await render_material(audience.bot_id, destination, private, round_name, material)
             except ValueError as error:
@@ -237,7 +236,8 @@ def protect_tool(tool, audience, binding=None, *, platform="unknown"):
         blocked = await audience.check("\n".join(pieces), destination, private)
         if blocked:
             return blocked
-        if is_board:
+        if rendered is not None:
+            from .task_delivery import reserve, set_delivery_state
             ticket, blocked = await reserve(audience.bot_id, destination, private, round_name, destination,
                 "", None, "", False, rendered, kind="board", material_step=" ".join(material.split()), platform=platform)
             if blocked:

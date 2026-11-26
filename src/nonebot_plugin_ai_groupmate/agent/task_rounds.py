@@ -372,6 +372,7 @@ def create_round_tool(bot_id, origin, private, request_id, binding):
                     row = await db.get(AgentTaskRecord, key)
                 else:
                     row = await locked_task_record(db, *key)
+                successor = None
                 if action == "open":
                     if plan is None or expected_version != 0:
                         raise ValueError("建局需提供 plan，版本为 0。")
@@ -388,6 +389,8 @@ def create_round_tool(bot_id, origin, private, request_id, binding):
                     return result(row, action)
                 elif action == "restart" and row.round_state and row.round_state.get("replacement") == new_name:
                     successor = await db.get(AgentTaskRecord, (bot_id, origin, private, new_name))
+                    if successor is None:
+                        raise ValueError("未找到重开的轮次，请核实任务记录。")
                     return result(successor, action, name)
                 elif expected_version != row.version:
                     return tool_failure("task_version_conflict", "请读取最新版本后再操作。", retryable=True)
@@ -460,7 +463,7 @@ def create_round_tool(bot_id, origin, private, request_id, binding):
                     row.updated_at = datetime.now()
                     row.completed = state["status"] in {"void", "settled"}
                 response = result(
-                    successor if action == "restart" else row, action, name if action == "restart" else None
+                    successor if successor is not None else row, action, name if successor is not None else None
                 )
                 await db.commit()
                 return response

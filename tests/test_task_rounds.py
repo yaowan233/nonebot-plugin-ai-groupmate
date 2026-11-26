@@ -201,7 +201,9 @@ async def test_custom_stage_reuse_and_legacy_secret_remains_guarded(monkeypatch)
         await render("draw", data["hands"]["20"]["refs"], "20")
     assert "苹果" in await render("draw", data["hands"]["21"]["refs"], "21")
     async with get_session() as db:
-        state = (await db.get(AgentTaskRecord, (bot, "group", False, "draw"))).round_state
+        row = await db.get(AgentTaskRecord, (bot, "group", False, "draw"))
+        assert row is not None and row.round_state is not None
+        state = row.round_state
         future = [state["stages"][0][0]["ref"]]
     with pytest.raises(ValueError, match="不匹配"):
         await render("draw", future)

@@ -76,7 +76,7 @@ def test_existing_group_and_private_receipts_survive_upgrade_and_downgrade(forei
             )
         shared.upgrade()
         assert db.execute(text(f"SELECT submission_key FROM {shared.TASK}")).scalar_one() == "m"
-        assert dict(db.execute(select(actions.c.action_id, actions.c.status)).all()) == {
+        assert dict(db.execute(select(actions.c.action_id, actions.c.status)).tuples().all()) == {
             "group": "confirmed",
             "sent": "confirmed",
             "unknown": "delivery_unknown",
@@ -89,7 +89,7 @@ def test_existing_group_and_private_receipts_survive_upgrade_and_downgrade(forei
         assert db.execute(text("PRAGMA foreign_key_check")).all() == []
         shared.downgrade()
         assert db.execute(select(actions.c.action_id)).scalars().all() == ["group"]
-        assert dict(db.execute(select(contacts.c.id, contacts.c.state)).all()) == {
+        assert dict(db.execute(select(contacts.c.id, contacts.c.state)).tuples().all()) == {
             state: state for state in ("unknown", "sent", "rejected")
         }
         assert db.execute(select(contacts.c.message_id).where(contacts.c.id == "sent")).scalar_one() == "dm"

@@ -1,5 +1,6 @@
 import json
-from typing import Literal
+from typing import Literal, cast
+from sqlalchemy.engine import CursorResult
 from datetime import datetime
 
 from sqlalchemy import select, update
@@ -217,7 +218,7 @@ def create_task_record_tools(
                     .where(*scope, AgentTaskRecord.name == name, AgentTaskRecord.version == expected_version)
                     .values(**values)
                 )
-                saved = result.rowcount == 1
+                saved = cast(CursorResult, result).rowcount == 1
                 await db.flush()
             if not saved:
                 row = await db.get(AgentTaskRecord, key)
@@ -272,15 +273,12 @@ def create_task_record_tools(
                     )
                 ):
                     return tool_failure("task_version_conflict", "公开范围已变化，请读回底稿后更新。")
-            if saved:
-                if private_items:
+                if saved and declarations:
                     await register_items(db, bot_id, session_id, is_private, name, declarations.values())
-                if reveal_recipients:
+                if saved and to_release:
                     await db.execute(
                         update(TaskPrivateItem)
-                        .where(
-                            TaskPrivateItem.id.in_([i.id for i in to_release]),
-                        )
+                        .where(TaskPrivateItem.id.in_([i.id for i in to_release]))
                         .values(released=True)
                     )
             await db.commit()

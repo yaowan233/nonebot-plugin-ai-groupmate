@@ -8,7 +8,8 @@ import pytest
 @pytest.fixture
 def accounts(monkeypatch):
     from nonebot.adapters import Bot as BaseBot
-    from nonebot.adapters.onebot.v11 import Bot
+    from unittest.mock import Mock
+    from nonebot.adapters.onebot.v11 import Adapter, Bot
 
     from nonebot_plugin_ai_groupmate.agent import private_routing
 
@@ -27,7 +28,9 @@ def accounts(monkeypatch):
             raise TimeoutError
         return {"message_id": 900 + len(sends)}
 
-    adapter = SimpleNamespace(get_name=lambda: "OneBot V11", _call_api=api)
+    adapter = Mock(spec=Adapter)
+    adapter.get_name.return_value = "OneBot V11"
+    adapter._call_api = api
     host, sibling = Bot(adapter, owner_id), Bot(adapter, sender_id)
     online = {b.self_id: b for b in (host, sibling)}
     monkeypatch.setattr(private_routing, "get_bots", lambda: online)
@@ -138,6 +141,11 @@ async def test_sender_preference_pinning_and_inconclusive_friend_checks(accounts
         async def choose(name=""):
             return await private_sender(host, group, False, name, user)
 
+        async def route_error(name=""):
+            sender, error = await choose(name)
+            assert sender is None and error is not None
+            return json.loads(error)
+
         friends[host.self_id] = [user]
         assert (await choose())[0] is host
         friends[host.self_id] = []
@@ -164,16 +172,16 @@ async def test_sender_preference_pinning_and_inconclusive_friend_checks(accounts
         friends[host.self_id] = [user]
         assert (await choose())[0] is b
         online.pop(b.self_id)
-        assert json.loads((await choose("first"))[1])["reason_code"] == "friend_route_unavailable"
+        assert (await route_error("first"))["reason_code"] == "friend_route_unavailable"
         online[b.self_id] = b
         friends[b.self_id] = []
-        err = json.loads((await choose("first"))[1])
+        err = await route_error("first")
         assert err["data"]["sender_bot_id"] == b.self_id
         assert (await choose())[0] is host
         friends[host.self_id] = []
-        assert json.loads((await choose())[1])["data"]["sender_bot_id"] == host.self_id
+        assert (await route_error())["data"]["sender_bot_id"] == host.self_id
         failures[b.self_id] = "lookup"
-        assert json.loads((await choose())[1])["reason_code"] == "friend_route_unavailable"
+        assert (await route_error())["reason_code"] == "friend_route_unavailable"
         failures[b.self_id] = "send"
         friends[b.self_id] = [user]
         await task("second")
@@ -189,6 +197,7 @@ def test_migration_preserves_legacy_inbox_and_scopes_event_dedup_to_sender():
     from importlib import import_module
 
     import sqlalchemy as sa
+    from sqlalchemy.exc import IntegrityError
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
 
@@ -202,7 +211,7 @@ def test_migration_preserves_legacy_inbox_and_scopes_event_dedup_to_sender():
         db.exec_driver_sql(f"INSERT INTO {table} VALUES('A','user','evt','waiting')")
         m.upgrade()
         assert db.exec_driver_sql(f"SELECT sender_bot_id,reply_state FROM {table}").one() == ("A", "waiting")
-        with pytest.raises(sa.exc.IntegrityError):
+        with pytest.raises(IntegrityError):
             db.exec_driver_sql(
                 f"INSERT INTO {table}(bot_id,sender_bot_id,recipient,reply_event) VALUES('B','A','user','evt')"
             )

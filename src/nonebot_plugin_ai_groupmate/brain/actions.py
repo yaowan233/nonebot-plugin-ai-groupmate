@@ -89,7 +89,7 @@ async def start_attempt(db: AsyncSession, action_id: str, *, send_token: str, no
     return bool(cast(CursorResult, result).rowcount)
 
 
-async def confirm(db: AsyncSession, action_id: str, *, send_token: str, message_id: str, now: datetime) -> bool:
+async def confirm(db: AsyncSession, action_id: str, *, send_token: str, message_id: str | None, now: datetime) -> bool:
     if not send_token or not is_reliable_platform_id(message_id):
         raise ValueError("Send token and platform receipt are required")
     # Even a cancelled task must record a confirmed send that already happened.

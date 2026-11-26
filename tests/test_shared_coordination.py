@@ -109,6 +109,7 @@ async def test_group_and_private_recipients_share_one_task(monkeypatch, isolated
     model.ainvoke.return_value.content = '{"result":"answer"}'
     assert await process_candidate(task_id, spaces=spaces, model=model) == "answer"
     assert await run_task(task_id, spaces=spaces, model=model, sender=sender) == "completed"
+    assert sender.await_args is not None
     assert sender.await_args.args[-1] == "original"
     async with isolated_sessions() as db:
         tools = create_contact_tools(

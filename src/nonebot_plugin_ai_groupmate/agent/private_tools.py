@@ -229,6 +229,8 @@ def create_private_message_tool(
                     return tool_failure("friend_route_unavailable", "暂时无法核对私聊账号，请稍后重试。", retryable=True, delivery_state="not_attempted")
                 if blocked:
                     return blocked
+                if sender is None:
+                    return tool_failure("friend_route_unavailable", "暂时无法确认私聊发送账号。", retryable=True, delivery_state="not_attempted")
                 sender_id = str(sender.self_id)
                 if request_id is not None and not await is_request_active(session_id, request_id):
                     return tool_skipped("request_expired", "请求已结束。", delivery_state="not_attempted")
