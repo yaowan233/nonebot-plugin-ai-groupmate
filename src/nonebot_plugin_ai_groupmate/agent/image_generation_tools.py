@@ -24,14 +24,14 @@ from ..message_rollout import message_pilot_enabled
 from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError, request_image, prepare_markup, prepare_reference, resolve_image_credentials
 from .structured_image_resources import read_scoped_message_images
 
-IMAGE_GENERATION_PROMPT = (
-    "\n【GPT 绘图】\n创作或改图用 generate_image，参考图传真实消息 ID（或 current/replied）、file_id；可从近期消息引用中选择，目标不清楚时先确认。"
-    "成员头像用 reference_user_ids，未知成员 ID 先查询。生成后 send_file(as_image=true) 交付，配文放 text；连续改图复用 file_id，失败不自动重复生成。\n"
-)
-BACKGROUND_IMAGE_PROMPT = (
-    "\n【GPT 绘图】\n创作或改图用 generate_image，参考图传真实消息 ID（或 current/replied）、file_id；可从近期消息引用中选择，目标不清楚时先确认。"
-    "成员头像用 reference_user_ids。普通任务完成后自动发图；图文穿插任务先 defer_delivery=true，再把 drawing:<job_id> 放入 send_ordered_message。失败不自动重复生成。\n"
-)
+_DRAWING_GUIDE = """
+【GPT 绘图】
+- 用 generate_image 创作或改图。用户指定的图优先：当前图或引用图用 current/replied，历史图用真实消息 ID，已有文件用 file_id，群成员头像用 reference_user_ids（未知 ID 先查询）。改图目标有歧义时先确认。
+- 静态创作中，用户要求找参考图，或需要还原拿不准的角色服装、物品外形且手头缺图时，加载 web_image_tools 搜图并预览。选好后加载 file_tools，用 fetch_url(url=候选图片直链, read_preview=false) 下载原图，把返回的 file_id 放进 reference_file_ids。只需参考时直接交付成品；用户指定必须用的图拿不到时，说明情况并请对方补图。普通原创按描述直接画。
+- 写 prompt 时保留用户指定的主体、风格和画面文字原文；需求简略时只补有用的构图细节。参照创作要写清各图用于人物外形、姿势还是风格；局部改图写清改哪里、保留哪些细节。连续改图复用上次成品，失败不自动重复生成。
+"""
+IMAGE_GENERATION_PROMPT = _DRAWING_GUIDE + "生成后用 send_file(as_image=true) 交付，配文放 text。\n"
+BACKGROUND_IMAGE_PROMPT = _DRAWING_GUIDE + "普通任务完成后自动发图；图文穿插任务先 defer_delivery=true，再把 drawing:<job_id> 放入 send_ordered_message。\n"
 _generation_gate = asyncio.Semaphore(1)
 
 
@@ -67,7 +67,7 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
         prompt 保留用户的内容和风格要求；改图须传参考图。reference_message_ids 是本会话图片的真实消息ID，
         current=当前消息，replied=当前用户引用的消息；reference_file_ids 可传已生成或下载的图片 file_id。
         reference_user_ids 取当前群已知成员头像作为真实参考图，current=当前用户；不确定 ID 先用 query_platform 的 list_members 查询，不猜昵称或ID。
-        合计最多4张参考图。size 支持 1024x1024、1536x1024、1024x1536、auto。可用透明背景。
+        合计最多4张参考图。多图在 prompt 里按实际输入顺序逐张标用途：先文件图，再消息图，最后成员头像。size 支持 1024x1024、1536x1024、1024x1536、auto。可用透明背景。
         图文穿插需要等多张绘图一起发送时设置 defer_delivery=true，返回待组合的 job_id，不会单独发送。
         需要引用消息中的某一张图时，传单个 reference_message_ids 和从 1 开始的 reference_image_index。
         GPT Image 2.6 可选 complexity=low/medium/high；动态 GIF 使用 output_format=gif，默认自动尺寸，仅用户明确要求具体像素尺寸时传 size_explicit=true；可选 2-16 帧和每帧 20-2000 毫秒；GIF 不能用参考图修改。

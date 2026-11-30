@@ -128,6 +128,41 @@ def tool_fixture(monkeypatch, tmp_path, *, request_id=None, **kwargs):
     return module, workspace, session, provider, tool, added
 
 
+async def test_web_reference_reaches_drawing_provider(monkeypatch, tmp_path):
+    from nonebot_plugin_ai_groupmate.agent import file_tools, image_search_tools
+    from nonebot_plugin_ai_groupmate.agent.web_fetch import Download
+
+    _, _, session, provider, generate, _ = tool_fixture(monkeypatch, tmp_path)
+    url = "https://example.org/reference.png"
+    original = png("red")
+    search = AsyncMock()
+    search.ainvoke.return_value = {"images": [{"url": url, "description": "红色参考图"}]}
+    monkeypatch.setattr(image_search_tools, "TavilySearch", lambda **_: search)
+    preview = "data:image/png;base64," + base64.b64encode(original).decode()
+    monkeypatch.setattr(image_search_tools, "_download_preview", AsyncMock(return_value=preview))
+    download = AsyncMock(return_value=Download(original, url, "reference.png", "image/png"))
+    monkeypatch.setattr(file_tools, "download_public_url", download)
+
+    web = {tool.name: tool for tool in image_search_tools.create_web_image_tools(
+        session, "group", None, tavily_api_key="test", bot_name="bot", supports_images=True,
+    )}
+    files = {tool.name: tool for tool in file_tools.create_file_tools(
+        session, "group", None, root=tmp_path / "files", user_id="alice", bot_id="bot",
+        is_private=False, bot_name="bot", send_target=None,
+    )}
+    found = json.loads(await web["search_web_images"].ainvoke({"query": "红色参考图"}))
+    candidate = found["data"]["images"][0]
+    viewed = await web["preview_web_images"].ainvoke({"image_ids": [candidate["image_id"]]})
+    assert viewed[-1]["image_url"]["url"] == preview
+    saved = json.loads(await files["fetch_url"].ainvoke({"url": candidate["url"], "read_preview": False}))
+    result = json.loads(await generate.ainvoke({
+        "prompt": "参考图 1 的配色，画一只小鸟。", "reference_file_ids": [saved["data"]["file_id"]],
+    }))
+    download.assert_awaited_once_with(url)
+    assert result["status"] == "succeeded"
+    assert provider.call_args.args[2][0][0] == original
+
+
 @pytest.mark.parametrize("private", [False, True])
 async def test_generate_edit_and_native_delivery_without_paid_duplicates(monkeypatch, tmp_path, private):
     from nonebot_plugin_alconna import Target, UniMessage

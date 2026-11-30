@@ -1697,7 +1697,7 @@ async def create_chat_graph(
         ))
     if ordinary_tool_turn:
         agent_skills.append(AgentSkill(
-            name="web_image_tools", description="在网上搜索、查看并发送指定主题的图片。",
+            name="web_image_tools", description="在网上搜索并预览指定主题的图片，可用于绘图参考或按需发送。",
             prompt=WEB_IMAGE_TOOLS_PROMPT,
         ))
     execution_enabled = plugin_config.agent_file_tools_enabled and plugin_config.agent_execution_backend != "disabled"

@@ -39,6 +39,29 @@ def xlsx_bytes(rows):
     return result.getvalue()
 
 
+async def test_generated_audio_can_recover_from_image_options(tmp_path, monkeypatch):
+    import wave
+    from nonebot_plugin_alconna import UniMessage
+
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as writer:
+        writer.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        writer.writeframes(bytes(1600))
+    artifact = workspace(tmp_path).save(audio.getvalue(), "melody.wav")
+    sender = toolset(tmp_path, current_message_id="123")["send_file"]
+    sent = AsyncMock(return_value=SimpleNamespace(msg_ids=[{"message_id": "456"}]))
+    monkeypatch.setattr(UniMessage, "send", sent)
+    for extra in ({"text": "这首曲子做好了"}, {"reply_to": "current"}, {"as_image": True}):
+        rejected = json.loads(await sender.ainvoke({"file_id": artifact.file_id, **extra}))
+        assert rejected["delivery_state"] == "not_attempted"
+        assert rejected["retryable"], rejected["reason_code"]
+        assert rejected["data"]["file_id"] == artifact.file_id
+    sent.assert_not_awaited()
+    result = json.loads(await sender.ainvoke({"file_id": artifact.file_id}))
+    assert result["reason_code"] == "file_sent"
+    sent.assert_awaited_once()
+
+
 @pytest.mark.parametrize("suffix", ["html", "svg", "py", "js", "css", "yaml", "toml"])
 async def test_source_files_are_saved_and_read_without_execution(tmp_path, suffix):
     tools = toolset(tmp_path)
