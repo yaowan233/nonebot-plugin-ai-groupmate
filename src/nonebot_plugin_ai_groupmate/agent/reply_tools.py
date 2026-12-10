@@ -110,14 +110,13 @@ def create_reply_tool(
         meme_intent: str = "",
         meme_only: bool = False,
     ) -> str:
-        """往当前聊天里单独发一条文字消息，别不调工具直接输出正文。
-        要把文字和图片放在同一条消息时，用发图工具的 text 参数，别拆成两条。
+        """向当前聊天发一条消息。配图文字可以随发图工具的 text 一起发。
         Args:
-            meme_intent: 轻松闲聊时填写，描述你想借表情包表达的情绪、态度和回应对象；留空则只发文字。
-            meme_only: 设为 true 时只发表情包不带文字，但 content 仍需填写配不到图时的兜底文字。
-            content: 要说的话。@ 当前发言者写 @current；群里 @ 别人写 @用户ID，ID 后用空白或标点分隔，会生成平台原生 @。未知 ID 或重名时先用 query_platform 的 list_members 查询，也支持唯一昵称。
-            reply_to: 可选引用。填 current 引用当前消息；引用其他消息传当前聊天中已知的真实平台消息 ID。留空为普通发送，别编 ID。
-            next_step: 这轮事办完、结果交付或卡点说清后填 end；只有下一条会提供新信息时才填 continue，最后一条必须填 end。别发句“正在查/等会儿回你”的空承诺就结束；先完成处理、交付结果或说明具体卡点。"""
+            content: 正文。@ 当前发言者用 @current，@ 他人用 @用户ID 加空白或标点；未知 ID 可查 list_members。
+            next_step: 说完用 end；还有新内容要发用 continue。
+            reply_to: 引用当前消息填 current，引用其他消息填本会话真实平台 ID；默认不引用。
+            meme_intent: 闲聊配表情包时写情绪和回应对象。
+            meme_only: 只发表情包；content 作未匹配到图时的兜底。"""
         if request_id is not None and not await is_request_active(
             session_id, request_id
         ):

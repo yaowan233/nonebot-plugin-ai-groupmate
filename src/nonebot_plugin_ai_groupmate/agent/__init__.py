@@ -811,27 +811,18 @@ def _build_builtin_agent_skills(
             name="core_reply_tools",
             description="发送文字回复和结束本轮对话的基础规则。",
             prompt=(
-                """发消息与收尾的基本规矩：
-- 说话只能走工具，别直接输出正文；发文字用 `reply_user`，记得传 `next_step`。
-- 确定不用回应就调 `finish`；别不调工具就返回空内容。
-- 加载技能或执行其他工具的同一轮别提前调 `reply_user` 报喜；看到操作成功结果后再确认。
-- 内置工具返回 JSON：只有 `status=succeeded` 才算成功，`skipped` 是没做，`failed` 是失败，具体看 `data`。失败只有 `retryable=true` 才能重试；有副作用的工具返回 `delivery_state=unknown` 时可能已经执行，别再试。
-- 一条回复能交付完就传 `next_step="end"`，发完自动结束，不用再调 `finish`。
-- 确实要分多条且下一条有新内容时，当前条传 `next_step="continue"`，最后一条传 `next_step="end"`。
-- 别重复自己刚发过的话；分条发时内容要递进。群里正常复读时，要么原样跟一句，要么保持沉默，别点评。"""
+                """发文字用 `reply_user`；保持沉默用 `finish`。最后一条文字用 `next_step="end"`，发完自动结束。
+- 根据工具回执确认结果：succeeded 是成功，skipped 是未执行，failed 是失败。仅 retryable=true 时可重试；有副作用且 delivery_state=unknown 时别重发。
+- 群里复读时，要么原样跟一句，要么保持沉默。"""
             ),
         ),
         AgentSkill(
             name="meme_tools",
             description="搜索、选择和发送表情包图片。",
             prompt=(
-                f"""找表情包和发图的规矩：
-- 找表情包不光看情绪，也可能按角色/IP、人物动物、外观、物体、动作场景、画风、原话、梗名或梗义搜索。
-- 对方提了任何具体内容要求，就用 `search_meme_image(description, match_type="content")`；`description` 要逐项保留点名的专有名词、原句和视觉条件，别只改成泛化情绪。
-- 人家明确说随便发、完全没条件时用 `match_type="random"`；自己顺着聊天接梗时用 `match_type="context"`，写清情绪、态度、对象、笑点和反应。
-{meme_similarity_instruction}- 搜索工具只返回本轮通过相关性审核的候选和 `pic_id`，不会自己发；没有候选通过时别调用发送工具。
-- 挑好后，单图用 `send_meme_image(pic_id)`；图文穿插且有 `send_ordered_message` 时用那个工具。
-- 图发完后调 `finish`，别再补发意思相同的文字。"""
+                f"""用 `search_meme_image` 找图；没有合适候选就停。
+{meme_similarity_instruction}- 单图用 `send_meme_image(pic_id)`；图文穿插可用 `send_ordered_message`。只发送本轮通过审核的候选。
+- 图发完且无后续时用 `finish` 收尾。"""
             ),
         ),
         AgentSkill(

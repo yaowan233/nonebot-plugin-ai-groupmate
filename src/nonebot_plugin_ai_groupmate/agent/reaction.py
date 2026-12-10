@@ -184,18 +184,13 @@ def create_reaction_tool(
         emoji: str | None = None,
         count: int = 1,
     ) -> str:
-        """
-        给群聊消息添加或取消表情回复。
-
-        当只需要用一个表情表达态度时使用这个工具，不要再调用 reply_user 发送重复文本。
-
+        """给群消息贴表情，默认贴在当前消息上。
         Args:
-            mood: 表情回复表达的态度。基础 mood: like/laugh/surprise/sad/angry/ok。扩展 mood: love/question/awkward/clap/plead/thanks/good_job/shock/smirk/tease/proud/excited/unhappy。
-            target_msg_id: 目标消息 id，来自聊天记录里的 "id: xxxxx"。通常不要传；不传时默认给当前触发 bot 回复的这条消息添加。
-            delete: 是否取消这个表情回复，默认 False。
-            emoji: 单个Unicode符号或QQ表情ID，优先于mood；可自主选择，用户指定时须保留原符号。
-            count: 同一 mood 下连续添加几个不同表情，范围 1-3。传了 emoji 时只添加该 emoji。
-        """
+            emoji: 用户指定的单个符号或 QQ 表情 ID，优先于 mood。
+            mood: 未指定符号时按语境选。
+            target_msg_id: 指定其他消息时传真实平台消息 ID。
+            count: 按 mood 选 1–3 个不同表情；指定 emoji 时只贴一个。
+            delete: 取消该表情。"""
         if request_id is not None and not await is_request_active(
             session_id, request_id
         ):

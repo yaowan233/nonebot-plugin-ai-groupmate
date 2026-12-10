@@ -778,16 +778,9 @@ def create_search_meme_tool(
         match_type: MemeSearchType | None = None,
         reply_text: str = "",
     ) -> str:
-        """
-        根据描述搜索合适的表情包图片。
-
-        支持三种检索：context=根据对话选择自然反应；content=严格匹配用户指定的
-        角色/形象/物体/动作/场景/画风/台词/梗/情绪；random=用户没有条件、随便发一张。
-        description 必须保留用户点名的专有名词、原句和所有视觉条件，不能只改写成情绪。
-        若准备图文一起回复，reply_text 填拟发送的文字，选图时会一起检查语气和图中文字是否连贯。
-        这个工具只负责搜索，不会发送图片。搜索后会返回匹配的图片列表及其详细描述。
-        你可以查看这些图片的描述，判断是否合适，然后使用 send_meme_image 工具发送。
-        """
+        """搜索表情包，返回可发送的候选 pic_id。
+        match_type：点名内容用 content，随便来一张用 random，顺着聊天接梗用 context。
+        description 保留用户指定的名字、原话和画面条件；想配文字时填 reply_text。"""
         if approved_meme_ids is not None:
             approved_meme_ids.clear()
         if request_id is not None and not await is_request_active(
