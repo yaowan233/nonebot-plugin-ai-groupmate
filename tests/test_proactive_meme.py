@@ -214,7 +214,7 @@ async def test_private_effective_text_mode_exposes_meme_tools_without_similar(
         agent, "create_relation_tool", lambda *a, **k: DummyTool("relation_tool")
     )
     monkeypatch.setattr(
-        agent, "create_report_tool", lambda *a, **k: DummyTool("report_tool")
+        agent, "create_chat_stats_tool", lambda *a, **k: DummyTool("get_chat_stats")
     )
     monkeypatch.setattr(
         agent, "create_mute_tool", lambda *a, **k: DummyTool("mute_user")

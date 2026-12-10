@@ -105,7 +105,7 @@ from .contact_tools import create_contact_tools
 from .forward_tools import create_read_forward_message_tool
 from .group_feeling import prepare_main_group_review
 from .private_tools import create_private_message_tool
-from .profile_tools import create_report_tool, create_relation_tool
+from .profile_tools import create_chat_stats_tool, create_relation_tool
 from .task_delivery import TaskBinding, inbox_context
 from ..media_message import LazyMediaRegistry, extract_media_message_refs
 from ..message_trace import trace_id
@@ -865,15 +865,15 @@ def _build_builtin_agent_skills(
         AgentSkill(
             name="profile_memory_tools",
             description=(
-                "更新用户印象、好感度，以及生成年度报告/个人总结/成分分析；不用于检索过去聊天事实。"
+                "更新用户印象和好感度；查询本群今年的发言量、活跃时段、常用词和排行。"
             ),
             prompt=(
-                """更新印象与生成年度报告：
+                """印象与群聊统计：
 - 查以前说过什么、历史约定或代号要查聊天历史，别用画像工具代替；历史工具没开放时先加载 `search_context_tools`。
 - 对方情绪或你们的关系变化明显时才用 `update_user_impression` 更新好感和标签，普通闲聊别频繁更新。
 - `score_change` 只评价当前互动，正数增加、负数降低，别受旧分数和旧标签影响。
 - 标签可能过时，只记多次表现一致的简短稳定特征；别把一次性事件、短暂情绪或争执当成稳定标签。
-- 用户提到年度报告、个人总结或成分分析时，先调 `generate_and_send_annual_report` 获取素材；拿到后整理完整报告，用 `reply_user(next_step="end")` 发出，别重复调用报告工具。"""
+- 需要本群今年的统计数据时，用 `get_chat_stats` 查对应项目。聊个人印象时可以直接结合已有上下文。"""
             ),
         ),
     ]
@@ -1478,14 +1478,11 @@ async def create_chat_graph(
 【反向搜图】
 - 用户明确要求查原图或出处，但管理员还没配置反向搜图服务。直接说明还没配置，别拿普通网页关键词搜索冒充以图搜图。
 """
-    report_tool = create_report_tool(
+    chat_stats_tool = create_chat_stats_tool(
         db_session,
         session_id,
         request_id,
         str(user_id),
-        user_name,
-        model,
-        bot_name=plugin_config.bot_name,
         stop_words=stop_words,
     )
 
@@ -1975,7 +1972,7 @@ async def create_chat_graph(
             *([search_history_context] if is_private else []),
         ],
         "schedule_tools": [schedule_tool, schedule_agent_tool, *schedule_management_tools],
-        "profile_memory_tools": [relation_tool, report_tool],
+        "profile_memory_tools": [relation_tool] if is_private else [relation_tool, chat_stats_tool],
     }
     if deferred_file_tools:
         tools_by_skill["file_tools"] = deferred_file_tools

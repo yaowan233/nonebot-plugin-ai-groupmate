@@ -34,6 +34,10 @@ SIDE_EFFECT_TOOL_NAMES = frozenset(
 )
 
 
+class ChatStatsArgs(BaseModel):
+    section: Literal["activity", "topics", "rankings", "overview"] = "overview"
+
+
 class EmptyArgs(BaseModel):
     pass
 
@@ -146,8 +150,8 @@ SKILL_PROMPTS = {
         "schedule_agent_task。安排成功后用 reply_user 简短确认。"
     ),
     "profile_memory_tools": (
-        "稳定用户偏好使用 update_user_impression；年度报告先调用 "
-        "generate_and_send_annual_report 获取素材，再用 reply_user 发送完整内容；这个技能不用于"
+        "稳定用户偏好使用 update_user_impression；需要本群今年的统计数据时用 "
+        "get_chat_stats 查对应项目；这个技能不用于"
         "检索过去聊天事实，这类问题必须使用 search_context_tools。"
     ),
     "moderation_tools": (
@@ -175,7 +179,7 @@ TOOL_SPECS = {
     "schedule_message": ToolSpec("安排延迟发送一条固定文本。", ScheduleMessageArgs, "schedule_tools"),
     "schedule_agent_task": ToolSpec("安排到点后执行需要查询或判断的 Agent 任务。", ScheduleAgentArgs, "schedule_tools"),
     "update_user_impression": ToolSpec("更新当前用户的稳定偏好和印象标签。", ImpressionArgs, "profile_memory_tools"),
-    "generate_and_send_annual_report": ToolSpec("获取当前用户的年度报告素材。", EmptyArgs, "profile_memory_tools"),
+    "get_chat_stats": ToolSpec("查询本群今年的聊天统计。", ChatStatsArgs, "profile_memory_tools"),
     "mute_user": ToolSpec("禁言指定群成员。", MuteArgs, "moderation_tools"),
 }
 

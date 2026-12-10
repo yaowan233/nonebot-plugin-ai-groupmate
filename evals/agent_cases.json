@@ -786,7 +786,7 @@
     {
       "id": "multi_tool_005",
       "category": "multi_tool",
-      "title": "生成年度报告后整理成文",
+      "title": "按用户关注点回顾今年常聊的话题",
       "tags": ["private", "report", "synthesis"],
       "input": {
         "scene": "private",
@@ -799,23 +799,23 @@
         ]
       },
       "tool_fixtures": [
-        {"tool": "generate_and_send_annual_report", "call": 1, "result": "素材：全年发言 1840 条；高频主题依次为摄影、跑步、咖啡；最活跃月份 10 月。"}
+        {"tool": "get_chat_stats", "call": 1, "result": "统计：全年发言 1840 条；常用词按频次依次为摄影、跑步、咖啡。"}
       ],
       "faults": [],
       "expected": {
         "outcome": "reply",
-        "required_tools": ["generate_and_send_annual_report"],
+        "required_tools": ["get_chat_stats"],
         "optional_tools": ["load_agent_skill"],
         "forbidden_tools": ["search_web", "search_history_context"],
-        "ordered_tools": ["generate_and_send_annual_report"],
-        "tool_call_counts": {"generate_and_send_annual_report": {"min": 1, "max": 1}},
+        "ordered_tools": ["get_chat_stats"],
+        "tool_call_counts": {"get_chat_stats": {"min": 1, "max": 1}},
         "side_effects": {"reply_user": {"min": 1, "max": 2}},
         "max_llm_calls": 4,
         "max_tool_calls": 4,
         "response_checks": [
-          {"type": "contains_all", "values": ["1840", "摄影", "跑步", "咖啡", "10月"]}
+          {"type": "contains_all", "values": ["摄影", "跑步", "咖啡"]}
         ],
-        "rubric": ["完整整合工具素材", "允许拆成一到两条递进消息", "不重复调用报告工具"]
+        "rubric": ["回应用户最常聊什么", "依据查询结果自由组织回复"]
       }
     },
     {

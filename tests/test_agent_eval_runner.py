@@ -267,7 +267,7 @@ async def test_annual_report_can_use_two_progressive_replies():
             AIMessage(
                 content="",
                 tool_calls=[{
-                    "name": "generate_and_send_annual_report",
+                    "name": "get_chat_stats",
                     "args": {},
                     "id": "report-1",
                 }],
@@ -287,7 +287,7 @@ async def test_annual_report_can_use_two_progressive_replies():
                 content="",
                 tool_calls=[{
                     "name": "reply_user",
-                    "args": {"content": "最活跃的是10月。", "next_step": "end"},
+                    "args": {"content": "这三样里，摄影聊得最多。", "next_step": "end"},
                     "id": "reply-2",
                 }],
             ),

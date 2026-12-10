@@ -5,10 +5,10 @@ import asyncio
 import datetime
 import traceback
 import collections
-from typing import Any
+from typing import Any, Literal
 
 import jieba
-from sqlalchemy import Select, desc, func, extract
+from sqlalchemy import Select, func, extract
 from nonebot.log import logger
 from langchain.tools import tool
 from nonebot_plugin_orm import get_session
@@ -21,197 +21,96 @@ from .tool_results import tool_failure, tool_skipped, tool_success
 from .file_workspace import FileWorkspace
 
 
-def create_report_tool(
+def _frequent_words(messages: list[str], stop_words: list[str]) -> list[dict[str, Any]]:
+    counts = collections.Counter()
+    ignored = set(stop_words)
+    for message in messages:
+        counts.update(
+            word for word in jieba.cut(message)
+            if word not in ignored and re.fullmatch(r"[\u4e00-\u9fa5]{2,}", word)
+        )
+    return [{"word": word, "count": count} for word, count in counts.most_common(8)]
+
+
+def create_chat_stats_tool(
     db_session,
     session_id: str,
     request_id: str | None,
     user_id: str,
-    user_name: str | None,
-    llm_client: Any,
     *,
-    bot_name: str,
     stop_words: list[str],
 ):
-    """
-    创建年度报告工具（限制在当前群聊 session_id 范围内）
-    """
-    _ = llm_client
-
-    @tool("generate_and_send_annual_report")
-    async def generate_and_send_annual_report() -> str:
-        """
-        生成并发送当前群聊的年度报告。
-        包含：个人在本群的统计、性格分析、全群排行榜以及Bot的好感度回顾。
-        """
+    @tool
+    async def get_chat_stats(
+        section: Literal["activity", "topics", "rankings", "overview"] = "overview",
+    ) -> str:
+        """查本群今年的聊天统计。activity 查自己的发言量和活跃时段，topics 查自己的常用词和发言样本，rankings 查本群排行，overview 合并个人统计。"""
         if not user_id:
-            return tool_failure(
-                "missing_user",
-                "当前没有可用于生成报告的用户信息。",
-            )
+            return tool_failure("missing_user", "缺少当前用户信息。")
+        if request_id is not None and not await is_request_active(session_id, request_id):
+            return tool_skipped("request_expired", "这轮请求已结束。")
 
-        if request_id is not None and not await is_request_active(
-            session_id, request_id
-        ):
-            return tool_skipped("request_expired", "这轮请求已结束或取消，没有继续生成报告素材。")
-
+        year = datetime.datetime.now().year
+        group_filters = (
+            ChatHistory.session_id == session_id,
+            ChatHistory.created_at >= datetime.datetime(year, 1, 1),
+            ChatHistory.created_at < datetime.datetime(year + 1, 1, 1),
+        )
+        data: dict[str, Any] = {"year": year}
         try:
-            logger.info(f"开始生成用户 {user_name} 在群 {session_id} 的年度报告...")
-            now = datetime.datetime.now()
-            current_year = now.year
-
-            stmt = Select(ChatHistory).where(
-                ChatHistory.user_id == user_id,
-                ChatHistory.session_id == session_id,
-                extract("year", ChatHistory.created_at) == current_year,
-            )
-            all_msgs = (await db_session.execute(stmt)).scalars().all()
-
-            if not all_msgs:
-                return tool_failure(
-                    "no_report_data",
-                    "用户本群今年暂无可用于年度报告的数据，请简短告知用户。",
-                )
-
-            text_msgs = [
-                m.content for m in all_msgs if m.content_type == "text" and m.content
-            ]
-            total_count = len(all_msgs)
-
-            samples = (
-                random.sample(text_msgs, min(len(text_msgs), 30)) if text_msgs else []
-            )
-            longest_msg = max(text_msgs, key=len) if text_msgs else "无"
-            if len(longest_msg) > 60:
-                longest_msg = longest_msg[:60] + "..."
-
-            active_hour_desc = "潜水员"
-            if all_msgs:
-                hours = [m.created_at.hour for m in all_msgs]
-                top_hour = collections.Counter(hours).most_common(1)[0][0]
-                active_hour_desc = f"{top_hour}点"
-
-            async def get_rank_str(content_type=None, hour_limit=None):
-                stmt = Select(
-                    ChatHistory.user_id, func.count(ChatHistory.msg_id).label("c")
-                ).where(
-                    extract("year", ChatHistory.created_at) == current_year,
-                    ChatHistory.session_id == session_id,
-                )
-
-                if content_type:
-                    stmt = stmt.where(ChatHistory.content_type == content_type)
-                if hour_limit:
-                    stmt = stmt.where(
-                        extract("hour", ChatHistory.created_at) < hour_limit
+            if section == "rankings":
+                rankings = {}
+                for name, conditions in (
+                    ("messages", ()),
+                    ("images", (ChatHistory.content_type == "image",)),
+                    ("before_5am", (extract("hour", ChatHistory.created_at) < 5,)),
+                ):
+                    count = func.count(ChatHistory.msg_id)
+                    stmt = (
+                        Select(ChatHistory.user_id, count)
+                        .where(*group_filters, *conditions)
+                        .group_by(ChatHistory.user_id)
+                        .order_by(count.desc(), ChatHistory.user_id)
+                        .limit(3)
                     )
-
-                stmt = stmt.group_by(ChatHistory.user_id).order_by(desc("c")).limit(3)
-                rows = (await db_session.execute(stmt)).all()
-
-                if not rows:
-                    return "虚位以待"
-
-                rank_items = []
-                for uid, count in rows:
-                    name_stmt = (
-                        Select(ChatHistory.user_name)
-                        .where(ChatHistory.user_id == uid)
-                        .order_by(desc(ChatHistory.created_at))
-                        .limit(1)
+                    entries = []
+                    for uid, total in (await db_session.execute(stmt)).all():
+                        latest_name = (
+                            Select(ChatHistory.user_name)
+                            .where(*group_filters, ChatHistory.user_id == uid)
+                            .order_by(ChatHistory.created_at.desc(), ChatHistory.msg_id.desc())
+                            .limit(1)
+                        )
+                        name_in_group = (await db_session.execute(latest_name)).scalar()
+                        entries.append({"name": name_in_group or str(uid), "count": total})
+                    rankings[name] = entries
+                data["rankings"] = rankings
+            else:
+                personal = (*group_filters, ChatHistory.user_id == user_id)
+                if section in {"activity", "overview"}:
+                    hour = extract("hour", ChatHistory.created_at)
+                    hourly = (await db_session.execute(
+                        Select(hour, func.count(ChatHistory.msg_id)).where(*personal).group_by(hour).order_by(hour)
+                    )).all()
+                    data["message_count"] = sum(total for _, total in hourly)
+                    data["most_active_hour"] = int(max(hourly, key=lambda row: row[1])[0]) if hourly else None
+                if section in {"topics", "overview"}:
+                    texts = (await db_session.execute(
+                        Select(ChatHistory.content).where(*personal, ChatHistory.content_type == "text")
+                    )).scalars()
+                    messages = [text for text in texts if text]
+                    data["frequent_words"] = await asyncio.to_thread(
+                        _frequent_words, messages, stop_words
                     )
-                    latest_name = (await db_session.execute(name_stmt)).scalar()
-                    display_name = latest_name if latest_name else f"用户{uid}"
-                    rank_items.append(f"{display_name}({count})")
-                return ", ".join(rank_items)
-
-            rank_talk = await get_rank_str()
-            rank_img = await get_rank_str(content_type="image")
-            rank_night = await get_rank_str(hour_limit=5)
-
-            stmt_text = (
-                Select(ChatHistory.content)
-                .where(
-                    ChatHistory.session_id == session_id,
-                    extract("year", ChatHistory.created_at) == current_year,
-                    ChatHistory.content_type == "text",
-                    ChatHistory.user_id == user_id,
-                )
-                .order_by(desc(ChatHistory.created_at))
-            )
-
-            rows = (await db_session.execute(stmt_text)).all()
-            sample_text = "\n".join([r[0] for r in rows if r[0]])
-
-            clean_text = re.sub(r"[^\u4e00-\u9fa5]", "", sample_text)
-            words = jieba.lcut(clean_text)
-            filtered = [w for w in words if len(w) > 1 and w not in stop_words]
-            hot_words_str = "、".join(
-                [x[0] for x in collections.Counter(filtered).most_common(8)]
-            )
-
-            relation_stmt = Select(UserRelation).where(UserRelation.user_id == user_id)
-            relation = (await db_session.execute(relation_stmt)).scalar_one_or_none()
-
-            favorability = 0
-            impression_tags = []
-            if relation:
-                favorability = relation.favorability
-                impression_tags = relation.tags if relation.tags else []
-
-            relation_desc = f"好感度: {favorability} (满分100), 印象标签: {', '.join(impression_tags)}"
-            samples_text = "\n".join(samples)
-            report_content = f"""【年度报告素材】
-请根据以下素材生成完整年度报告，并调用 `reply_user(next_step="end")` 发送给用户；不要再调用年度报告工具。
-
-【写作要求】
-1. 不要使用 Markdown 标题、粗体或列表符号。
-2. 可以使用 Emoji 和纯文本分隔线排版。
-3. 语气像群友，不要像正式报告。
-4. 好感度只调整亲疏感：>60 更亲近，<0 中性克制，0-60 友善自然；无论分数高低都不得攻击、羞辱或恶意挖苦用户。
-5. 必须包含：标题行、基础数据、关系回顾、年度热词、群内风云榜、成分分析、{bot_name}寄语。
-6. 成分分析要重点参考发言样本，写得具体一点。
-
-【用户数据】
-用户名: {user_name}
-年份: {current_year}
-累计发言: {total_count}
-活跃时间: {active_hour_desc}
-最长发言片段: {longest_msg}
-年度热词: {hot_words_str}
-
-【{bot_name} 与用户的关系】
-{relation_desc}
-
-【全群排行榜参考】
-龙王榜: {rank_talk}
-斗图榜: {rank_img}
-熬夜榜: {rank_night}
-
-【用户发言样本】
-{samples_text}
-"""
-            return tool_success(
-                "report_material_ready",
-                "年度报告素材已准备完成。",
-                data={
-                    "year": current_year,
-                    "user_id": str(user_id),
-                    "content": report_content,
-                },
-            )
-
+                    data["message_samples"] = [
+                        text[:160] for text in random.sample(messages, min(8, len(messages)))
+                    ]
+            return tool_success("chat_stats", "已查询本群记录。", data=data)
         except Exception as error:
-            logger.error(
-                "收集年度报告素材失败: "
-                f"error_type={type(error).__name__}\n{traceback.format_exc()}"
-            )
-            return tool_failure(
-                "report_generation_failed",
-                "收集年度报告素材失败。",
-                retryable=True,
-            )
+            logger.exception(f"查询本群聊天统计失败: {type(error).__name__}")
+            return tool_failure("chat_stats_failed", "查询群聊统计失败。", retryable=True)
 
-    return generate_and_send_annual_report
+    return get_chat_stats
 
 
 def create_relation_tool(
