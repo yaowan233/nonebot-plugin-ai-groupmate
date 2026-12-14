@@ -385,6 +385,7 @@ class ChatHistory(NulSafeModel):
     __table_args__ = (
         # 覆盖 group_memory 更新查询: WHERE session_id=? AND created_at>? AND content_type IN (...)
         Index("ix_chat_session_time", "session_id", "created_at"),
+        Index("ix_chat_session_type_vector_version", "session_id", "content_type", "vectorized_version"),
         # 覆盖群内表情包热度聚合: session_id + content_type + media_id。
         Index(
             "ix_chat_session_type_media",
