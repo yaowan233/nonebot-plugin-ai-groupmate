@@ -760,7 +760,7 @@ def test_animation_migration_upgrades_both_existing_heads(groupmate_head):
     from pathlib import Path
     from importlib import import_module
 
-    from sqlalchemy import text, create_engine
+    from sqlalchemy import text, inspect, create_engine
     from alembic.script import ScriptDirectory
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
@@ -771,6 +771,13 @@ def test_animation_migration_upgrades_both_existing_heads(groupmate_head):
     script = ScriptDirectory(dir=directory, version_locations=[directory])
     engine = create_engine("sqlite:///:memory:")
     with engine.begin() as connection:
+        history = "nonebot_plugin_ai_groupmate_chathistory"
+        connection.execute(
+            text(
+                f"CREATE TABLE {history} (msg_id INTEGER PRIMARY KEY, session_id VARCHAR NOT NULL, "
+                "content_type VARCHAR NOT NULL, vectorized_version INTEGER NOT NULL DEFAULT 0)"
+            )
+        )
         connection.execute(text("CREATE TABLE nonebot_plugin_ai_groupmate_mediastorage (media_id INTEGER PRIMARY KEY, description TEXT NOT NULL)"))
         connection.execute(text("INSERT INTO nonebot_plugin_ai_groupmate_mediastorage VALUES (1, '旧描述')"))
         connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
@@ -783,7 +790,11 @@ def test_animation_migration_upgrades_both_existing_heads(groupmate_head):
         with Operations.context(context):
             context.run_migrations()
             context.run_migrations()
-        assert set(connection.execute(text("SELECT version_num FROM alembic_version")).scalars()) == {"d1c62a93ab74"}
+        assert set(connection.execute(text("SELECT version_num FROM alembic_version")).scalars()) == {
+            script.get_current_head()
+        }
+        indexes = {index["name"]: index["column_names"] for index in inspect(connection).get_indexes(history)}
+        assert indexes["ix_chat_session_type_vector_version"] == ["session_id", "content_type", "vectorized_version"]
         assert connection.execute(text("SELECT description, animation_version FROM nonebot_plugin_ai_groupmate_mediastorage")).one() == ("旧描述", 0)
     engine.dispose()
 
