@@ -44,12 +44,12 @@ class FakeBatchEmbeddingClient:
 
 
 def make_bad_request_error(message: str):
-    """构造 openai.BadRequestError（响应类型需为 httpx.Response）。"""
-    import httpx
+    """构造 openai.BadRequestError（响应类型需为 httpx2.Response）。"""
+    import httpx2
     import openai
 
-    request = httpx.Request("POST", "http://test")
-    response = httpx.Response(400, request=request)
+    request = httpx2.Request("POST", "http://test")
+    response = httpx2.Response(400, request=request)
     return openai.BadRequestError(message, response=response, body=None)
 
 
@@ -59,12 +59,12 @@ def make_rate_limit_error(
     retry_after: str | None = None,
 ):
     """Construct an openai.RateLimitError with optional retry headers."""
-    import httpx
+    import httpx2
     import openai
 
-    request = httpx.Request("POST", "http://test")
+    request = httpx2.Request("POST", "http://test")
     headers = {"retry-after": retry_after} if retry_after is not None else {}
-    response = httpx.Response(429, request=request, headers=headers)
+    response = httpx2.Response(429, request=request, headers=headers)
     return openai.RateLimitError(message, response=response, body=None)
 
 

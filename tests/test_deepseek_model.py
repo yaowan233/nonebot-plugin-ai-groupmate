@@ -1,7 +1,7 @@
 import json
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from openai import AsyncOpenAI
 from pydantic import SecretStr
@@ -29,7 +29,7 @@ async def test_deepseek_replays_reasoning_across_tool_and_user_turns(streaming):
             message["tool_calls"] = [{"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]
         usage = {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30, "prompt_cache_hit_tokens": 12}
         if not body.get("stream"):
-            return httpx.Response(200, json={"id": "test", "model": "deepseek-flash", "choices": [{"index": 0, "message": message, "finish_reason": "stop"}], "usage": usage})
+            return httpx2.Response(200, json={"id": "test", "model": "deepseek-flash", "choices": [{"index": 0, "message": message, "finish_reason": "stop"}], "usage": usage})
         # Separate reasoning chunks exercise aggregation, not just one parsed response.
         delta = {k: v for k, v in message.items() if k != "reasoning_content"}
         if "tool_calls" in delta:
@@ -41,11 +41,11 @@ async def test_deepseek_replays_reasoning_across_tool_and_user_turns(streaming):
             {"choices": [], "usage": usage},
         ]
         data = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
-        return httpx.Response(200, text=data, headers={"content-type": "text/event-stream"})
+        return httpx2.Response(200, text=data, headers={"content-type": "text/event-stream"})
 
     cfg = ScopedConfig(chat_model="deepseek-flash", chat_base_url="https://api.deepseek.com/v1", chat_api_key="test-key")
     model = create_chat_openai(cfg)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
         sdk = AsyncOpenAI(api_key="test-key", base_url=cfg.chat_base_url, http_client=client, max_retries=0)
         model.root_async_client = sdk
         model.async_client = sdk.chat.completions

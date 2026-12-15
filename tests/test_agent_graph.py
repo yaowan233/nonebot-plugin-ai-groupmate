@@ -2205,7 +2205,7 @@ async def test_stream_progress_survives_single_call_timeout():
             for _ in range(8):
                 await asyncio.sleep(0.02)
                 yield AIMessageChunk(content="", additional_kwargs={"reasoning_content": "thinking "})
-            yield AIMessageChunk(content="done", usage_metadata={"input_tokens": 3, "output_tokens": 8, "total_tokens": 11})
+            yield AIMessageChunk(content="done", usage_metadata={"input_tokens": 3, "output_tokens": 8, "total_tokens": 11, "input_token_details": {}, "output_token_details": {}})
 
         async def ainvoke(self, messages, **kwargs):
             result = None
@@ -2237,7 +2237,7 @@ async def test_stream_idle_timeout_closes_without_returning_partial_tools(first_
         async def astream(self, messages, **kwargs):
             try:
                 if first_chunk:
-                    yield AIMessageChunk(content="", tool_call_chunks=[{"name": "reply_user", "args": '{"text":', "id": "call", "index": 0}])
+                    yield AIMessageChunk(content="", tool_call_chunks=[{"type": "tool_call_chunk", "name": "reply_user", "args": '{"text":', "id": "call", "index": 0}])
                 await asyncio.Event().wait()
             finally:
                 closed.set()

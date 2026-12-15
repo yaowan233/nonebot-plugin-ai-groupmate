@@ -38,7 +38,8 @@ class DeepSeekChatOpenAI(ChatOpenAI):
     def _preserve_cache_usage(message: BaseMessage, usage: dict) -> None:
         cached = usage.get("prompt_cache_hit_tokens")
         if isinstance(message, AIMessage) and isinstance(cached, int) and message.usage_metadata is not None:
-            details: InputTokenDetails = {**(message.usage_metadata.get("input_token_details") or {})}
+            previous = message.usage_metadata.get("input_token_details")
+            details = previous.copy() if previous else InputTokenDetails()
             details["cache_read"] = cached
             message.usage_metadata = {**message.usage_metadata, "input_token_details": details}
 

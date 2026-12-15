@@ -104,6 +104,7 @@ def _result(response: dict, allowed: set[str]) -> AIMessageChunk:
             "input_token_details": {
                 "cache_read": (usage.get("input_tokens_details") or {}).get("cached_tokens", 0)
             },
+            "output_token_details": {},
         },
     )
 

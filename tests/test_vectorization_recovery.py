@@ -3,6 +3,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
+import httpx2
 import pytest
 from openai import AsyncOpenAI
 
@@ -29,14 +30,14 @@ async def test_embedding_connect_timeout_retries_only_failed_sub_batch(monkeypat
 
     requests: list[list[str]] = []
 
-    async def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx2.Request) -> httpx2.Response:
         import json
 
         inputs = json.loads(request.content)["input"]
         requests.append(inputs)
         if inputs == ["text-20"] and len(requests) <= 3:
-            raise httpx.ConnectTimeout("connection timed out", request=request)
-        return httpx.Response(200, json={
+            raise httpx2.ConnectTimeout("connection timed out", request=request)
+        return httpx2.Response(200, json={
             "data": [
                 {"embedding": [0.1, 0.2], "index": index, "object": "embedding"}
                 for index, _ in enumerate(inputs)
@@ -53,7 +54,7 @@ async def test_embedding_connect_timeout_retries_only_failed_sub_batch(monkeypat
     monkeypatch.setattr(memory.asyncio, "sleep", sleep)
     async with AsyncOpenAI(
         api_key="test-key", base_url="https://embedding.invalid/v1",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
     ) as client:
         operator.emb_client = client
         vectors = await operator._get_batch_text_embeddings([f"text-{i}" for i in range(21)])
@@ -72,20 +73,20 @@ async def test_embedding_retry_budget_does_not_multiply_sdk_or_outer_retries(
 ):
     from nonebot_plugin_ai_groupmate import utils, memory
 
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         if failure == "timeout":
-            raise httpx.ConnectTimeout("timed out", request=request)
+            raise httpx2.ConnectTimeout("timed out", request=request)
         if failure == "connection":
-            raise httpx.ConnectError("unreachable", request=request)
-        return httpx.Response(failure, json={"error": {"message": "test failure"}})
+            raise httpx2.ConnectError("unreachable", request=request)
+        return httpx2.Response(failure, json={"error": {"message": "test failure"}})
 
     monkeypatch.setattr(utils, "DB", chat_operator)
     async with AsyncOpenAI(
         api_key="test-key", base_url="https://embedding.invalid/v1",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
     ) as client:
         chat_operator.emb_client = client
         with pytest.raises(memory.EmbeddingProviderUnavailableError):
