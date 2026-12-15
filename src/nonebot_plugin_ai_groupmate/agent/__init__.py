@@ -2,7 +2,7 @@ import json
 import time
 import asyncio
 import datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from pathlib import Path
 from functools import partial, lru_cache
 from dataclasses import field, replace, dataclass
@@ -169,6 +169,9 @@ from .history_image_tools import create_history_image_tool
 from .qwen_responses_tools import create_qwen_code_interpreter_tool
 from .image_generation_tools import BACKGROUND_IMAGE_PROMPT, IMAGE_GENERATION_PROMPT, create_image_generation_tool
 from .structured_image_resources import load_scoped_message, read_message_images, load_scoped_messages
+
+if TYPE_CHECKING:
+    from langchain_community.callbacks.openai_info import OpenAICallbackHandler
 
 
 async def _finish_db_operation(coro):
@@ -2379,6 +2382,119 @@ async def _build_multimodal_prompt(
     return final_prompt_content
 
 
+async def _record_agent_usage(
+    db_session: AsyncSession,
+    *,
+    session_id: str,
+    request_id: str | None,
+    user_id: str,
+    user_name: str | None,
+    is_private: bool,
+    chat_config: ScopedConfig,
+    vision_metrics: VisionRunMetrics,
+    cb: "OpenAICallbackHandler",
+    graph_result: dict[str, Any],
+    agent_duration_ms: int,
+) -> None:
+    chat_prompt_tokens = max(
+        int(cb.prompt_tokens or 0),
+        int(graph_result.get("llm_input_tokens", 0) or 0),
+    )
+    chat_completion_tokens = max(
+        int(cb.completion_tokens or 0),
+        int(graph_result.get("llm_output_tokens", 0) or 0),
+    )
+    chat_total_tokens = max(
+        int(cb.total_tokens or 0),
+        int(graph_result.get("llm_total_tokens", 0) or 0),
+        chat_prompt_tokens + chat_completion_tokens,
+    )
+    logger.info(
+        f"[Token用量] 输入={chat_prompt_tokens} 输出={chat_completion_tokens} 总计={chat_total_tokens} 费用≈${cb.total_cost:.4f}"
+    )
+    cached_tokens = max(
+        extract_cached_tokens(cb),
+        int(graph_result.get("llm_cached_tokens", 0) or 0),
+    )
+    cache_creation_tokens = max(
+        extract_cache_creation_tokens(cb),
+        int(graph_result.get("llm_cache_creation_tokens", 0) or 0),
+    )
+    cached_input_cost = (
+        chat_config.chat_explicit_cached_input_cost_per_million
+        if _use_explicit_prompt_cache(chat_config)
+        else chat_config.chat_cached_input_cost_per_million
+    )
+    long_cached_input_cost = (
+        chat_config.chat_long_explicit_cached_input_cost_per_million
+        if _use_explicit_prompt_cache(chat_config)
+        else chat_config.chat_long_cached_input_cost_per_million
+    )
+    chat_estimated_cost = estimate_cost(
+        prompt_tokens=chat_prompt_tokens,
+        completion_tokens=chat_completion_tokens,
+        cached_tokens=cached_tokens,
+        cache_creation_tokens=cache_creation_tokens,
+        callback_cost=float(cb.total_cost or 0.0),
+        input_cost_per_million=chat_config.chat_input_cost_per_million,
+        output_cost_per_million=chat_config.chat_output_cost_per_million,
+        cached_input_cost_per_million=cached_input_cost,
+        cache_creation_input_cost_per_million=chat_config.chat_cache_creation_input_cost_per_million,
+        long_context_threshold_tokens=chat_config.chat_long_context_threshold_tokens,
+        long_input_cost_per_million=chat_config.chat_long_input_cost_per_million,
+        long_output_cost_per_million=chat_config.chat_long_output_cost_per_million,
+        long_cached_input_cost_per_million=long_cached_input_cost,
+        long_cache_creation_input_cost_per_million=chat_config.chat_long_cache_creation_input_cost_per_million,
+    )
+    vision_estimated_cost = estimate_cost(
+        prompt_tokens=vision_metrics.prompt_tokens,
+        completion_tokens=vision_metrics.completion_tokens,
+        cached_tokens=0,
+        callback_cost=0.0,
+        input_cost_per_million=plugin_config.vision_input_cost_per_million,
+        output_cost_per_million=plugin_config.vision_output_cost_per_million,
+        cached_input_cost_per_million=plugin_config.vision_input_cost_per_million,
+    )
+    estimated_cost = chat_estimated_cost + vision_estimated_cost
+    chat_model = chat_config.chat_model or chat_config.base_model
+    usage_model = (
+        f"{chat_model} + {plugin_config.vision_model}"
+        if vision_metrics.calls and plugin_config.vision_model
+        else chat_model
+    )
+    if vision_metrics.calls:
+        logger.info(
+            f"[视觉模型用量] 调用={vision_metrics.calls} 输入={vision_metrics.prompt_tokens} 输出={vision_metrics.completion_tokens} 总计={vision_metrics.total_tokens} 费用≈${vision_estimated_cost:.4f}"
+        )
+    await record_token_usage(
+        db_session,
+        session_id=session_id,
+        session_type="private" if is_private else "group",
+        user_id=user_id,
+        user_name=user_name,
+        model=usage_model,
+        request_id=request_id,
+        prompt_tokens=chat_prompt_tokens + vision_metrics.prompt_tokens,
+        completion_tokens=chat_completion_tokens + vision_metrics.completion_tokens,
+        cached_tokens=cached_tokens,
+        cache_creation_tokens=cache_creation_tokens,
+        total_tokens=chat_total_tokens + vision_metrics.total_tokens,
+        estimated_cost=estimated_cost,
+        agent_llm_calls=int(graph_result.get("llm_call_count", 0) or 0)
+        + vision_metrics.calls,
+        agent_tool_calls=int(graph_result.get("tool_count", 0) or 0),
+        agent_duration_ms=agent_duration_ms,
+        agent_tool_timeouts=int(graph_result.get("tool_timeout_count", 0) or 0),
+        agent_tool_timeout_tools=list(graph_result.get("tool_timeout_names", [])),
+        agent_result_truncations=int(
+            graph_result.get("tool_result_truncation_count", 0) or 0
+        ),
+        agent_side_effect_deduplications=int(
+            graph_result.get("side_effect_duplicate_count", 0) or 0
+        ),
+    )
+
+
 async def choice_response_strategy(
     db_session: AsyncSession,
     session_id: str,
@@ -2680,102 +2796,18 @@ async def choice_response_strategy(
             )
             await _safe_rollback(db_session)
         _log_agent_run_summary(session_id, graph_result, request_id)
-        chat_prompt_tokens = max(
-            int(cb.prompt_tokens or 0),
-            int(graph_result.get("llm_input_tokens", 0) or 0),
-        )
-        chat_completion_tokens = max(
-            int(cb.completion_tokens or 0),
-            int(graph_result.get("llm_output_tokens", 0) or 0),
-        )
-        chat_total_tokens = max(
-            int(cb.total_tokens or 0),
-            int(graph_result.get("llm_total_tokens", 0) or 0),
-            chat_prompt_tokens + chat_completion_tokens,
-        )
-        logger.info(
-            f"[Token用量] 输入={chat_prompt_tokens} 输出={chat_completion_tokens} 总计={chat_total_tokens} 费用≈${cb.total_cost:.4f}"
-        )
-        cached_tokens = max(
-            extract_cached_tokens(cb),
-            int(graph_result.get("llm_cached_tokens", 0) or 0),
-        )
-        cache_creation_tokens = max(
-            extract_cache_creation_tokens(cb),
-            int(graph_result.get("llm_cache_creation_tokens", 0) or 0),
-        )
-        cached_input_cost = (
-            chat_config.chat_explicit_cached_input_cost_per_million
-            if _use_explicit_prompt_cache(chat_config)
-            else chat_config.chat_cached_input_cost_per_million
-        )
-        long_cached_input_cost = (
-            chat_config.chat_long_explicit_cached_input_cost_per_million
-            if _use_explicit_prompt_cache(chat_config)
-            else chat_config.chat_long_cached_input_cost_per_million
-        )
-        chat_estimated_cost = estimate_cost(
-            prompt_tokens=chat_prompt_tokens,
-            completion_tokens=chat_completion_tokens,
-            cached_tokens=cached_tokens,
-            cache_creation_tokens=cache_creation_tokens,
-            callback_cost=float(cb.total_cost or 0.0),
-            input_cost_per_million=chat_config.chat_input_cost_per_million,
-            output_cost_per_million=chat_config.chat_output_cost_per_million,
-            cached_input_cost_per_million=cached_input_cost,
-            cache_creation_input_cost_per_million=chat_config.chat_cache_creation_input_cost_per_million,
-            long_context_threshold_tokens=chat_config.chat_long_context_threshold_tokens,
-            long_input_cost_per_million=chat_config.chat_long_input_cost_per_million,
-            long_output_cost_per_million=chat_config.chat_long_output_cost_per_million,
-            long_cached_input_cost_per_million=long_cached_input_cost,
-            long_cache_creation_input_cost_per_million=chat_config.chat_long_cache_creation_input_cost_per_million,
-        )
-        vision_estimated_cost = estimate_cost(
-            prompt_tokens=vision_metrics.prompt_tokens,
-            completion_tokens=vision_metrics.completion_tokens,
-            cached_tokens=0,
-            callback_cost=0.0,
-            input_cost_per_million=plugin_config.vision_input_cost_per_million,
-            output_cost_per_million=plugin_config.vision_output_cost_per_million,
-            cached_input_cost_per_million=plugin_config.vision_input_cost_per_million,
-        )
-        estimated_cost = chat_estimated_cost + vision_estimated_cost
-        chat_model = chat_config.chat_model or chat_config.base_model
-        usage_model = (
-            f"{chat_model} + {plugin_config.vision_model}"
-            if vision_metrics.calls and plugin_config.vision_model
-            else chat_model
-        )
-        if vision_metrics.calls:
-            logger.info(
-                f"[视觉模型用量] 调用={vision_metrics.calls} 输入={vision_metrics.prompt_tokens} 输出={vision_metrics.completion_tokens} 总计={vision_metrics.total_tokens} 费用≈${vision_estimated_cost:.4f}"
-            )
-        await record_token_usage(
+        await _record_agent_usage(
             db_session,
             session_id=session_id,
-            session_type="private" if is_private else "group",
+            request_id=request_id,
             user_id=user_id,
             user_name=user_name,
-            model=usage_model,
-            request_id=request_id,
-            prompt_tokens=chat_prompt_tokens + vision_metrics.prompt_tokens,
-            completion_tokens=chat_completion_tokens + vision_metrics.completion_tokens,
-            cached_tokens=cached_tokens,
-            cache_creation_tokens=cache_creation_tokens,
-            total_tokens=chat_total_tokens + vision_metrics.total_tokens,
-            estimated_cost=estimated_cost,
-            agent_llm_calls=int(graph_result.get("llm_call_count", 0) or 0)
-            + vision_metrics.calls,
-            agent_tool_calls=int(graph_result.get("tool_count", 0) or 0),
+            is_private=is_private,
+            chat_config=chat_config,
+            vision_metrics=vision_metrics,
+            cb=cb,
+            graph_result=graph_result,
             agent_duration_ms=agent_duration_ms,
-            agent_tool_timeouts=int(graph_result.get("tool_timeout_count", 0) or 0),
-            agent_tool_timeout_tools=list(graph_result.get("tool_timeout_names", [])),
-            agent_result_truncations=int(
-                graph_result.get("tool_result_truncation_count", 0) or 0
-            ),
-            agent_side_effect_deduplications=int(
-                graph_result.get("side_effect_duplicate_count", 0) or 0
-            ),
         )
 
         # 5. 统一提交 db_session（reply_user / send_meme_image 只 add 不 commit）

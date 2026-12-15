@@ -19,6 +19,8 @@
 
 本插件主体使用 langchain 的 agent 进行决策，由 langchain 调用 tools 进行一系列任务。
 
+想用自己的 ChatGPT 订阅模拟群聊或私聊？请看[如何授权并启用 ChatGPT 订阅](#chatgpt-订阅授权)。
+
 ### 跨群观察（试验功能）
 
 配置联动群后，Bot 会从与自己近期有互动的群中低频观察真人文本，提取有来源的活动或项目线索。在同一联动组的另一个群遇到相关问题时，这些线索可作为回答背景。明确 @ Bot 后，也可以让它去另一个联动群询问并在得到答复后回来反馈。Bot 也会在活跃联动群讨论同一事件时，按相关性判断是否主动分享线索。
@@ -185,9 +187,45 @@ curl http://127.0.0.1:6333/collections/media_collection_v3
 
 ## ⚙️ 配置
 
-个人模拟实例可以通过 [ChatGPT 订阅接入指南](docs/chatgpt-simulation.md) 用同一份授权回放多个群聊和私聊角色。此模式默认关闭。
+### ChatGPT 订阅授权
 
-配置说明
+此模式默认关闭，仅适用于全部消息都由你自己生成的个人模拟实例。开启后，同一进程内所有群聊和私聊的主回复都会使用你的订阅。接入真实用户前，请关闭此模式，恢复常规 API 配置。
+
+**1. 在运行 Bot 的机器上发起登录**
+
+用运行 Bot 的系统账号，在插件仓库根目录打开终端，执行以下命令。通过包管理器安装的用户可在 Bot 的虚拟环境中运行 `python "<插件安装目录>/chatgpt_auth.py" login`，后面的命令同理。
+
+```sh
+uv run python src/nonebot_plugin_ai_groupmate/chatgpt_auth.py login
+```
+
+在浏览器中选择 ChatGPT 账号和工作区，确认授权。若浏览器没有自动打开，在命令末尾加 `--manual` 获取临时链接。浏览器需要能访问登录进程的本机回调地址 `127.0.0.1:1455`，请在 4 分钟内完成授权。请勿分享登录链接、回调地址或凭据。
+
+**2. 验证授权并查看可用模型**
+
+```sh
+uv run python src/nonebot_plugin_ai_groupmate/chatgpt_auth.py models
+```
+
+能列出模型说明授权可用。`status` 只检查本地授权文件是否存在。
+
+**3. 在 NoneBot 项目的 `.env` 中启用并重启 Bot**
+
+以下示例使用 GPT-6.3 Astra Low。请以第 2 步返回的模型标识为准。
+
+```dotenv
+GROUPMATE_CHATGPT_SIMULATION_MODEL=gpt-6.3-astra
+GROUPMATE_CHATGPT_REASONING_EFFORT=low
+```
+
+按示例配置后，启动日志应出现 `[ChatGPTPlan] 主回复已启用 model=gpt-6.3-astra reasoning=low`。发言判断、独立视觉模型、生图和向量检索等仍使用原配置，可能单独计费。
+
+**关闭或退出**时，从 `.env` 和启动环境中移除上述两个变量并重启 Bot。若还要断开账号，先停用该实例，再运行 `uv run python src/nonebot_plugin_ai_groupmate/chatgpt_auth.py logout`。
+
+凭据目录、端口冲突处理和单条消息回放见 [ChatGPT 订阅接入指南](docs/chatgpt-simulation.md)。
+
+### 配置说明
+
 | 配置项 | 必填 | 默认值 | 说明 |
 |:-----:|:----:|:----:|:----:|
 | ai_groupmate__bot_name | 否 | `"bot"` | bot 名 |
