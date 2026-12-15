@@ -185,6 +185,8 @@ curl http://127.0.0.1:6333/collections/media_collection_v3
 
 ## ⚙️ 配置
 
+个人模拟实例可以通过 [ChatGPT 订阅接入指南](docs/chatgpt-simulation.md) 用同一份授权回放多个群聊和私聊角色。此模式默认关闭。
+
 配置说明
 | 配置项 | 必填 | 默认值 | 说明 |
 |:-----:|:----:|:----:|:----:|

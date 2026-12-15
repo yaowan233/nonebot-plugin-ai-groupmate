@@ -66,8 +66,10 @@ from .meme_tools import (
 )
 from .media_tools import create_read_media_tools
 from .reply_tools import create_reply_tool
+from .task_rounds import create_round_tool
 from ..brain.tools import create_coordination_tool
 from ..concurrency import agent_run_gate, configure_concurrency
+from .chatgpt_plan import ChatGPTPlan
 from .common_tools import (
     finish,
     calculate_expression,
@@ -98,14 +100,14 @@ from .prompt_cache import (
 )
 from .recall_tools import create_recall_message_tool
 from .task_privacy import TaskAudience, protect_tool
-from .task_rounds import create_round_tool
 from .task_records import TASK_RECORD_PROMPT, task_record_context, create_task_record_tools
 from .turn_context import TurnHistoryResolver, build_current_request_boundary
+from ..chatgpt_auth import PlanError
 from .contact_tools import create_contact_tools
 from .forward_tools import create_read_forward_message_tool
 from .group_feeling import prepare_main_group_review
 from .private_tools import create_private_message_tool
-from .profile_tools import create_chat_stats_tool, create_relation_tool
+from .profile_tools import create_relation_tool, create_chat_stats_tool
 from .task_delivery import TaskBinding, inbox_context
 from ..media_message import LazyMediaRegistry, extract_media_message_refs
 from ..message_trace import trace_id
@@ -1095,6 +1097,16 @@ def _build_active_thread_messages(
     ]
 
 
+def _turn_chat_config(
+    session_id: str, user_id: str, is_private: bool, plan: ChatGPTPlan | None
+) -> ScopedConfig:
+    if plan is not None:
+        return plan.config(plugin_config)
+    return resolve_session_chat_config(
+        session_id=session_id, user_id=user_id, is_private=is_private, global_config=plugin_config,
+    )
+
+
 async def create_chat_graph(
     db_session,
     session_id: str,
@@ -1119,6 +1131,7 @@ async def create_chat_graph(
     reaction_required: bool = False,
     structured_messages: dict[tuple[str, str], StructuredSnapshot] | None = None,
     platform_override: str = "",
+    plan: ChatGPTPlan | None = None,
 ) -> tuple[Any, list[Any], str]:
     """创建 LangGraph 聊天图"""
     if meme_required:
@@ -1128,12 +1141,7 @@ async def create_chat_graph(
         proactive_reaction_only = False
     tool_current_message_id = None if proactive_observation else resolve_current_message_id(event)
     resolved_platform = adapter_name(bot) if bot is not None else platform_override or "unknown"
-    chat_config = resolve_session_chat_config(
-        session_id=session_id,
-        user_id=str(user_id),
-        is_private=is_private,
-        global_config=plugin_config,
-    )
+    chat_config = _turn_chat_config(session_id, str(user_id), is_private, plan)
     meme_send_count = max(1, min(int(meme_send_count), MAX_MEME_SEND_COUNT))
     relation_context = await get_user_relation_context(db_session, user_id, user_name)
     task_binding = TaskBinding()
@@ -1316,7 +1324,9 @@ async def create_chat_graph(
         user_id=str(user_id),
         is_private=is_private,
     )
-    if model_owner is None:
+    if plan is not None:
+        model = plan
+    elif model_owner is None:
         model = get_chat_model()
     elif model_owner[0] == "private":
         model = get_private_chat_model(model_owner[1])
@@ -2393,17 +2403,14 @@ async def choice_response_strategy(
     repeat_text: str | None = None,
     proactive_observation: bool = False,
     direct_conversation: bool = False,
+    plan: ChatGPTPlan | None = None,
 ) -> ResponseMessage:
     """
     使用LangGraph Agent决定回复策略
     """
     meme_send_count = max(1, min(int(meme_send_count), MAX_MEME_SEND_COUNT))
     try:
-        chat_config = resolve_session_chat_config(
-            session_id=session_id,
-            user_id=str(user_id),
-            is_private=is_private,
-        )
+        chat_config = _turn_chat_config(session_id, str(user_id), is_private, plan)
         image_workspace = FileWorkspace(plugin_data_dir / "agent_files", session_id=session_id, user_id=str(user_id), bot_id=str(bot_id or plugin_config.bot_name), is_private=is_private)
         member_snapshot = group_members
         if not is_private and interface is not None and member_snapshot is None:
@@ -2449,6 +2456,7 @@ async def choice_response_strategy(
             proactive_observation=proactive_observation,
             reaction_required=reaction_required,
             structured_messages=structured_messages if history_variant == "structured" else None,
+            plan=plan,
         )
 
         # 1. 获取多模态格式的历史消息列表 (List[BaseMessage])
@@ -2788,12 +2796,18 @@ async def choice_response_strategy(
 
         return ResponseMessage(need_reply=False, text=None)
 
+    except PlanError as error:
+        await _safe_rollback(db_session)
+        logger.warning(f"ChatGPT 订阅请求失败 session={session_id} {error}")
+        return ResponseMessage(need_reply=True, text=str(error))
     except asyncio.TimeoutError:
         # A per-call LLM timeout is an expected, recoverable upstream failure.
         # The graph node has logged the call details already, so avoid reporting
         # it as an unhandled Agent exception to error monitoring.
         logger.warning(f"Agent LLM 调用超时，已跳过本轮回复 - session: {session_id}")
         await _safe_rollback(db_session)
+        if plan is not None:
+            return ResponseMessage(need_reply=True, text="ChatGPT 请求超时，请稍后重试。")
         notice = _scoped_model_error_notice(
             asyncio.TimeoutError(),
             resolve_session_model_owner(

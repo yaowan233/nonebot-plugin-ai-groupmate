@@ -1191,6 +1191,11 @@ async def run_suite(
 
 
 def _create_model(args: argparse.Namespace, model_name: str) -> Any:
+    if args.api_format == "chatgpt":
+        _ensure_nonebot()
+        from nonebot_plugin_ai_groupmate.agent.chatgpt_plan import ChatGPTPlan
+
+        return ChatGPTPlan(model_name, reasoning_effort=getattr(args, "reasoning_effort", None))
     api_key = os.getenv(args.api_key_env, "").strip()
     if not api_key:
         raise ValueError(f"环境变量 {args.api_key_env} 未设置")
@@ -1233,10 +1238,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset", type=Path, default=DATASET_PATH)
     parser.add_argument("--case", action="append", dest="case_ids", help="只运行指定用例，可重复传入")
     parser.add_argument("--category", action="append", dest="categories", help="只运行指定分类，可重复传入")
-    parser.add_argument("--model", default=os.getenv("EVAL_MODEL", "qwen3.7-plus"))
+    parser.add_argument("--model", default=os.getenv("EVAL_MODEL"))
     parser.add_argument("--judge-model", default=None, help="Judge 模型；默认与被测模型相同")
     parser.add_argument("--judge", action="store_true", help="启用语义和 rubric Judge")
-    parser.add_argument("--api-format", choices=("openai", "anthropic"), default="openai")
+    parser.add_argument("--api-format", choices=("openai", "anthropic", "chatgpt"), default="openai")
     parser.add_argument("--api-key-env", default="EVAL_API_KEY", help="保存 API Key 的环境变量名")
     parser.add_argument("--base-url", default=os.getenv("EVAL_BASE_URL", DEFAULT_BASE_URL))
     parser.add_argument("--temperature", type=float, default=0.0)
@@ -1278,6 +1283,9 @@ def main(argv: list[str] | None = None) -> int:
         for case in cases:
             print(f"- {case['id']} [{case['category']}] {case['title']}")
         return 0
+    if args.api_format == "chatgpt" and not args.model:
+        parser.error("请用 --model 指定 ChatGPT 授权工具 models 列出的模型")
+    args.model = args.model or "qwen3.7-plus"
     try:
         model = _create_model(args, args.model)
         judge_model_name = (args.judge_model or args.model) if args.judge else None

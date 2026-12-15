@@ -101,6 +101,17 @@ from .group_daily_quota import (
     get_private_user_daily_quota_status,
     build_private_quota_exhausted_message,
 )
+from .image_preparation import (
+    ANIMATED_MARK,
+    ANIMATION_NOTE,
+    ANIMATION_ANNOTATION_VERSION,
+    PreparedImage,
+    is_animated,
+    image_suffix,
+    prepare_image,
+    mark_animation_description,
+)
+from .agent.chatgpt_plan import simulation_plan
 from .agent.turn_context import TurnHistoryResolver, bind_turn_history, build_turn_context, is_one_to_one_exchange
 from .brain.observations import record_message, configured_space, poll_observations, prune_observations, record_interaction
 from .group_model_config import (
@@ -124,16 +135,6 @@ from .agent.command_delivery import send_command_image
 from .agent.web_image_search import is_explicit_web_image_search_request
 from .history_index_backfill import backfill_one, has_pending_backfill
 from .agent.structured_context import load_structured_context_safely
-from .image_preparation import (
-    ANIMATED_MARK,
-    ANIMATION_NOTE,
-    ANIMATION_ANNOTATION_VERSION,
-    PreparedImage,
-    is_animated,
-    image_suffix,
-    prepare_image,
-    mark_animation_description,
-)
 
 
 async def _safe_rollback(db_session) -> None:
@@ -207,6 +208,9 @@ async def _load_group_affinity_state() -> None:
 
 @get_driver().on_startup
 async def _load_webui_runtime_config() -> None:
+    plan = simulation_plan()
+    if plan is not None:
+        logger.info(f"[ChatGPTPlan] 主回复已启用 model={plan.model} reasoning={plan.effort or 'default'}")
     try:
         async with get_session() as db_session:
             changed_fields = await load_runtime_config_overrides(db_session)
@@ -1887,14 +1891,18 @@ async def handle_reply_request(request: ReplyRequest) -> None:
     previous_sent = participation.state(participation_key).last_sent
     group_quota_limit = plugin_config.global_model_daily_group_limit
     private_quota_limit = plugin_config.global_model_daily_private_user_limit
+    # Pin one route through admission, accounting and the entire tool loop.
+    plan = None if proactive_observation else simulation_plan()
     uses_global_model_quota = (
-        not is_private
+        plan is None
+        and not is_private
         and plugin_config.global_model_daily_group_limit_enabled
         and group_quota_limit > 0
         and not has_group_model_config(session.scene.id)
     )
     uses_private_model_quota = (
-        is_private
+        plan is None
+        and is_private
         and plugin_config.global_model_daily_private_user_limit_enabled
         and private_quota_limit > 0
         and not has_private_model_config(user_id)
@@ -2249,6 +2257,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                         repeat_text=repeat_text,
                         proactive_observation=proactive_observation,
                         direct_conversation=direct_conversation,
+                        plan=plan,
                     ),
                     timeout=agent_run_timeout_seconds(plugin_config),
                 )
