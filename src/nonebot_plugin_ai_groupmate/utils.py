@@ -8,7 +8,7 @@ from functools import lru_cache
 from collections.abc import Sequence
 
 import tiktoken
-from PIL import Image
+from PIL import Image, ImageOps
 from tqdm import tqdm
 from nonebot import logger
 from sqlalchemy import Select, Update, or_, and_
@@ -22,6 +22,7 @@ from .memory import (
     EmbeddingProviderUnavailableError,
     CollectionEmbeddingConfigMismatchError,
 )
+from .image_preparation import shrink_oversized_still
 
 
 def generate_file_hash(file_data: bytes) -> str:
@@ -69,6 +70,11 @@ def check_and_compress_image_bytes(
         if img.format:
             image_format = img.format
 
+        # 大图先缩放，避免按原始分辨率反复编码。保存时将 EXIF 方向应用到像素。
+        resized = shrink_oversized_still(img)
+        if resized:
+            img = ImageOps.exif_transpose(img)
+
         # JPEG 不支持透明通道 (RGBA)，必须转 RGB
         if image_format == "JPEG" and img.mode in ("RGBA", "P"):
             img = img.convert("RGB")
@@ -79,7 +85,10 @@ def check_and_compress_image_bytes(
 
         # 3. 尝试降低质量压缩 (Quality Loop)
         # 注意：PNG 格式忽略 quality 参数，会直接跳过或无效循环
-        if image_format != "PNG":
+        if resized and image_format == "PNG":
+            img.save(compressed_image, format="PNG", optimize=True)
+            compressed_size = compressed_image.tell()
+        elif image_format != "PNG":
             while quality >= 10:
                 compressed_image.seek(0)
                 compressed_image.truncate(0)

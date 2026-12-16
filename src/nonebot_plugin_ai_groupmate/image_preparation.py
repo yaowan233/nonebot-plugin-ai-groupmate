@@ -4,11 +4,13 @@ import io
 import math
 import base64
 from bisect import bisect_right
+from threading import Lock
 from dataclasses import dataclass
 
 from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageStat, ImageChops
 
 MAX_IMAGE_PIXELS = 40_000_000
+MAX_STILL_PIXELS = 80_000_000
 MAX_MODEL_SIDE = 2048
 MAX_MODEL_BYTES = 8 * 1024 * 1024
 MAX_ANIMATION_FRAMES = 9
@@ -17,6 +19,7 @@ MAX_SOURCE_FRAMES = 2000
 MAX_ANIMATION_PIXELS = 300_000_000
 SHEET_SIDE = 1536
 SHEET_GAP = 6
+_large_decode_lock = Lock()
 ANIMATED_MARK = "动图："
 ANIMATION_ANNOTATION_VERSION = 1
 ANIMATION_NOTE = "灰色细缝隔开、左上角黑底白字编号的多格画面，是同一张动图按时间顺序截取的关键帧；按编号连起来理解动作、表情和文字的变化，不要当成多格漫画或多张图片。关键帧未必等时间间隔，不据此推断精确速度。描述动图本身，不要提编号、格子或拼图。"
@@ -24,6 +27,24 @@ ANIMATION_NOTE = "灰色细缝隔开、左上角黑底白字编号的多格画�
 
 class ImagePreparationError(ValueError):
     """Invalid image content or a permanent preview resource limit."""
+
+
+def shrink_oversized_still(image: Image.Image) -> bool:
+    """Shrink a freshly opened large still in place, before loading or copying it."""
+    pixels = image.width * image.height
+    if pixels <= MAX_IMAGE_PIXELS:
+        return False
+    if (pixels > MAX_STILL_PIXELS or image.format not in {"JPEG", "PNG", "WEBP", "BMP"}
+            or getattr(image, "n_frames", 1) != 1):
+        raise ImagePreparationError("image exceeds the pixel limit")
+
+    # Give Pillow an aspect-correct target so its JPEG decoder can downsample
+    # during decode. Other formats can need a full raster; admit one at a time.
+    scale = min(MAX_MODEL_SIDE, math.isqrt(MAX_IMAGE_PIXELS)) / max(image.size)
+    target = (math.ceil(image.width * scale), math.ceil(image.height * scale))
+    with _large_decode_lock:
+        image.thumbnail(target, reducing_gap=1.0 if image.format == "JPEG" else 2.0)
+    return True
 
 
 def is_animated(data: bytes) -> bool:
@@ -178,8 +199,7 @@ def prepare_image(data: bytes, *, max_frames: int = MAX_ANIMATION_FRAMES) -> Pre
 
 def _prepare_image(data: bytes, max_frames: int) -> PreparedImage:
     with Image.open(io.BytesIO(data)) as image:
-        if image.width * image.height > MAX_IMAGE_PIXELS:
-            raise ValueError("image exceeds the pixel limit")
+        shrink_oversized_still(image)
         count = getattr(image, "n_frames", 1)
         if count > MAX_SOURCE_FRAMES:
             raise ValueError("animation exceeds the frame limit")

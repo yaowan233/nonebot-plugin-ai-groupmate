@@ -14,6 +14,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from ..config import ScopedConfig
 from .web_image_search import WebDetectionError, _safe_web_url, _clean_page_title
+from ..image_preparation import shrink_oversized_still
 
 IMAGE_UPLOAD_URL = "https://serpapi.com/image"
 LENS_SEARCH_URL = "https://serpapi.com/search.json"
@@ -37,12 +38,11 @@ def prepare_serpapi_image(image_bytes: bytes) -> tuple[bytes, str, str]:
     """Preserve small supported originals; compress other images below 500 KB."""
     try:
         with Image.open(BytesIO(image_bytes)) as image:
-            if image.width * image.height > 40_000_000:
-                raise ValueError("image dimensions too large")
+            resized = shrink_oversized_still(image)
             image.seek(0)
             image.load()
             formats = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"), "WEBP": ("webp", "image/webp")}
-            if image.format in formats and len(image_bytes) <= MAX_UPLOAD_BYTES:
+            if not resized and image.format in formats and len(image_bytes) <= MAX_UPLOAD_BYTES:
                 extension, mime = formats[image.format]
                 return image_bytes, extension, mime
             oriented = ImageOps.exif_transpose(image).convert("RGBA")
@@ -57,7 +57,7 @@ def prepare_serpapi_image(image_bytes: bytes) -> tuple[bytes, str, str]:
                     if len(data) <= MAX_UPLOAD_BYTES:
                         return data, "jpg", "image/jpeg"
                 flattened = flattened.resize((max(1, flattened.width * 3 // 4), max(1, flattened.height * 3 // 4)))
-    except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError):
+    except (OSError, ValueError, EOFError, SyntaxError, UnidentifiedImageError, Image.DecompressionBombError):
         pass
     raise WebDetectionError("source_image_invalid", "图片无法解码或压缩，请换一张有效图片。")
 
