@@ -11,6 +11,7 @@ from collections.abc import Sequence, AsyncIterator
 import httpx
 from nonebot import get_driver
 from httpx_sse import aconnect_sse
+from nonebot.log import logger
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -109,15 +110,85 @@ def _result(response: dict, allowed: set[str]) -> AIMessageChunk:
     )
 
 
-def _failure(status: int, code: str = "") -> PlanError:
-    if status == 401:
-        return PlanError("ChatGPT 授权已失效，请在本机重新登录。")
-    if status == 429 or code in {
-        "subscription_sharing_usage_limit_exceeded",
-        "subscription_sharing_usage_unavailable",
-    }:
-        return PlanError("ChatGPT 订阅额度暂不可用，请检查用量和重置时间。")
-    return PlanError(f"ChatGPT 请求未完成（HTTP {status}），请检查模型和授权。")
+_RETRY_DELAY = 0.5
+_TRANSIENT_CODES = {
+    "server_error", "internal_server_error", "service_unavailable", "temporarily_unavailable",
+    "overloaded_error", "model_overloaded", "gateway_timeout",
+}
+_QUOTA_CODES = {"subscription_sharing_usage_limit_exceeded", "subscription_sharing_usage_unavailable", "insufficient_quota"}
+_INCOMPLETE_REASONS = {"max_output_tokens", "max_messages", "content_filter", "steered", "reasoning_deadline_exceeded"}
+_IMAGE_CODES = {
+    "invalid_image", "invalid_image_format", "image_too_large", "image_file_too_large", "image_parse_error",
+    "invalid_image_url", "failed_to_download_image", "invalid_base64_image", "unsupported_image_media_type",
+    "image_too_small", "invalid_image_mode", "empty_image_file", "image_file_not_found",
+}
+_KNOWN_CODES = _TRANSIENT_CODES | _QUOTA_CODES | _IMAGE_CODES | {
+    "rate_limit_exceeded", "invalid_request_error", "invalid_prompt", "context_length_exceeded",
+    "model_not_found", "content_filter", "content_policy_violation", "image_content_policy_violation",
+    "authentication_error", "permission_denied", "data_residency_mismatch", "vector_store_timeout",
+}
+
+
+def _safe_label(value: object, allowed: set[str]) -> str:
+    # Even code/reason may contain untrusted text. Never log the raw event or message.
+    if value is None:
+        return "-"
+    return value if isinstance(value, str) and value in allowed else "unknown"
+
+
+class _RequestFailure(PlanError):
+    def __init__(self, status: int | None, event: str, data: dict | None = None):
+        self.status = status
+        self.event = event
+        data = data or {}
+        response = data.get("response")
+        if not isinstance(response, dict):
+            response = {}
+        error = response.get("error") or data.get("error")
+        code = data.get("code")
+        if isinstance(error, dict):
+            code = error.get("code") or code or error.get("type")
+        details = response.get("incomplete_details") or data.get("incomplete_details")
+        self.code = _safe_label(code, _KNOWN_CODES)
+        self.reason = _safe_label(details.get("reason") if isinstance(details, dict) else None, _INCOMPLETE_REASONS)
+        super().__init__(self._message())
+
+    @property
+    def transient(self) -> bool:
+        return (
+            self.status in {500, 502, 503, 504}
+            or self.event == "connect_error"
+            or (self.event in {"response.failed", "error"} and self.code in _TRANSIENT_CODES)
+        )
+
+    def _message(self) -> str:
+        if self.status == 401:
+            return "ChatGPT 授权已失效，请在本机重新登录。"
+        if self.code in _QUOTA_CODES:
+            return "ChatGPT 订阅额度暂不可用，请检查用量和重置时间。"
+        if self.code == "rate_limit_exceeded":
+            return "ChatGPT 请求过于频繁，请稍后再试。"
+        if self.status == 429:
+            return "ChatGPT 请求过于频繁或额度暂不可用，请稍后再试。"
+        if self.transient:
+            return "ChatGPT 服务暂时不可用，请稍后再试。"
+        if self.code in _IMAGE_CODES:
+            return "ChatGPT 无法读取本次图片，请换一张图片再试。"
+        if self.code == "model_not_found":
+            return "当前 ChatGPT 模型不可用，请检查模型配置。"
+        if self.code == "context_length_exceeded":
+            return "本轮上下文过长，请精简内容后再试。"
+        if self.reason in {"max_output_tokens", "max_messages"}:
+            return "回复达到长度限制，未能生成完整内容，请分步提问。"
+        if self.reason == "content_filter" or self.code in {"content_filter", "content_policy_violation", "image_content_policy_violation"}:
+            return "本次生成因内容限制停止，请调整请求。"
+        if self.event == "response.incomplete":
+            return "ChatGPT 本次生成未完成，请稍后再试。"
+        if self.event == "response.failed":
+            return "ChatGPT 本次生成失败，请稍后再试。"
+        if self.status == 200:
+            return "ChatGPT 处理请求时出错，请稍后再试。"
+        return f"ChatGPT 请求失败（HTTP {self.status}）。"
 
 
 @dataclass(frozen=True)
@@ -175,40 +246,58 @@ class ChatGPTPlan:
                     "tools": list(self.tools),
                 }
             ]
-        token = None
+        rejected = None
         try:
             async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
                 for attempt in range(2):
-                    token = await asyncio.to_thread(access_token, self.home, token)
-                    async with aconnect_sse(
-                        client,
-                        "POST",
-                        RESOURCE + "/responses",
-                        json=body,
-                        headers={"Authorization": "Bearer " + token},
-                    ) as source:
-                        status = source.response.status_code
-                        if status == 401 and attempt == 0:
-                            continue
-                        if status != 200:
-                            raise _failure(status)
-                        # The plan endpoint sometimes returns SSE without Content-Type.
-                        # Reject conflicting media types and still require response.completed.
-                        source.response.headers.setdefault("content-type", "text/event-stream")
-                        async for event in source.aiter_sse():
-                            if not event.data or event.data == "[DONE]":
-                                continue
-                            data = event.json()
-                            kind = data["type"]
-                            if kind in ("response.failed", "response.incomplete", "error"):
-                                error = (data.get("response") or {}).get("error") or data.get("error") or data
-                                raise _failure(status, error.get("code", ""))
-                            if kind == "response.completed":
-                                yield _result(data["response"], {tool["name"] for tool in self.tools})
-                                return
-                            # Keep the graph idle timer alive without executing deltas.
-                            yield AIMessageChunk(content="")
-                        raise PlanError("ChatGPT 响应中断，未执行本次工具调用。")
+                    token = await asyncio.to_thread(access_token, self.home, rejected)
+                    try:
+                        async with aconnect_sse(
+                            client,
+                            "POST",
+                            RESOURCE + "/responses",
+                            json=body,
+                            headers={"Authorization": "Bearer " + token},
+                        ) as source:
+                            status = source.response.status_code
+                            if status != 200:
+                                raise _RequestFailure(status, "http")
+                            # The plan endpoint sometimes omits Content-Type.
+                            source.response.headers.setdefault("content-type", "text/event-stream")
+                            async for event in source.aiter_sse():
+                                if not event.data or event.data == "[DONE]":
+                                    continue
+                                data = event.json()
+                                kind = data["type"]
+                                if kind in ("response.failed", "response.incomplete", "error"):
+                                    raise _RequestFailure(status, kind, data)
+                                if kind == "response.completed":
+                                    result = _result(data["response"], {tool["name"] for tool in self.tools})
+                                    break
+                                # Only heartbeats escape before completion, never partial text or calls.
+                                yield AIMessageChunk(content="")
+                            else:
+                                raise PlanError("ChatGPT 响应中断，未执行本次工具调用。")
+                    except _RequestFailure as exc:
+                        failure = exc
+                    except (httpx.ConnectError, httpx.ConnectTimeout):
+                        failure = _RequestFailure(None, "connect_error")
+                    else:
+                        yield result
+                        return
+
+                    # Retry just this model request, never the graph or a completed tool.
+                    retry = attempt == 0 and (failure.status == 401 or failure.transient)
+                    logger.warning(
+                        f"[ChatGPTPlan] event={failure.event} status={failure.status} code={failure.code} "
+                        f"reason={failure.reason} attempt={attempt + 1} retry={retry}"
+                    )
+                    if not retry:
+                        raise failure
+                    if failure.status == 401:
+                        rejected = token
+                    else:
+                        await asyncio.sleep(_RETRY_DELAY)
         except PlanError:
             raise
         except Exception as error:
