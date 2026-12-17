@@ -155,6 +155,41 @@ async def test_expired_request_does_not_download_registered_file(tmp_path, incom
     bot.call_api.assert_not_awaited()
 
 
+@pytest.mark.parametrize("peers", [[], ["peer"]])
+def test_deleting_an_upload_seen_by_two_legacy_bots_does_not_restore_it_next_turn(tmp_path, monkeypatch, peers):
+    import hashlib
+
+    from nonebot_plugin_alconna import File
+
+    from nonebot_plugin_ai_groupmate.agent import chat_file_inbox as module
+    from nonebot_plugin_ai_groupmate.agent.chat_file_inbox import ChatFileInbox
+
+    inbox = ChatFileInbox(workspace(tmp_path))
+    item = inbox.register(File(id="both", name="shared.csv"), message_id="event", index=0, group_id="group")
+    path = inbox.directory / (item.file_id + ".json")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record.pop("owner_key")
+    path.unlink()
+    for bot in ("bot", "peer"):
+        scope = hashlib.sha256(json.dumps([bot, "group", "user", False]).encode()).hexdigest()
+        old = tmp_path / "_incoming" / scope
+        old.mkdir()
+        (old / path.name).write_text(json.dumps(record))
+
+    previous = ChatFileInbox(workspace(tmp_path, peer_bot_ids=peers))
+    assert [r.file_id for r in previous.list()] == [item.file_id]
+    assert previous.delete([item.file_id]) == 0
+    following = ChatFileInbox(workspace(tmp_path, bot_id="peer", peer_bot_ids=["bot"]))
+    assert following.list() == []
+    assert path.stat().st_size == 0
+    fresh = following.register(File(id="both", name="shared.csv"), message_id="new", index=0, group_id="group")
+    assert following.get(item.file_id) == fresh
+    following.delete([fresh.file_id])
+    monkeypatch.setattr(module.time, "time", lambda: fresh.received_at + module.FILE_TTL_SECONDS + 10)
+    module.cleanup_chat_file_inbox(tmp_path)
+    assert not path.exists()
+
+
 def test_duplicate_notice_keeps_ownership_and_accepts_missing_url_from_same_upload(tmp_path):
     from nonebot_plugin_alconna import File
 

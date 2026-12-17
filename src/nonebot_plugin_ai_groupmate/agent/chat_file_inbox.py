@@ -78,8 +78,8 @@ class ChatFileInbox:
     def _get(self, file_id: str) -> ReceivedFile:
         path = self._path(file_id)
         try:
-            if path.stat().st_size > 16384:
-                raise ValueError("oversized descriptor")
+            if not 0 < path.stat().st_size <= 16384:
+                raise ValueError("deleted or oversized descriptor")
             item = ReceivedFile(**json.loads(path.read_text(encoding="utf-8")))
             if item.file_id != file_id or time.time() >= item.received_at + FILE_TTL_SECONDS:
                 raise ValueError("expired")
@@ -128,7 +128,14 @@ class ChatFileInbox:
             for artifact in files:
                 self.workspace.delete(artifact.file_id)
             for alias in aliases:
-                self._path(alias.file_id).unlink(missing_ok=True)
+                path = self._path(alias.file_id)
+                if self.workspace.is_private:
+                    path.unlink(missing_ok=True)
+                else:
+                    # A second (possibly offline) Bot can still have this v1 descriptor.
+                    # Reserve the opaque ID until inbox expiry so legacy import cannot
+                    # resurrect it. A genuine new upload can overwrite the empty marker.
+                    path.write_bytes(b"")
             return sum(item.size for item in files)
 
     def register(self, file: File, *, message_id: str, index: int, group_id: str | None, metadata: dict[str, Any] | None = None) -> ReceivedFile:
