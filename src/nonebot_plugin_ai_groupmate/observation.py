@@ -4,7 +4,7 @@ import time
 import random
 from typing import Generic, TypeVar
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import field, dataclass
 from collections.abc import Callable
 
 T = TypeVar("T")
@@ -27,6 +27,7 @@ class _Watch(Generic[T]):
     messages: int = 0
     opening_messages: int = 0
     reviewed_opening: str = ""
+    reviewed_shares: set[str] = field(default_factory=set)
     paused: bool = False
     discovery_due: float | None = None
     discovery_after: float = 0.0
@@ -83,6 +84,7 @@ class ObservationSchedule(Generic[T]):
             watch.due = now + self.delay()
             watch.messages = 0
         elif not watch.paused:
+            watch.reviewed_shares.clear()
             watch.messages = min(MIN_NEW_MESSAGES, watch.messages + 1)
             watch.opening_messages = min(3, watch.opening_messages + 1)
             if watch.discovery_due is None:

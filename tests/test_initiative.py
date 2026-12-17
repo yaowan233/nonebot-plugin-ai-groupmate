@@ -118,6 +118,19 @@ async def test_topic_or_time_reopens_once_even_after_restart():
     assert "换掉三度音" not in (await prepare(key[1]))[1]
 
 
+async def test_withdrawing_from_a_peer_also_cancels_a_share_but_keeps_the_view():
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, stop_wishes, pending_shares
+
+    key = ("b", "withdrawn")
+    metadata, _ = await prepare(key[1], speaker="p")
+    await metadata.on_complete(idea(kind="view", signals=[], after_minutes=0, share="想聊聊两种选择"))
+    await stop_wishes(key, peer="else")
+    assert await pending_shares([key], utcnow())
+    await stop_wishes(key, peer="p")
+    assert not await pending_shares([key], utcnow())
+    assert "换掉三度音" in (await prepare(key[1]))[1]
+
+
 async def test_wish_cannot_wake_after_expiration_or_revision():
     from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, claim_wake
 
@@ -169,6 +182,31 @@ async def test_idle_wake_runs_without_a_sender_and_respects_zero_probability(mon
     assert "冷色" in decide.await_args.kwargs["initiative_focus"]
     assert decide.await_args.kwargs["proactive_observation"]
     assert not any(w.key == key for w in await initiative.due_wakes(["b"], now))
+
+
+async def test_a_previously_scheduled_turn_cannot_bypass_an_explicit_stop(monkeypatch):
+    from types import SimpleNamespace
+
+    import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate.observation import ObservationSchedule
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post, record_response
+
+    key = ("b-quiet", "stopped-idle")
+    metadata, _ = await plugin.agent.prepare_initiative(*key, [evidence(key[1])], request_id=None, bot_name="小白")
+    await metadata.on_complete(idea(after_minutes=10))
+    now = plugin.utcnow()
+    await record_post(key, "OneBot V11", "99", "试试", title="另一件事", opening=False, now=now)
+    await record_response(key, "OneBot V11", stopped=True)
+    bot = SimpleNamespace(self_id=key[0], adapter=SimpleNamespace(get_name=lambda: "OneBot V11"))
+    monkeypatch.setattr(plugin, "get_bots", lambda: {key[0]: bot})
+    monkeypatch.setattr(plugin, "get_interface", lambda bot: object())
+    monkeypatch.setattr(plugin, "utcnow", lambda: now + timedelta(minutes=15))
+    monkeypatch.setattr(plugin, "_observation_schedule", ObservationSchedule())
+    monkeypatch.setattr(plugin, "resolve_group_reply_probability", lambda _: .04)
+    queue = AsyncMock(return_value=True)
+    monkeypatch.setattr(plugin, "_queue_group_reply_request", queue)
+    await plugin._occasionally_observe_groups()
+    queue.assert_not_awaited()
 
 
 async def test_promise_is_persisted_before_speaking_and_delivered_once(monkeypatch):
@@ -300,19 +338,20 @@ def test_autonomy_migrations_upgrade_and_downgrade():
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
 
-    from nonebot_plugin_ai_groupmate.model import Initiative, FriendInvitation
+    from nonebot_plugin_ai_groupmate.model import Initiative, InitiativePost, FriendInvitation
 
     engine = create_engine("sqlite://")
     with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
         migrations = [importlib.import_module("nonebot_plugin_ai_groupmate.migrations." + name)
                       for name in ("601cd5bf7d13_initiative", "bf02ab10ec64_friend_invitation")]
         migrations.extend(importlib.import_module("nonebot_plugin_ai_groupmate.migrations." + name)
-                          for name in ("4eab83d17c95_agent_event", "9c32a54bcf71_initiative_progress"))
+                          for name in ("4eab83d17c95_agent_event", "9c32a54bcf71_initiative_progress",
+                                       "a81b306952c4_initiative_sharing"))
         for step, migration in enumerate(migrations):
             if step:
                 assert migration.down_revision == migrations[step - 1].revision
             migration.upgrade()
-        for model in (Initiative, FriendInvitation):
+        for model in (Initiative, FriendInvitation, InitiativePost):
             table = model.__table__
             assert {c["name"]: c["nullable"] for c in inspect(conn).get_columns(table.name)} == {
                 col.name: col.nullable for col in table.columns

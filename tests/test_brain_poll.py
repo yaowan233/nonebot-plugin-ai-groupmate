@@ -200,7 +200,9 @@ async def test_tool_and_poll_complete_cross_group_question(answer_text, private)
     from nonebot_plugin_ai_groupmate.reply_guard import activate_request_id, deactivate_request_id
     from nonebot_plugin_ai_groupmate.brain.observations import record_message
 
-    group_a, group_b, bot = uuid4().hex, uuid4().hex, uuid4().hex
+    # The target is embedded in the question. A long random digit run can look
+    # like a phone number and block the question before the answer is tested.
+    group_a, group_b, bot = uuid4().hex, f"target-{uuid4().hex[:8]}", uuid4().hex
     spaces = {"friends": [group_a, group_b]}
     config = SimpleNamespace(cross_group_spaces=spaces)
     await activate_request_id(group_a, "request")

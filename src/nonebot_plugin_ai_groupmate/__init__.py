@@ -76,6 +76,7 @@ from .message_trace import trace_id
 from .participation import participation, delivery_context, observation_guard, confirmed_turn_delivery
 from .reply_request import ReplyRequest, GroupReplyState, merge_reply_requests, current_transport_message_id
 from .agent.delivery import OutboundIdentity, send_and_finalize
+from .agent.feedback import PostContext, post_context, opening_allowed, recent_feedback, record_response
 from .agent.reaction import is_onebot_context, requested_reaction_emoji
 from .group_affinity import note_group_activity, load_group_affinities
 from .runtime_config import (
@@ -91,7 +92,17 @@ from .message_rollout import message_pilot_enabled
 from .scheduled_tasks import utcnow, poll_scheduled_tasks, stop_scheduled_tasks
 from .agent.chat_files import chat_file_source_key
 from .agent.friendship import poll_invitations, cancel_invitations, handle_friend_event
-from .agent.initiative import Wake, due_wakes, claim_wake, note_topic, stop_wishes, load_signals, prune_initiatives
+from .agent.initiative import (
+    Wake,
+    due_wakes,
+    claim_wake,
+    note_topic,
+    claim_share,
+    stop_wishes,
+    load_signals,
+    pending_shares,
+    prune_initiatives,
+)
 from .message_batching import InputBatcher, current_input_batch
 from .message_mentions import mentioned_user_ids, format_member_mention, event_mentioned_user_ids, current_mentioned_user_ids, current_normalized_message
 from .message_metadata import BOT_ECHO_LOOKBACK, platform_message_ids, is_reliable_platform_id
@@ -496,7 +507,7 @@ async def _queue_independent_turn(key: tuple[str, str], wake: Wake | None = None
     session = Session(self_id=bot_id, adapter=adapter_name(bot), scope=adapter_name(bot),
                       scene=Scene(id=group, type=SceneType.GROUP), user=User(id="__group__"))
     return await _queue_group_reply_request(group, ReplyRequest(
-        request_id=f"initiative:{wake.revision}" if wake else f"discovery:{group}:{time.monotonic()}",
+        request_id=f"initiative:{wake.reason}:{wake.revision}:{time.monotonic()}" if wake else f"discovery:{group}:{time.monotonic()}",
         session=session, interface=interface, bot=bot, event=None, bot_name=plugin_config.bot_name,
         user_id="__group__", user_name=None, is_tome=False, is_continuous=False, reply_to_id=None,
         proactive_observation=True, wake=wake, discovery=wake is None or wake.discovery,
@@ -511,6 +522,10 @@ async def _queue_due_wish() -> bool:
             continue
         if not _observation_allowed(wake.key):
             continue
+        if not wake.discovery and not opening_allowed(
+            await recent_feedback(wake.key, adapter_name(bots[wake.key[0]])), now=utcnow(), title=wake.title,
+        ):
+            continue
         if await _queue_independent_turn(wake.key, wake):
             if wake.discovery:
                 _observation_schedule.next_discovery = _observation_schedule.clock() + GLOBAL_DISCOVERY_INTERVAL
@@ -520,26 +535,38 @@ async def _queue_due_wish() -> bool:
     return False
 
 
-def _opening_allowed(key: tuple[str, str]) -> bool:
+def _opening_allowed(key: tuple[str, str], wake: Wake | None = None) -> bool:
     return (plugin_config.initiative_enabled and plugin_config.initiative_discovery_enabled
-            and plugin_config.initiative_discovery_web_enabled and _observation_schedule.in_lull(key)
+            and (not wake or not wake.public_opening or plugin_config.initiative_discovery_web_enabled)
+            and _observation_schedule.in_lull(key)
             and participation.state(key).unanswered == 0)
 
 
 async def _queue_own_topic() -> bool:
     from .agent.public_discovery import pending_openings
 
-    candidates = [key for key in reversed(_observation_schedule.watches) if _opening_allowed(key)]
+    candidates = [key for key in reversed(_observation_schedule.watches)
+                  if _opening_allowed(key) and _observation_allowed(key)]
     if not candidates:
         return False
-    ready = await pending_openings(list(dict.fromkeys(bot for bot, _ in candidates)), datetime.datetime.now())
-    for key in candidates:
-        revision = ready.get(key[0])
-        if (revision and _opening_allowed(key) and _observation_allowed(key)
-                and _observation_schedule.watches[key].reviewed_opening != revision):
-            if await _queue_independent_turn(key, Wake(key, "", revision, "public")):
-                _observation_schedule.next_wake = _observation_schedule.clock() + 300
-                return True
+    proposals = await pending_shares(candidates, utcnow())
+    if plugin_config.initiative_discovery_web_enabled:
+        ready = await pending_openings(list(dict.fromkeys(bot for bot, _ in candidates)), datetime.datetime.now())
+        proposals.extend(Wake(key, "", ready[key[0]], "public") for key in candidates if key[0] in ready)
+    histories = {}
+    for wake in proposals:
+        watch = _observation_schedule.watches.get(wake.key)
+        if not watch or not _opening_allowed(wake.key, wake) or not _observation_allowed(wake.key):
+            continue
+        if (watch.reviewed_opening == wake.revision if wake.public_opening else wake.revision in watch.reviewed_shares):
+            continue
+        if wake.key not in histories:
+            histories[wake.key] = await recent_feedback(wake.key, adapter_name(get_bots().get(wake.key[0])))
+        if not opening_allowed(histories[wake.key], now=utcnow(), title=wake.title):
+            continue
+        if await _queue_independent_turn(wake.key, wake):
+            _observation_schedule.next_wake = _observation_schedule.clock() + 300
+            return True
     return False
 
 
@@ -1681,6 +1708,8 @@ async def handle_message(
     else:
         await db_session.commit()
     if disengaged and not sender_is_connected_bot:
+        if plugin_config.initiative_enabled:
+            await record_response((bot_id, session.scene.id), adapter_name(bot), stopped=True, reply_to=reply_id)
         try:
             await cancel_invitations(bot_id, session.scene.id, user_id)
             await stop_wishes((bot_id, session.scene.id), peer=user_id)
@@ -2020,7 +2049,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
     proactive_reaction_only, reaction_required = request.proactive_reaction_only, request.reaction_required
     repeat_text, proactive_observation = request.repeat_text, request.proactive_observation
     wake = request.wake if proactive_observation else None
-    opening = wake is not None and wake.public_opening
+    opening = wake is not None and wake.opening
     discovery = request.discovery
     is_private = session.scene.type == SceneType.PRIVATE
     participation_key = (str(session.self_id), session.scene.id)
@@ -2031,13 +2060,17 @@ async def handle_reply_request(request: ReplyRequest) -> None:
     )
     observation_token = observation_guard.set(
         (lambda: _observation_enabled(participation_key) and (wake is None or plugin_config.initiative_enabled)
-         and (not opening or (_opening_allowed(participation_key) and get_bots().get(participation_key[0]) is bot))
+         and (not opening or (_opening_allowed(participation_key, wake) and get_bots().get(participation_key[0]) is bot))
          and (not discovery or (plugin_config.initiative_enabled and plugin_config.initiative_discovery_enabled
                                  and get_bots().get(participation_key[0]) is bot)))
         if proactive_observation else None
     )
     delivered = [False]
     delivered_token = confirmed_turn_delivery.set(delivered)
+    post_token = post_context.set(
+        PostContext(adapter_name(bot), wake.title if wake else "", bool(wake))
+        if autonomous and proactive_observation and not discovery and plugin_config.initiative_enabled else None
+    )
     previous_sent = participation.state(participation_key).last_sent
     group_quota_limit = plugin_config.global_model_daily_group_limit
     private_quota_limit = plugin_config.global_model_daily_private_user_limit
@@ -2066,7 +2099,11 @@ async def handle_reply_request(request: ReplyRequest) -> None:
         if wake and (wake.key != participation_key or wake.discovery != discovery or not plugin_config.initiative_enabled):
             return
         if opening and (not autonomous or get_bots().get(participation_key[0]) is not bot
-                        or not _opening_allowed(participation_key)):
+                        or not _opening_allowed(participation_key, wake)):
+            return
+        if wake and not opening and not discovery and not opening_allowed(
+            await recent_feedback(participation_key, adapter_name(bot)), now=utcnow(), title=wake.title,
+        ):
             return
         if discovery:
             if not proactive_observation or not autonomous or get_bots().get(participation_key[0]) is not bot:
@@ -2311,6 +2348,8 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                 if not continued:
                     return
                 participation.engaged(participation_key, expected_sent=continuation_of)
+                if plugin_config.initiative_enabled and participation.state(participation_key).last_sent == continuation_of:
+                    await record_response(participation_key, adapter_name(bot), continued_by=trigger_message_id)
                 _refresh_continuous_conversation(session.scene.id, user_id, str(bot.self_id))
         elif pilot_trace:
             logger.info(f"[MessageTrace] trace={pilot_trace} stage=gatekeeper_bypassed")
@@ -2410,26 +2449,35 @@ async def handle_reply_request(request: ReplyRequest) -> None:
         if proactive_observation:
             if not _observation_allowed(participation_key):
                 return
-            if wake and wake.public_opening:
+            if wake and wake.opening:
                 from .agent.discovery import review_opening
                 from .agent.public_discovery import claim_opening
 
-                if not _opening_allowed(participation_key):
+                if not _opening_allowed(participation_key, wake):
                     return
                 watch = _observation_schedule.watches[participation_key]
-                if watch.reviewed_opening == wake.revision:
-                    return
-                watch.reviewed_opening = wake.revision
+                if wake.public_opening:
+                    if watch.reviewed_opening == wake.revision:
+                        return
+                    watch.reviewed_opening = wake.revision
+                else:
+                    if wake.revision in watch.reviewed_shares:
+                        return
+                    watch.reviewed_shares.add(wake.revision)
                 charge = uses_global_model_quota and not has_group_model_config(session.scene.id)
                 angle = await asyncio.wait_for(
                     review_opening(*participation_key, platform=adapter_name(bot), revision=wake.revision,
+                                   share=None if wake.public_opening else wake,
                                    request_id=request_id, plan=plan, quota_limit=group_quota_limit if charge else 0),
                     timeout=plugin_config.agent_timeout_seconds,
                 )
-                if not angle or not _opening_allowed(participation_key) or not _observation_allowed(participation_key):
+                if not angle or not _opening_allowed(participation_key, wake) or not _observation_allowed(participation_key):
                     return
-                focus = await claim_opening(participation_key[0], wake.revision, datetime.datetime.now())
-                if not focus or not _opening_allowed(participation_key):
+                if wake.public_opening:
+                    focus = await claim_opening(participation_key[0], wake.revision, datetime.datetime.now())
+                elif await claim_share(wake, utcnow()):
+                    focus = wake.proposal
+                if not focus or not _opening_allowed(participation_key, wake):
                     return
                 focus += "\n本群有过的共同兴趣或互动（只作参考，不复述）：" + angle
             elif wake:
@@ -2501,6 +2549,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
         logger.error(f"回复逻辑执行失败: {e}")
         print(traceback.format_exc())
     finally:
+        post_context.reset(post_token)
         confirmed_turn_delivery.reset(delivered_token)
         if (not is_private and delivered[0] and (is_tome or is_continuous) and not proactive_observation
                 and not proactive_meme_only and not proactive_reaction_only and repeat_text is None

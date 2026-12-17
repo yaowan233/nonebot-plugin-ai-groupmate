@@ -298,8 +298,12 @@ def create_reply_tool(
             if promise_data and (not confirmed or not resolved):
                 return tool_failure("promise_unconfirmed", "未确认承诺的发送和登记，不要重复发送，请核实任务状态。",
                                     delivery_state="unknown")
-            if on_confirmed_text and delivery.history_saved and is_reliable_platform_id(delivery.message_id):
-                on_confirmed_text(delivery.message_id)
+            if delivery.history_saved and is_reliable_platform_id(delivery.message_id):
+                from .feedback import confirmed_text
+
+                if on_confirmed_text:
+                    on_confirmed_text(delivery.message_id)
+                await confirmed_text(session_id, delivery.message_id, content)
             logger.info(f"Bot已回复: {content}")
             return tool_success(
                 "message_sent",

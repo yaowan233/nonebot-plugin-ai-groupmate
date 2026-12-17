@@ -209,6 +209,7 @@ async def test_unquoted_response_to_proactive_turn_requires_real_continuation(de
 
     import nonebot_plugin_ai_groupmate as plugin
     from nonebot_plugin_ai_groupmate.model import ChatHistory
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post, recent_feedback
 
     deliver, queued, _ = deliver_message
     group = f"open-topic-{continues}"
@@ -219,6 +220,7 @@ async def test_unquoted_response_to_proactive_turn_requires_real_continuation(de
         db.add(ChatHistory(session_id=group, user_id="bot-1", user_name="咕咕", content_type="bot", content="还有人想换个方向试试吗"))
         await db.commit()
     plugin.participation.sent(key, proactive=True)
+    await record_post(key, "unknown", "20000", "还有人想换个方向试试吗", title="换个方向", opening=True, now=plugin.utcnow())
     await deliver(group, "20001", "我可以试下", user_id="member-3")
     queued.assert_awaited_once()
 
@@ -232,9 +234,37 @@ async def test_unquoted_response_to_proactive_turn_requires_real_continuation(de
     monkeypatch.setattr(plugin, "choice_response_strategy", agent)
     await plugin.handle_reply_request(queued.await_args.args[1])
     assert agent.await_count == int(continues)
+    seen, = await recent_feedback(key, "unknown")
+    assert seen.outcome == ("continued" if continues else "unknown")
     for i in range(4):
         await deliver(group, str(20100 + i), "其他发言", user_id=f"member-{i + 5}")
     assert queued.await_count <= 3
+
+
+async def test_stop_after_opening_outlasts_the_short_chat_window(deliver_message, monkeypatch):
+    from uuid import uuid4
+
+    import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post, opening_allowed, recent_feedback
+
+    deliver, queued, _ = deliver_message
+    group = uuid4().hex
+    key = ("bot-1", group)
+    monkeypatch.setattr(plugin.plugin_config, "initiative_enabled", True)
+    plugin.participation.sent(key, proactive=True)
+    now = plugin.utcnow()
+    await record_post(key, "unknown", "30000", "我想试试新办法", title="试一试", opening=True, now=now)
+    await deliver(group, "30001", "别插话", addressed=True)
+    queued.assert_not_awaited()
+    plugin.participation.states.clear()
+    history = await recent_feedback(key, "unknown")
+    assert [item.outcome for item in history] == ["stopped"]
+    for i in range(9):
+        await record_post(key, "unknown", str(40000 + i), "闲聊", title="", opening=False,
+                          now=now + datetime.timedelta(minutes=15 * (i + 1)))
+    history = await recent_feedback(key, "unknown", now=now + datetime.timedelta(hours=4))
+    assert not opening_allowed(history, now=now + datetime.timedelta(hours=13), title="新想法")
+    assert opening_allowed(history, now=now + datetime.timedelta(hours=25), title="新想法")
 
 
 @pytest.mark.asyncio

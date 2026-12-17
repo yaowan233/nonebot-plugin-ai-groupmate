@@ -16,6 +16,7 @@ from .group_affinity import affinity_multiplier, group_feeling_context
 class Participation:
     touched: float
     last_sent: float = float("-inf")
+    last_post_id: str | None = None
     last_check: float = float("-inf")
     engaged_until: float = 0
     quiet_until: float = 0
@@ -122,6 +123,7 @@ class ParticipationPolicy:
         state = self.state(key)
         now = self.clock()
         state.last_sent = now
+        state.last_post_id = None
         state.activity.append((now, True))
         if proactive:
             state.engaged_until = now + 300

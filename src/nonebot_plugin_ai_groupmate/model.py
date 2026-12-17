@@ -546,6 +546,10 @@ class Initiative(NulSafeModel):
     kind: Mapped[str] = mapped_column(String(16))
     thought: Mapped[str] = mapped_column(Text)
     progress: Mapped[list[str] | None] = mapped_column(JSON)
+    next_step: Mapped[str | None] = mapped_column(Text)
+    share: Mapped[str | None] = mapped_column(Text)
+    share_at: Mapped[datetime | None]
+    share_retry_at: Mapped[datetime | None]
     sources: Mapped[list[int]] = mapped_column(JSON)
     signals: Mapped[list[str]] = mapped_column(JSON)
     peer: Mapped[str | None] = mapped_column(String(255))
@@ -554,7 +558,26 @@ class Initiative(NulSafeModel):
     updated_at: Mapped[datetime]
     expires_at: Mapped[datetime]
 
-    __table_args__ = (Index("ix_initiative_due", "wake_at"), Index("ix_initiative_expiry", "expires_at"))
+    __table_args__ = (Index("ix_initiative_due", "wake_at"), Index("ix_initiative_expiry", "expires_at"),
+                      Index("ix_initiative_share", "share_at"))
+
+
+class InitiativePost(NulSafeModel):
+    """Receipt of an autonomous group text. Times are naive UTC."""
+
+    platform: Mapped[str] = mapped_column(String(64), primary_key=True)
+    bot_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    title: Mapped[str] = mapped_column(String(40))
+    excerpt: Mapped[str] = mapped_column(Text)
+    opening: Mapped[bool] = mapped_column(Boolean)
+    continued_by: Mapped[str | None] = mapped_column(String(255))
+    stopped: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime]
+
+    __table_args__ = (Index("ix_initiative_post_scope", "bot_id", "session_id", "platform", "created_at"),
+                      Index("ix_initiative_post_expiry", "created_at"))
 
 
 class GroupAffinity(NulSafeModel):

@@ -41,11 +41,11 @@ async def heard(group, text, *, age: float = 0, sender="2840123", **overrides):
 
     from nonebot_plugin_ai_groupmate.structured_message import record_inbound
 
-    scope = {"platform": "OneBot V11", "bot_id": "bot", "scope": "group", "session_id": group}
+    scope = {"platform": "OneBot V11", "bot_id": "bot", "scope": "group", "session_id": group, "reply_to_id": None}
     scope.update(overrides)
     async with get_session() as db:
         assert await record_inbound(db, **scope, platform_id=str(uuid4().int)[:12], sender_id=sender,
-                                    sender_name="过客", reply_to_id=None, parts=[{"type": "text", "text": text}],
+                                    sender_name="过客", parts=[{"type": "text", "text": text}],
                                     created_at=datetime.now() - timedelta(hours=age))
         await db.commit()
 
@@ -61,6 +61,109 @@ async def thoughts(group):
 
     _, prompt = await prepare_initiative("bot", group, [], request_id=None, bot_name="小白")
     return prompt
+
+
+async def test_a_signal_only_wish_can_make_progress_without_waiting_forever(explorer):
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, claim_wake, note_topic, load_signals
+
+    group = uuid4().hex
+    key = ("bot", group)
+    await heard(group, "上次的剪影只认出了两张")
+    explorer.decisions.append(("finish", {"initiative": {
+        "kind": "wish", "title": "只剩轮廓", "thought": "想试试缺了哪条边就认不出了",
+        "signals": ["剪影"], "revisit": "explore",
+    }}))
+    await discover(group)
+    later = utcnow() + timedelta(hours=7)
+    pending = [w for w in await due_wakes(["bot"], later) if w.key == key]
+    assert len(pending) == 1
+    assert pending[0].discovery
+    assert await claim_wake(pending[0], later)
+    assert not await claim_wake(pending[0], later)
+    assert not any(w.key == key for w in await due_wakes(["bot"], later + timedelta(days=2)))
+    await load_signals()
+    assert await note_topic(key, "还有新的剪影吗", later)
+    resumed = next(w for w in await due_wakes(["bot"], later) if w.key == key)
+    assert resumed.discovery
+    assert await claim_wake(resumed, later)
+
+
+async def test_a_view_can_become_a_project_and_a_separate_offer_to_share(explorer):
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, claim_share, pending_shares
+
+    group = uuid4().hex
+    key = ("bot", group)
+    await heard(group, "过桥的时候听到了两个音")
+    explorer.decisions.append(("finish", {"initiative": {
+        "kind": "view", "title": "桥上的二重奏", "thought": "我把这两个音交换了一下，听着像在应答",
+        "next_step": "再写一段反过来的节奏", "after_minutes": 45,
+        "share": "想听听大家会怎么续这两声", "share_after_minutes": 10,
+    }}))
+    await discover(group)
+    now = utcnow()
+    assert not await pending_shares([key], now)
+    later = now + timedelta(minutes=11)
+    assert not await pending_shares([("other", group), ("bot", "elsewhere")], later)
+    share, = await pending_shares([key], later)
+    assert "应答" in share.proposal
+    assert "怎么续" in share.proposal
+    assert "再写" not in share.proposal
+    assert await claim_share(share, later)
+    assert not await claim_share(share, later)
+    assert not await pending_shares([key], later)
+    private, = [w for w in await due_wakes(["bot"], now + timedelta(minutes=46)) if w.key == key]
+    assert private.discovery
+    assert "再写一段反过来的节奏" in await thoughts(group)
+
+
+async def test_wait_only_and_unshared_private_work_are_respected(explorer):
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, note_topic, pending_shares
+
+    group = uuid4().hex
+    key = ("bot", group)
+    await heard(group, "新样片还没回来")
+    explorer.decisions.append(("finish", {"initiative": {
+        "kind": "wish", "title": "再看看", "thought": "等样片出来再想", "signals": ["样片"],
+        "wait_only": True, "revisit": "explore",
+    }}))
+    await discover(group)
+    later = utcnow() + timedelta(days=1)
+    assert not await pending_shares([key], later)
+    assert not any(w.key == key for w in await due_wakes(["bot"], later))
+    assert await note_topic(key, "新样片来了", later)
+    assert any(w.key == key and w.discovery for w in await due_wakes(["bot"], later))
+
+
+async def test_work_can_continue_while_a_delayed_share_keeps_its_own_clock(explorer, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import discovery, initiative
+
+    group = uuid4().hex
+    key = ("bot", group)
+    await heard(group, "这一小节的结尾我想试试留白")
+    idea = {"kind": "wish", "title": "收尾", "thought": "我把结尾缩短了", "next_step": "再试个长一点的结尾",
+            "share": "想找人聊两个结尾的差别", "revisit": "explore"}
+    explorer.decisions.append(("finish", {"initiative": dict(idea, share_after_minutes=600)}))
+    await discover(group)
+    start = initiative.utcnow()
+    now = start + timedelta(hours=7)
+    monkeypatch.setattr(initiative, "utcnow", lambda: now)
+    monkeypatch.setattr(discovery, "utcnow", lambda: now)
+    wake, = [w for w in await initiative.due_wakes(["bot"], now) if w.key == key]
+    assert wake.discovery
+    updated = dict(idea, thought="写出了长版的尾声", next_step="把相同的部分删掉看看")
+    explorer.decisions.append(("finish", {"initiative": updated}))
+    await discovery.discover_interests(*key, platform="OneBot V11", request_id=None, wake=wake)
+    assert "再试个长一点的结尾" in explorer.inputs[-1]
+    assert "reply_user" not in explorer.tools[-1]
+    assert not await initiative.pending_shares([key], now)
+    now = start + timedelta(hours=14)
+    share, = await initiative.pending_shares([key], now)
+    assert "长版的尾声" in share.proposal
+    wake, = [w for w in await initiative.due_wakes(["bot"], now) if w.key == key]
+    explorer.decisions.append(("finish", {"initiative": updated}))
+    await discovery.discover_interests(*key, platform="OneBot V11", request_id=None, wake=wake)
+    assert not any(w.key == key for w in await initiative.due_wakes(["bot"], now + timedelta(hours=7)))
+    assert not await initiative.pending_shares([key], start + timedelta(hours=59))
 
 
 async def test_curiosity_can_start_away_from_the_latest_message_and_survive_silence(explorer):
@@ -173,6 +276,8 @@ async def test_private_discovery_runs_through_group_admission_and_can_wake_witho
 async def test_public_read_is_optional_and_only_the_chosen_topic_reaches_search(explorer, monkeypatch):
     from nonebot_plugin_ai_groupmate import agent, plugin_config
     from nonebot_plugin_ai_groupmate.agent import common_tools
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post
+    from nonebot_plugin_ai_groupmate.scheduled_tasks import utcnow
 
     group = uuid4().hex
     await heard(group, "这个声音怎么听都觉得奇怪")
@@ -195,7 +300,8 @@ async def test_public_read_is_optional_and_only_the_chosen_topic_reaches_search(
     assert "临界频带与听感" in explorer.inputs[-1]
     assert explorer.tools[-1] == {"finish"}
     assert "再听听被盖住的部分" in await thoughts(group)
-    for query in ("过客 的账号", "找2840123", "https://site.test", "这个声音怎么听都觉得奇怪"):
+    await record_post(("bot", group), "OneBot V11", "61000", "换个节奏这句话感觉完全不同", title="", opening=False, now=utcnow())
+    for query in ("过客 的账号", "找2840123", "https://site.test", "这个声音怎么听都觉得奇怪", "换个节奏这句话感觉完全不同"):
         explorer.decisions.extend([("explore_public", {"query": query}), ("finish", {})])
         await discover(group)
     provider.ainvoke.assert_awaited_once()
@@ -545,7 +651,8 @@ async def test_superseded_or_expired_opener_cannot_be_claimed_and_new_ones_respe
     notebook.ainvoke.assert_not_awaited()
 
 
-async def test_own_topic_starts_in_a_lull_without_a_request_and_never_broadcasts(explorer, notebook, monkeypatch):
+@pytest.mark.parametrize("local", [False, True])
+async def test_own_topic_starts_in_a_lull_without_a_request_and_never_broadcasts(explorer, notebook, monkeypatch, local):
     from nonebot_plugin_alconna import UniMessage
 
     import nonebot_plugin_ai_groupmate as plugin
@@ -575,13 +682,22 @@ async def test_own_topic_starts_in_a_lull_without_a_request_and_never_broadcasts
     await heard(group, "这局的分数终于够了")
     await heard(group, "我出上句，后半句你们来", age=27)
     await heard(group, "上次接句子太好玩了，再来", age=26, sender="8844123")
+    if local:
+        monkeypatch.setattr(plugin.plugin_config, "initiative_discovery_web_enabled", False)
+        explorer.decisions.append(("finish", {"initiative": {
+            "kind": "view", "title": "夜晚", "thought": "把夜色裁成邮票", "share": "想试试让别人接下半句",
+        }}))
+        await discover(group)
+    else:
+        explorer.decisions.extend([
+            ("choose_public_query", {"mode": "develop", "query": "做一组句子"}),
+            ("remember_public_interest", {"source": 0, "thought": "把夜色裁成邮票", "opening": "想试试让别人接下半句"}),
+        ])
+        await poll_public_discovery()
     explorer.decisions.extend([
-        ("choose_public_query", {"mode": "develop", "query": "做一组句子"}),
-        ("remember_public_interest", {"source": 0, "thought": "把夜色裁成邮票", "opening": "想试试让别人接下半句"}),
         ("finish", {"fit": {"basis": "interaction", "evidence": [2, 3], "angle": "接着玩前两天的续句游戏"}}),
         ("reply_user", {"content": "我刚写了个上半句，把夜色裁成邮票，你们接什么？", "next_step": "end"}),
     ])
-    await poll_public_discovery()
     for _ in range(4):
         observation.note(("bot", group), object())
         observation.note(("bot", other), object())
@@ -619,11 +735,161 @@ async def test_own_topic_starts_in_a_lull_without_a_request_and_never_broadcasts
     assert send.await_args is not None
     assert "夜色裁成邮票" in send.await_args.args[0]
     assert send.await_args.kwargs["target"].id == group
+    from nonebot_plugin_ai_groupmate.agent.feedback import recent_feedback
+
+    await heard(group, "我接一句，寄给明天", reply_to_id="67012")
+    feedback = await recent_feedback(("bot", group), "OneBot V11")
+    assert len(feedback) == 1
+    assert feedback[0].outcome == "quoted"
+    assert "夜色裁成邮票" in feedback[0].text
+    assert feedback[0].opening
+    assert not await recent_feedback(("bot", other), "OneBot V11")
+    assert not await recent_feedback(("another", group), "OneBot V11")
+    assert not await recent_feedback(("bot", group), "different")
+    explorer.decisions.append(("finish", {}))
+    await discover(group)
+    assert "夜色裁成邮票" in explorer.inputs[-1]
+    assert "有人引用" in explorer.inputs[-1]
     queue.reset_mock()
     enabled.add(other)
     clock[0] += 305
     await plugin._occasionally_observe_groups()
     queue.assert_not_awaited()
+
+
+async def test_two_proposals_cannot_keep_rechecking_the_same_single_speaker(explorer, monkeypatch):
+    import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate.observation import ObservationSchedule
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+
+    group = uuid4().hex
+    key = ("bot", group)
+    clock = [1000.]
+    schedule = ObservationSchedule(lambda: clock[0], lambda: 1800)
+    bot = SimpleNamespace(self_id="bot", adapter=SimpleNamespace(get_name=lambda: "OneBot V11"))
+    queue = AsyncMock(return_value=True)
+    monkeypatch.setattr(plugin, "_observation_schedule", schedule)
+    monkeypatch.setattr(plugin, "get_bots", lambda: {"bot": bot})
+    monkeypatch.setattr(plugin, "get_interface", lambda _: object())
+    monkeypatch.setattr(plugin, "_queue_group_reply_request", queue)
+    monkeypatch.setattr(plugin, "background_plan", lambda *a, **kw: None)
+    monkeypatch.setattr(plugin, "resolve_group_reply_probability", lambda g: .01 if g == group else 0)
+    monkeypatch.setattr(plugin.plugin_config, "global_model_daily_group_limit_enabled", False)
+    for i in range(3):
+        await heard(group, f"只有我在聊{i}")
+        schedule.note(key, object())
+    for title in ("甲", "乙"):
+        explorer.decisions.append(("finish", {"initiative": {
+            "kind": "view", "title": title, "thought": "我的想法", "share": "想听听不同选择",
+        }}))
+        await discover(group)
+    clock[0] += 100
+    for _ in range(2):
+        await plugin._occasionally_observe_groups()
+        assert queue.await_args is not None
+        request = queue.await_args.args[1]
+        await set_latest_request_id(group, request.request_id)
+        await plugin.handle_reply_request(request)
+        queue.reset_mock()
+        clock[0] += 305
+    await plugin._occasionally_observe_groups()
+    queue.assert_not_awaited()
+    assert len(explorer.inputs) == 2
+    await heard(group, "我也有一个选择", sender="another")
+    schedule.note(key, object())
+    clock[0] += 310
+    await plugin._occasionally_observe_groups()
+    queue.assert_awaited_once()
+
+
+@pytest.mark.parametrize("next_choice", ["wait", "try", "pass", "stale"])
+async def test_local_pitch_can_wait_for_one_better_moment_without_extending_its_life(explorer, monkeypatch, next_choice):
+    from nonebot_plugin_ai_groupmate.agent import discovery
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, claim_share, pending_shares
+
+    group = uuid4().hex
+    key = ("bot", group)
+    await heard(group, "我上次孵出了两个", age=8)
+    await heard(group, "能把我那颗也孵出来吗", age=7, sender="8765432")
+    await record_post(key, "OneBot V11", "3204", "我选第二颗", title="第一次", opening=True,
+                      now=utcnow() - timedelta(hours=4))
+    await heard(group, "我也试过，选小的更好", age=3.9, reply_to_id="3204")
+    explorer.decisions.append(("finish", {"initiative": {
+        "kind": "view", "title": "种子", "thought": "我怀疑大小不是关键", "share": "想请大家比较两种选择",
+    }}))
+    await discover(group)
+    assert "我也试过" not in explorer.inputs[-1]
+    now = utcnow()
+    share, = await pending_shares([key], now)
+    fit = {"basis": "interest", "evidence": [1, 2], "angle": "比较两种选择"}
+    request_id = uuid4().hex
+    await set_latest_request_id(group, request_id)
+
+    async def review(proposal):
+        return await discovery.review_opening(*key, platform="OneBot V11", revision=proposal.revision,
+                                              request_id=request_id, share=proposal)
+
+    explorer.decisions.append(("finish", {"fit": dict(fit, wait_minutes=60)}))
+    assert not await review(share)
+    assert "我也试过，选小的更好" in explorer.inputs[-1]
+    assert not await pending_shares([key], now + timedelta(minutes=55))
+    assert not await claim_share(share, now + timedelta(minutes=59))
+    assert not await pending_shares([key], now + timedelta(hours=48, minutes=5))
+    later = now + timedelta(minutes=65)
+    retry, = await pending_shares([key], later)
+    monkeypatch.setattr(discovery, "utcnow", lambda: later)
+    if next_choice == "stale":
+        explorer.decisions.append(("finish", {"initiative": {"kind": "drop", "title": "种子"}}))
+        await discover(group)
+        assert not await review(retry)
+        assert not await claim_share(retry, later)
+        return
+    if next_choice == "wait":
+        fit["wait_minutes"] = 60
+    explorer.decisions.append(("finish", {} if next_choice == "pass" else {"fit": fit}))
+    result = await review(retry)
+    assert bool(result) == (next_choice == "try")
+    assert await claim_share(retry, later) == (next_choice == "try")
+    assert not await pending_shares([key], later + timedelta(hours=2))
+    assert "我怀疑大小不是关键" in await thoughts(group)
+
+
+@pytest.mark.parametrize(("response", "outcome"), [
+    ("quiet", "unknown"), ("unrelated", "unanswered"), ("echo", "echo"), ("direct", "quoted"),
+])
+async def test_opening_outcomes_are_scoped_and_change_when_to_try_again(explorer, response, outcome):
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post, opening_allowed, recent_feedback
+    from nonebot_plugin_ai_groupmate.scheduled_tasks import utcnow
+
+    group = uuid4().hex
+    key = ("bot", group)
+    platform = "OneBot V11"
+    now = utcnow()
+    await record_post(key, platform, "unknown", "收不到回执", title="", opening=True, now=now)
+    await record_post(key, platform, "7003", "换个方向试试？", title="图样", opening=True, now=now - timedelta(minutes=12))
+    await heard(group, "别人的讨论", age=0.15, reply_to_id="444")
+    await heard(group, "他群回复", session_id=group + "-else", age=0.15, reply_to_id="7003")
+    await heard(group, "别的平台", platform="alt", age=0.15, reply_to_id="7003")
+    await heard(group, "机器人", sender="bot", age=0.15, reply_to_id="7003")
+    await heard(group, "另一个账号", bot_id="else", age=0.15, reply_to_id="7003")
+    await heard(group, "私聊", scope="private", age=0.15, reply_to_id="7003")
+    await heard(group, "太晚的回复", reply_to_id="7003")
+    if response == "unrelated":
+        for i in range(5):
+            await heard(group, f"他们的事{i}", age=0.12)
+    if response == "echo":
+        await heard(group, "换个方向试试!", age=0.15)
+    if response == "direct":
+        await heard(group, "其实我觉得应该反着来", reply_to_id="7003", age=0.15)
+    history = await recent_feedback(key, platform, now=now)
+    assert [h.outcome for h in history] == [outcome]
+    assert not opening_allowed(history, now=now, title="新题")
+    assert opening_allowed(history, now=now + timedelta(hours=3), title="新题") == (outcome != "unanswered")
+    assert not opening_allowed(history, now=now + timedelta(hours=3), title="图样")
+    assert opening_allowed(history, now=now + timedelta(days=1), title="图样")
+    assert not await recent_feedback(key, platform, now=now + timedelta(days=8))
 
 
 @pytest.mark.parametrize(("topic", "fit"), [
@@ -675,7 +941,8 @@ async def test_wrong_room_does_not_send_or_spend_the_only_opening(explorer, note
     await set_latest_request_id(group, request.request_id)
     await plugin.handle_reply_request(request)
     speak.assert_not_awaited()
-    assert topic in explorer.inputs[-1] and "还差一分" in explorer.inputs[-1]
+    assert topic in explorer.inputs[-1]
+    assert "还差一分" in explorer.inputs[-1]
     assert not any(s in explorer.inputs[-1] for s in ("另一个群", "私聊里", "其他账号", "过期的邀约"))
     assert await pending_openings(["bot"], datetime.now()) == pending
     queue.reset_mock()
