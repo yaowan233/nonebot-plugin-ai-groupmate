@@ -8,6 +8,20 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
+async def _run_vector_startup_cycle() -> None:
+    import nonebot_plugin_ai_groupmate as plugin
+
+    # Restoring DB.enabled does not cancel the delayed backfill on the shared event loop.
+    try:
+        await plugin._load_webui_runtime_config()
+        backfill = plugin._rag_backfill_task
+        assert backfill is not None
+    finally:
+        await plugin._close_vector_resources()
+    assert backfill.done()
+    assert plugin._rag_backfill_task is None
+
+
 @pytest.mark.asyncio
 async def test_startup_reconfigures_vector_db_for_persisted_meme_mode(
     monkeypatch: pytest.MonkeyPatch,
@@ -45,7 +59,7 @@ async def test_startup_reconfigures_vector_db_for_persisted_meme_mode(
         lambda: calls.append("marked"),
     )
 
-    await plugin._load_webui_runtime_config()
+    await _run_vector_startup_cycle()
 
     assert calls == ["reconfigure", "marked", "check_collections"]
 
@@ -88,7 +102,7 @@ async def test_startup_marks_restart_fields_when_collection_check_fails(
         lambda: calls.append("marked"),
     )
 
-    await plugin._load_webui_runtime_config()
+    await _run_vector_startup_cycle()
 
     assert calls == ["reconfigure", "marked", "check_collections"]
 
@@ -131,7 +145,7 @@ async def test_startup_marks_restart_fields_when_embedding_provider_is_unavailab
         lambda: calls.append("marked"),
     )
 
-    await plugin._load_webui_runtime_config()
+    await _run_vector_startup_cycle()
 
     assert calls == ["reconfigure", "marked", "check_collections"]
 
