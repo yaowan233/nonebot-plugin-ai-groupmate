@@ -42,6 +42,79 @@ async def test_listing_does_not_download_and_read_fetches_only_selected_file(tmp
     download.assert_awaited_once()
 
 
+@pytest.mark.parametrize("by_alias", [False, True])
+async def test_first_reader_does_not_own_another_members_upload_or_leave_a_download_alias(tmp_path, incoming, by_alias):
+    from nonebot_plugin_alconna import File
+
+    from nonebot_plugin_ai_groupmate.agent.chat_file_inbox import ChatFileInbox
+
+    _, bot, event, download = incoming
+    file = File(id="real-upload", name="table.csv")
+    source = ChatFileInbox(workspace(tmp_path)).register(file, message_id="100", index=0, group_id="group")
+    reader = toolset(tmp_path, user_id="second", bot_id="peer", bot=bot, event=event)
+    item, = json.loads(await reader["list_files"].ainvoke({}))["data"]["files"]
+    assert not item["can_delete"]
+    assert not json.loads(await reader["delete_file"].ainvoke({"file_id": source.file_id}))["ok"]
+    download.assert_not_awaited()
+    read = json.loads(await reader["read_file"].ainvoke({"file_id": source.file_id}))
+    saved = read["data"]["file_id"]
+    assert "owner_key" not in read["data"]
+    assert not json.loads(await reader["delete_file"].ainvoke({"file_id": saved}))["ok"]
+    uploader = toolset(tmp_path, bot_id="peer", bot=bot, event=event)
+    deleted = json.loads(await uploader["delete_file"].ainvoke({"file_id": source.file_id if by_alias else saved}))
+    assert deleted["ok"]
+    assert deleted["data"]["freed_bytes"] > 0
+    assert not json.loads(await reader["list_files"].ainvoke({}))["data"]["files"]
+    assert not json.loads(await reader["read_file"].ainvoke({"file_id": source.file_id}))["ok"]
+    download.assert_awaited_once()
+
+
+async def test_delete_while_another_member_downloads_cannot_resurrect_file(tmp_path, incoming):
+    import asyncio
+
+    from nonebot_plugin_alconna import File
+
+    from nonebot_plugin_ai_groupmate.agent.chat_file_inbox import ChatFileInbox
+
+    _, bot, event, download = incoming
+    store = workspace(tmp_path)
+    inbox = ChatFileInbox(store)
+    item = inbox.register(File(id="upload"), message_id="1", index=0, group_id="group")
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def delayed(url):
+        started.set()
+        await resume.wait()
+        return download.return_value
+
+    download.side_effect = delayed
+    reader = toolset(tmp_path, user_id="other", bot=bot, event=event)
+    active = asyncio.create_task(reader["read_file"].ainvoke({"file_id": item.file_id}))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert json.loads(await toolset(tmp_path)["delete_file"].ainvoke({"file_id": item.file_id}))["ok"]
+    finally:
+        resume.set()
+    assert not json.loads(await active)["ok"]
+    assert store.list() == inbox.list() == []
+
+
+async def test_delete_pending_upload_never_fetches_it(tmp_path, incoming):
+    from nonebot_plugin_alconna import File
+
+    from nonebot_plugin_ai_groupmate.agent.chat_file_inbox import ChatFileInbox
+
+    _, bot, event, download = incoming
+    source = ChatFileInbox(workspace(tmp_path)).register(File(id="pending"), message_id="101", index=0, group_id="group")
+    tools = toolset(tmp_path, bot=bot, event=event)
+    result = json.loads(await tools["delete_file"].ainvoke({"file_id": source.file_id}))
+    assert result["ok"]
+    assert result["data"]["freed_bytes"] == 0
+    assert not json.loads(await tools["list_files"].ainvoke({}))["data"]["files"]
+    bot.call_api.assert_not_awaited()
+    download.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_requested_download_failure_can_be_retried_without_new_upload(tmp_path, incoming):
     from nonebot_plugin_alconna import File
@@ -74,11 +147,30 @@ async def test_expired_request_does_not_download_registered_file(tmp_path, incom
     monkeypatch.setattr(file_tools, "is_request_active", AsyncMock(return_value=False))
     tools = toolset(tmp_path, bot=bot, event=event, request_id="expired")
     for name, args in (("read_file", {"file_id": item.file_id}), ("send_file", {"file_id": item.file_id}), ("list_files", {}),
+                       ("delete_file", {"file_id": item.file_id}),
                        ("summarize_table", {"file_id": item.file_id, "group_by": [], "value_columns": []})):
         result = json.loads(await tools[name].ainvoke(args))
         assert result["reason_code"] == "request_expired"
     download.assert_not_awaited()
     bot.call_api.assert_not_awaited()
+
+
+def test_duplicate_notice_keeps_ownership_and_accepts_missing_url_from_same_upload(tmp_path):
+    from nonebot_plugin_alconna import File
+
+    from nonebot_plugin_ai_groupmate.agent.chat_file_inbox import ChatFileInbox
+
+    author = workspace(tmp_path)
+    inbox = ChatFileInbox(author)
+    original = inbox.register(File(id="native", name="table.csv"), message_id="1", index=0, group_id="group")
+    peer = ChatFileInbox(workspace(tmp_path, user_id="other"))
+    file = File(id="native", name="table.csv", url="https://cdn.example.org/table.csv")
+    assert peer.register(file, message_id="2", index=0, group_id="group") == original
+    enriched = inbox.register(file, message_id="3", index=0, group_id="group")
+    assert enriched.url == file.url
+    assert enriched.owner_key == author.owner_key
+    assert enriched.received_at == original.received_at
+    assert inbox.list() == [enriched]
 
 
 def test_descriptor_persistence_isolation_and_expiry(tmp_path, monkeypatch):
@@ -92,7 +184,8 @@ def test_descriptor_persistence_isolation_and_expiry(tmp_path, monkeypatch):
     assert store.list() == []
     assert module.ChatFileInbox(workspace(tmp_path)).get(item.file_id).name == "table.csv"
     assert not any(path.name == "data" for path in tmp_path.rglob("*"))
-    for scope in ({"user_id": "other"}, {"bot_id": "other"}, {"session_id": "other"}, {"is_private": True}):
+    assert module.ChatFileInbox(workspace(tmp_path, user_id="other", bot_id="other")).get(item.file_id) == item
+    for scope in ({"session_id": "other"}, {"is_private": True}):
         other = module.ChatFileInbox(workspace(tmp_path, **scope))
         assert other.list() == []
         with pytest.raises(module.FileTaskError):
@@ -114,7 +207,7 @@ def test_descriptor_limits_and_large_files_do_not_store_originals(tmp_path, monk
     for i in range(3):
         inbox.register(File(id=str(i)), message_id=str(i), index=0, group_id=None)
     assert {item.platform_id for item in inbox.list()} == {"1", "2"}
-    other = module.ChatFileInbox(workspace(tmp_path, user_id="other"))
+    other = module.ChatFileInbox(workspace(tmp_path, session_id="other"))
     for i in range(2):
         other.register(File(id=str(i)), message_id=str(i), index=0, group_id=None)
     assert len(inbox.list()) + len(other.list()) == 3

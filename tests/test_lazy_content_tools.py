@@ -30,7 +30,7 @@ async def test_files_and_web_images_are_discoverable_but_not_initially_visible(m
     assert not base.intersection({"fetch_url", "read_file", "list_files", "search_web_images", "preview_web_images", "send_web_image"})
     file_names = {tool.name for tool in _active_tools(captured["base_tools"], captured["tools_by_skill"], ["file_tools"])}
     image_names = {tool.name for tool in _active_tools(captured["base_tools"], captured["tools_by_skill"], ["web_image_tools"])}
-    assert {"fetch_url", "read_file", "list_files", "create_file", "send_file"} <= file_names
+    assert {"fetch_url", "read_file", "list_files", "create_file", "delete_file", "send_file"} <= file_names
     assert {"search_web_images", "preview_web_images", "send_web_image"} <= image_names
     assert "fetch_url" not in image_names
     assert "search_web_images" not in file_names
@@ -84,7 +84,7 @@ async def test_execution_skill_can_inspect_and_read_its_files(monkeypatch):
     await agent.create_chat_graph(SimpleNamespace(commit=AsyncMock()), "group", None, "user", "User",
                                   history=[], group_members=[])
     execution = {tool.name for tool in captured["tools_by_skill"]["execution_tools"]}
-    assert {"run_code", "list_files", "read_file"} <= execution
+    assert {"run_code", "list_files", "read_file", "delete_file"} <= execution
 
 
 @pytest.mark.asyncio

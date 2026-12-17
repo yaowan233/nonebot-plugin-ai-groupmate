@@ -1208,7 +1208,7 @@ async def handle_file_upload(db_session: async_scoped_session, bot: Bot, event: 
     marker = await asyncio.to_thread(register_chat_file_markers, [file], workspace,
                                      message_id=source_key, group_id=group_id, metadata=data)
     # No model call on an unsolicited upload notice. A later @/private request
-    # sees the attachment marker and retrieves the current sender's workspace.
+    # sees the attachment marker and retrieves the group or private workspace.
     async with _get_dedup_lock(session_id):
         existing = (await db_session.execute(Select(ChatHistory).where(
             ChatHistory.session_id == session_id, ChatHistory.user_id == user_id,

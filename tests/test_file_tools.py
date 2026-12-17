@@ -23,9 +23,150 @@ def toolset(tmp_path, **overrides):
 
     request_id = overrides.pop("request_id", None)
     session = SimpleNamespace(commit=AsyncMock(), add=lambda row: None)
-    kwargs = {"root": tmp_path, "user_id": "user", "bot_id": "bot", "is_private": False, "bot_name": "bot", "send_target": Target("group")}
+    session_id = overrides.pop("session_id", "group")
+    kwargs = {"root": tmp_path, "user_id": "user", "bot_id": "bot", "is_private": False, "bot_name": "bot", "send_target": Target(session_id)}
     kwargs.update(overrides)
-    return {item.name: item for item in create_file_tools(session, "group", request_id, **kwargs)}
+    return {item.name: item for item in create_file_tools(session, session_id, request_id, **kwargs)}
+
+
+async def test_group_members_can_revise_each_others_files_across_bot_switches(tmp_path):
+    author = toolset(tmp_path, user_id="author")
+    editor = toolset(tmp_path, user_id="editor", bot_id="second")
+    draft = json.loads(await author["create_file"].ainvoke({"filename": "note.txt", "content": "draft"}))["data"]
+    listing = json.loads(await editor["list_files"].ainvoke({}))["data"]["files"]
+    assert [row["file_id"] for row in listing] == [draft["file_id"]]
+    read = json.loads(await editor["read_file"].ainvoke({"file_id": draft["file_id"]}))
+    assert read["data"]["text"] == "draft"
+    updated = json.loads(await editor["create_file"].ainvoke({"filename": "note.txt", "content": "revised"}))["data"]
+    assert updated["file_id"] != draft["file_id"]
+    result = json.loads(await author["read_file"].ainvoke({"file_id": updated["file_id"]}))
+    assert result["data"]["text"] == "revised"
+    for foreign in (toolset(tmp_path, session_id="other"), toolset(tmp_path, is_private=True, user_id="author")):
+        assert not json.loads(await foreign["list_files"].ainvoke({}))["data"]["files"]
+        assert not json.loads(await foreign["read_file"].ainvoke({"file_id": draft["file_id"]}))["ok"]
+
+
+async def test_full_group_workspace_can_delete_own_file_and_retry_without_overwriting_others(tmp_path, monkeypatch):
+    from nonebot_plugin_ai_groupmate import plugin_config
+
+    monkeypatch.setattr(plugin_config, "agent_workspace_group_files", 2)
+    alice = toolset(tmp_path, user_id="alice")
+    bob = toolset(tmp_path, user_id="bob")
+    first = json.loads(await alice["create_file"].ainvoke({"filename": "report.txt", "content": "draft"}))["data"]
+    second = json.loads(await bob["create_file"].ainvoke({"filename": "report.txt", "content": "other"}))["data"]
+    alice = toolset(tmp_path, user_id="alice", bot_id="second")
+    new = {"filename": "report.txt", "content": "final"}
+    full = json.loads(await alice["create_file"].ainvoke(new))
+    assert full["reason_code"] == "workspace_full"
+    assert "delete_file" in full["message"]
+    listed = json.loads(await alice["list_files"].ainvoke({}))["data"]
+    assert listed["usage"]["remaining_files"] == 0
+    assert listed["usage"]["used_bytes"] == 10
+    assert {r["file_id"]: r["can_delete"] for r in listed["files"]} == {first["file_id"]: True, second["file_id"]: False}
+    denied = json.loads(await alice["delete_file"].ainvoke({"file_id": second["file_id"]}))
+    assert denied["reason_code"] == "delete_forbidden"
+    deleted = json.loads(await alice["delete_file"].ainvoke({"file_id": first["file_id"]}))
+    assert deleted["data"]["freed_bytes"] == 5
+    assert deleted["data"]["usage"]["remaining_files"] == 1
+    assert not json.loads(await alice["read_file"].ainvoke({"file_id": first["file_id"]}))["ok"]
+    assert json.loads(await alice["create_file"].ainvoke(new))["ok"]
+    assert json.loads(await bob["read_file"].ainvoke({"file_id": second["file_id"]}))["data"]["text"] == "other"
+
+
+async def test_find_old_own_files_and_preflight_all_permissions_before_cleanup(tmp_path):
+    alice = workspace(tmp_path, user_id="alice")
+    first = alice.save(b"a", "draft.txt")
+    second = alice.save(b"bb", "draft.txt")
+    others = [workspace(tmp_path).save(b"other", "draft.txt") for _ in range(11)]
+    tools = toolset(tmp_path, user_id="alice")
+    own = json.loads(await tools["list_files"].ainvoke({"mine_only": True, "order": "oldest"}))["data"]
+    assert [r["file_id"] for r in own["files"]] == [first.file_id, second.file_id]
+    assert own["usage"]["used_files"] == 13
+    assert own["next_offset"] is None
+    for denied in (others[0].file_id, "../data", "0" * 32, "*"):
+        result = json.loads(await tools["delete_file"].ainvoke({"file_id": [first.file_id, denied]}))
+        assert not result["ok"]
+        assert alice.read(first.file_id) == b"a"
+    result = json.loads(await tools["delete_file"].ainvoke({"file_id": [first.file_id, second.file_id, first.file_id]}))
+    assert result["data"]["freed_bytes"] == 3
+    assert result["data"]["usage"]["used_files"] == 11
+    assert all(not alice.can_delete(r.owner_key) for r in alice.list())
+
+
+@pytest.mark.parametrize(("role", "allowed"), [("admin", True), ("owner", True), ("member", False), (None, False)])
+async def test_shared_file_cleanup_uses_requester_role_even_when_bot_is_admin(tmp_path, role, allowed):
+    members = [SimpleNamespace(id="bot", role=SimpleNamespace(name="admin"))]
+    if role:
+        members.append(SimpleNamespace(id="requester", role=SimpleNamespace(name=role)))
+    shared = workspace(tmp_path).save(b"shared", "a.txt")
+    other = workspace(tmp_path, session_id="other").save(b"foreign", "a.txt")
+    private = workspace(tmp_path, user_id="requester", is_private=True).save(b"private", "p.txt")
+    tools = toolset(tmp_path, user_id="requester", group_members=members)
+    entry, = json.loads(await tools["list_files"].ainvoke({}))["data"]["files"]
+    assert entry["mine"] is False
+    assert entry["can_delete"] is allowed
+    for forbidden in [other.file_id, private.file_id, "../data", "*"]:
+        result = json.loads(await tools["delete_file"].ainvoke({"file_id": forbidden}))
+        assert not result["ok"]
+    assert json.loads(await tools["delete_file"].ainvoke({"file_id": shared.file_id}))["ok"] is allowed
+    assert workspace(tmp_path, session_id="other").read(other.file_id) == b"foreign"
+    assert workspace(tmp_path, user_id="requester", is_private=True).read(private.file_id) == b"private"
+
+
+async def test_group_limits_are_live_and_cannot_be_evaded_by_switching_accounts(tmp_path, monkeypatch):
+    from nonebot_plugin_ai_groupmate import plugin_config
+    from nonebot_plugin_ai_groupmate.agent.file_workspace import FileTaskError
+
+    monkeypatch.setattr(plugin_config, "agent_workspace_group_mib", 1)
+    monkeypatch.setattr(plugin_config, "agent_workspace_total_mib", 2)
+    first = workspace(tmp_path)
+    second = workspace(tmp_path, user_id="member", bot_id="peer")
+    original = first.save(b"0" * 1048576, "binary.bin")
+    with pytest.raises(FileTaskError, match="已满"):
+        second.save(b"a", "extra.txt")
+    monkeypatch.setattr(plugin_config, "agent_workspace_group_mib", 3)
+    second.save(b"1" * 1048576, "another.bin")
+    with pytest.raises(FileTaskError, match="总空间"):
+        workspace(tmp_path, session_id="other").save(b"a", "different.txt")
+    assert json.loads(await toolset(tmp_path)["delete_file"].ainvoke({"file_id": original.file_id}))["ok"]
+    assert workspace(tmp_path, session_id="other").save(b"a", "different.txt")
+    monkeypatch.setattr(plugin_config, "agent_workspace_group_files", 1)
+    assert second.list()[0].name == "another.bin"
+    assert json.loads(await toolset(tmp_path)["list_files"].ainvoke({}))["data"]["usage"]["remaining_files"] == 0
+
+
+async def test_group_can_resume_unexpired_legacy_files_with_original_ownership(tmp_path):
+    import time
+    import hashlib
+
+    from nonebot_plugin_alconna import File
+
+    from nonebot_plugin_ai_groupmate.agent.chat_file_inbox import ChatFileInbox
+
+    legacy = hashlib.sha256(json.dumps(["bot", "group", "author", False]).encode()).hexdigest()
+    file_id = "a" * 32
+    folder = tmp_path / legacy / file_id
+    folder.mkdir(parents=True)
+    (folder / "data").write_bytes(b"old")
+    (folder / "metadata.json").write_text(json.dumps({"file_id": file_id, "name": "v1.txt", "size": 3, "created_at": time.time()}))
+    owner = workspace(tmp_path, user_id="author")
+    inbox = ChatFileInbox(owner)
+    pending = inbox.register(File(id="native", name="original.csv"), message_id="20", index=0, group_id="group")
+    descriptor = inbox.directory / (pending.file_id + ".json")
+    previous = json.loads(descriptor.read_text(encoding="utf-8"))
+    previous.pop("owner_key", None)
+    dest = tmp_path / "_incoming" / legacy
+    dest.mkdir()
+    (dest / descriptor.name).write_text(json.dumps(previous))
+    descriptor.unlink()
+    editor = toolset(tmp_path, user_id="editor", group_members=[SimpleNamespace(id="author")])
+    items = json.loads(await editor["list_files"].ainvoke({}))["data"]["files"]
+    assert {r["file_id"] for r in items} == {file_id, pending.file_id}
+    assert not any(r["can_delete"] for r in items)
+    assert json.loads(await editor["read_file"].ainvoke({"file_id": file_id}))["data"]["text"] == "old"
+    assert workspace(tmp_path, user_id="third", bot_id="second").read(file_id) == b"old"
+    for handle in (file_id, pending.file_id):
+        assert json.loads(await toolset(tmp_path, user_id="author")["delete_file"].ainvoke({"file_id": handle}))["ok"]
 
 
 def xlsx_bytes(rows):
@@ -41,6 +182,7 @@ def xlsx_bytes(rows):
 
 async def test_generated_audio_can_recover_from_image_options(tmp_path, monkeypatch):
     import wave
+
     from nonebot_plugin_alconna import UniMessage
 
     audio = io.BytesIO()
@@ -87,7 +229,7 @@ async def test_image_read_selects_gif_frame_and_preserves_scope(tmp_path):
     pixel = image.convert("RGB").getpixel((0, 0))
     assert isinstance(pixel, tuple)
     assert pixel[2] > 240
-    denied = json.loads(await toolset(tmp_path, user_id="other")["read_file"].ainvoke({"file_id": artifact.file_id, "mode": "image"}))
+    denied = json.loads(await toolset(tmp_path, session_id="other")["read_file"].ainvoke({"file_id": artifact.file_id, "mode": "image"}))
     assert denied["status"] == "failed"
     missing = json.loads(await toolset(tmp_path)["read_file"].ainvoke({"file_id": artifact.file_id, "mode": "image", "frame": 3}))
     assert missing["reason_code"] == "invalid_frame"
@@ -100,7 +242,8 @@ def test_workspace_isolation_persistence_and_expiry(tmp_path, monkeypatch):
     file = store.save(b"private", "../../secret.txt")
     assert file.name == "secret.txt"
     assert workspace(tmp_path).read(file.file_id) == b"private"
-    for scope in ({"session_id": "other"}, {"user_id": "other"}, {"bot_id": "other"}, {"is_private": True}):
+    assert workspace(tmp_path, user_id="other", bot_id="other").directory == store.directory
+    for scope in ({"session_id": "other"}, {"is_private": True}):
         other = workspace(tmp_path, **scope)
         assert other.list() == []
         with pytest.raises(module.FileTaskError, match="不存在"):
@@ -113,13 +256,36 @@ def test_workspace_isolation_persistence_and_expiry(tmp_path, monkeypatch):
     assert not (store.directory / file.file_id).exists()
 
 
+async def test_private_file_cleanup_remains_scoped_to_original_user_and_bot(tmp_path):
+    private = toolset(tmp_path, is_private=True)
+    item = json.loads(await private["create_file"].ainvoke({"filename": "only.txt", "content": "private"}))["data"]
+    for foreign in (toolset(tmp_path, is_private=True, bot_id="another"),
+                    toolset(tmp_path, is_private=True, user_id="another"), toolset(tmp_path)):
+        assert not json.loads(await foreign["list_files"].ainvoke({}))["data"]["files"]
+        assert not json.loads(await foreign["delete_file"].ainvoke({"file_id": item["file_id"]}))["ok"]
+    assert json.loads(await private["delete_file"].ainvoke({"file_id": item["file_id"]}))["ok"]
+
+
+def test_global_free_space_excludes_expired_files_before_next_sweep(tmp_path, monkeypatch):
+    from nonebot_plugin_ai_groupmate import plugin_config
+    from nonebot_plugin_ai_groupmate.agent import file_workspace as module
+
+    monkeypatch.setattr(plugin_config, "agent_workspace_total_mib", 1)
+    old = workspace(tmp_path).save(b"x" * 1048576, "old.bin")
+    another = workspace(tmp_path, session_id="another")
+    assert another.usage()["remaining_bytes"] == 0
+    monkeypatch.setattr(module.time, "time", lambda: old.created_at + module.FILE_TTL_SECONDS + 10)
+    assert another.usage()["remaining_bytes"] == 1048576
+    assert another.save(b"x" * 1048576, "new.bin")
+
+
 def test_workspace_limits_and_cleanup_preserves_unrelated_paths(tmp_path, monkeypatch):
     from nonebot_plugin_ai_groupmate.agent import file_workspace as module
 
     sentinel = tmp_path / "unrelated.txt"
     sentinel.write_text("keep")
     os.utime(sentinel, (0, 0))
-    store = workspace(tmp_path)
+    store = workspace(tmp_path, is_private=True)
     monkeypatch.setattr(module, "MAX_SCOPE_FILES", 1)
     store.save(b"data", "first.txt")
     with pytest.raises(module.FileTaskError, match="已满"):
@@ -349,10 +515,13 @@ async def test_expired_request_cannot_download_or_send(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize("private", [True, False])
-async def test_file_tools_are_wired_into_group_and_private_agents(monkeypatch, enabled, private):
+async def test_file_tools_are_wired_into_group_and_private_agents(tmp_path, monkeypatch, enabled, private):
+    from nonebot_plugin_uninfo.model import Role, User, Member
+
     from nonebot_plugin_ai_groupmate import agent
 
     captured = {}
+    monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
     monkeypatch.setattr(agent.plugin_config, "agent_file_tools_enabled", enabled)
     for name in ("get_user_relation_context", "get_group_context", "get_recent_relations_context"):
         monkeypatch.setattr(agent, name, AsyncMock(return_value=""))
@@ -364,12 +533,19 @@ async def test_file_tools_are_wired_into_group_and_private_agents(monkeypatch, e
         return object()
 
     monkeypatch.setattr(agent, "build_chat_graph", build)
-    await agent.create_chat_graph(SimpleNamespace(commit=AsyncMock()), "file-integration-group", None, "file-user", "User", history=[], is_private=private)
+    members = [Member(User("file-user"), roles=[Role("ADMIN", 2, "admin")])]
+    await agent.create_chat_graph(SimpleNamespace(commit=AsyncMock()), "file-integration-group", None, "file-user", "User",
+                                  history=[], is_private=private, group_members=members if not private else None)
     assert "fetch_url" not in captured["base"]
     assert ("send_file" in captured["base"]) is enabled
     assert ("file_tools" in captured["by_skill"]) is enabled
     if enabled:
-        assert "fetch_url" in {item.name for item in captured["by_skill"]["file_tools"]}
+        tools = {item.name: item for item in captured["by_skill"]["file_tools"]}
+        assert "fetch_url" in tools
+        other = workspace(tmp_path / "agent_files", session_id="file-integration-group", user_id="other")
+        item = other.save(b"data", "shared.txt")
+        result = json.loads(await tools["delete_file"].ainvoke({"file_id": item.file_id}))
+        assert result["ok"] is not private
 
 
 @pytest.mark.asyncio
@@ -466,20 +642,20 @@ async def test_full_agent_fetch_download_summarize_and_send(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_connected_group_bots_can_deliver_existing_files_without_crossing_users(tmp_path, monkeypatch):
+async def test_connected_group_bots_can_deliver_existing_files_without_crossing_groups(tmp_path, monkeypatch):
     import nonebot
 
     from nonebot_plugin_ai_groupmate.agent import file_workspace as module
 
     monkeypatch.setattr(nonebot, "get_bots", lambda: {"bot": object(), "peer": object()})
     old = workspace(tmp_path).save(b"picture", "desert_boss.png")
-    peer = workspace(tmp_path, bot_id="peer")
+    peer = workspace(tmp_path, bot_id="peer", user_id="other")
     assert peer.read(old.file_id) == b"picture"
     assert old.file_id in [item.file_id for item in peer.list()]
-    for scope in ({"user_id": "other"}, {"session_id": "other"}, {"bot_id": "unconnected"}, {"is_private": True}):
+    for scope in ({"session_id": "other"}, {"is_private": True}):
         with pytest.raises(module.FileTaskError):
             workspace(tmp_path, **{"bot_id": "peer", **scope}).read(old.file_id)
-    tools = toolset(tmp_path, bot_id="peer")
+    tools = toolset(tmp_path, bot_id="peer", user_id="other")
     from nonebot_plugin_alconna import UniMessage
 
     sender = AsyncMock(return_value=SimpleNamespace(msg_ids=[{"message_id": "42"}]))

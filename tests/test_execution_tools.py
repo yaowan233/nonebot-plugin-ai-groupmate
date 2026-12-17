@@ -81,6 +81,35 @@ async def test_local_tool_publishes_real_image_to_workspace(tmp_path):
     assert uri.startswith("data:image/jpeg;base64,")
 
 
+async def test_cross_member_edit_retries_after_cleanup_without_leaving_partial_outputs(tmp_path, monkeypatch):
+    from nonebot_plugin_ai_groupmate import plugin_config
+    from nonebot_plugin_ai_groupmate.config import ScopedConfig
+    from nonebot_plugin_ai_groupmate.agent.file_workspace import FileWorkspace
+    from nonebot_plugin_ai_groupmate.agent.execution_tools import create_execution_tool
+
+    monkeypatch.setattr(plugin_config, "agent_workspace_group_files", 3)
+    author = FileWorkspace(tmp_path, session_id="s", user_id="alice", bot_id="a", is_private=False)
+    editor = FileWorkspace(tmp_path, session_id="s", user_id="bob", bot_id="b", is_private=False)
+    draft = author.save(b"original", "draft.txt")
+    spare = editor.save(b"old", "temp.txt")
+    executor = create_execution_tool(ScopedConfig(agent_execution_backend="local"), editor, "s", None)
+    request = {"file_ids": [draft.file_id], "code": (
+        "from pathlib import Path\n"
+        "Path('out/draft.txt').write_bytes(Path('inputs/draft.txt').read_bytes() + b' revised')\n"
+        "Path('out/notes.txt').write_bytes(b'notes')"
+    )}
+    failed = json.loads(await executor.ainvoke(request))
+    assert failed["reason_code"] == "workspace_full"
+    assert {item.file_id for item in author.list()} == {draft.file_id, spare.file_id}
+    editor.delete(spare.file_id)
+    result = json.loads(await executor.ainvoke(request))
+    assert result["ok"]
+    revised, = [item for item in result["data"]["files"] if item["name"] == "draft.txt"]
+    assert author.read(revised["file_id"]) == b"original revised"
+    assert editor.read(draft.file_id) == b"original"
+    assert not author.can_delete(author.get(revised["file_id"]).owner_key)
+
+
 def output_tar(name="result.txt", content=b"result", *, symlink=False):
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w") as archive:

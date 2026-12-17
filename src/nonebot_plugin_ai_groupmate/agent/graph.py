@@ -61,6 +61,7 @@ SIDE_EFFECT_TOOL_NAMES = frozenset({
     "add_message_reaction",
     "cancel_scheduled_task",
     "cancel_drawing_job",
+    "delete_file",
     "revise_drawing_job",
     "generate_image",
     "mute_user",
@@ -994,13 +995,18 @@ def _pending_generated_file_ids(messages: Sequence[BaseMessage]) -> set[str]:
                 calls[call.get("id") or ""] = call["name"]
                 if call["name"] == "send_file":
                     attempted.add(str(call.get("args", {}).get("file_id", "")))
-        elif isinstance(message, ToolMessage) and calls.get(message.tool_call_id) in {"run_code", "create_file", "summarize_table"}:
+        elif isinstance(message, ToolMessage) and calls.get(message.tool_call_id) in {"run_code", "create_file", "summarize_table", "delete_file"}:
             content, _ = _normalize_tool_result(message.content)
             result = parse_tool_result(content)
             if not result or result.get("status") != "succeeded":
                 continue
             data = result.get("data")
             if not isinstance(data, dict):
+                continue
+            if calls[message.tool_call_id] == "delete_file":
+                deleted = data.get("file_ids")
+                if isinstance(deleted, list):
+                    pending.difference_update(item for item in deleted if isinstance(item, str))
                 continue
             files = data.get("files", [data])
             if isinstance(files, list):

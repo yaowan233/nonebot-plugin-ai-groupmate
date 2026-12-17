@@ -1,9 +1,10 @@
-"""Import adapter-provided Alconna files into the current sender's workspace."""
+"""Import adapter-provided Alconna files into the conversation workspace."""
 import json
 import asyncio
 import hashlib
 from io import BytesIO
 from typing import Any
+from collections.abc import Callable
 
 from nonebot.adapters import Bot, Event
 from nonebot_plugin_alconna import File
@@ -48,6 +49,7 @@ async def wait_for_chat_files(workspace: FileWorkspace) -> list[BaseException]:
 async def import_chat_file(
     file: File, workspace: FileWorkspace, *, bot: Bot | None, event: Event | None,
     message_id: str, index: int = 0, group_id: str | None = None, metadata: dict[str, Any] | None = None,
+    save_received: Callable[..., Artifact] | None = None,
 ) -> Artifact:
     source_key = chat_file_source_key(file, message_id, index)
     data = _metadata(file, metadata)
@@ -69,7 +71,7 @@ async def import_chat_file(
             if existing := await asyncio.to_thread(workspace.find_source, source_key):
                 return existing
             async with _download_gate:
-                return await _import(file, workspace, bot=bot, event=event, group_id=group_id, data=data, source_key=source_key)
+                return await _import(file, save_received or workspace.save, bot=bot, event=event, group_id=group_id, data=data, source_key=source_key)
 
         try:
             artifact = await asyncio.wait_for(
@@ -90,10 +92,10 @@ async def import_chat_file(
             _pending.pop(key, None)
 
 
-async def _import(file: File, workspace: FileWorkspace, *, bot: Bot | None, event: Event | None, group_id: str | None, data: dict[str, Any], source_key: str) -> Artifact:
+async def _import(file: File, save: Callable[..., Artifact], *, bot: Bot | None, event: Event | None, group_id: str | None, data: dict[str, Any], source_key: str) -> Artifact:
     if file.raw is not None:
         raw = file.raw.getvalue() if isinstance(file.raw, BytesIO) else file.raw
-        return await asyncio.to_thread(workspace.save, raw, file.name, content_type=file.mimetype or "", source_key=source_key)
+        return await asyncio.to_thread(save, raw, file.name, content_type=file.mimetype or "", source_key=source_key)
     url = chat_file_download_url(file)
     if not url and file.id and bot is not None and is_onebot_context(bot, event):
         api = "get_group_file_url" if group_id is not None else "get_private_file_url"
@@ -119,7 +121,7 @@ async def _import(file: File, workspace: FileWorkspace, *, bot: Bot | None, even
         raise FileTaskError("chat_file_unavailable", "附件没有可用下载链接；不能读取协议端的本地路径。请重新发送或提供公开链接。")
     downloaded = await download_public_url(url)
     name = file.name if file.name not in {"file.bin", "media"} else downloaded.name
-    return await asyncio.to_thread(workspace.save, downloaded.data, name, content_type=file.mimetype or downloaded.content_type, source_key=source_key)
+    return await asyncio.to_thread(save, downloaded.data, name, content_type=file.mimetype or downloaded.content_type, source_key=source_key)
 
 
 async def import_chat_file_markers(files: list[File], workspace: FileWorkspace, *, bot: Bot, event: Event, message_id: str, group_id: str | None = None, metadata: dict[str, Any] | None = None) -> str:
@@ -128,7 +130,7 @@ async def import_chat_file_markers(files: list[File], workspace: FileWorkspace, 
         name = json.dumps(clean_filename(file.name), ensure_ascii=False)
         try:
             await import_chat_file(file, workspace, bot=bot, event=event, message_id=message_id, index=index, group_id=group_id, metadata=metadata)
-            markers.append(f"[用户上传文件] {name} 已保存到当前用户文件区；用 list_files 找到 file_id 后 read_file 读取。")
+            markers.append(f"[用户上传文件] {name} 已保存到当前会话文件区；用 list_files 找到 file_id 后 read_file 读取。")
         except FileTaskError as error:
             markers.append(f"[用户上传文件] {name} 导入失败：{error}（{error.code}）")
         except Exception:

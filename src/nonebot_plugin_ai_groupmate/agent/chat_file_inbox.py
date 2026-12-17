@@ -3,20 +3,19 @@
 import re
 import json
 import time
-import threading
 from typing import Any
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, replace, dataclass
+from collections.abc import Sequence
 
 from nonebot_plugin_alconna import File
 
 from .chat_files import chat_file_source_key, chat_file_download_url
-from .file_workspace import MAX_FILE_BYTES, FILE_TTL_SECONDS, FileTaskError, FileWorkspace, clean_filename
+from .file_workspace import STORE_LOCK, MAX_FILE_BYTES, FILE_TTL_SECONDS, Artifact, FileTaskError, FileWorkspace, clean_filename
 
 MAX_INBOX_FILES = 30
 MAX_INBOX_ENTRIES = 1000
 _ID = re.compile(r"^[0-9a-f]{32}$")
 _SCOPE = re.compile(r"^[0-9a-f]{64}$")
-_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -34,11 +33,12 @@ class ReceivedFile:
     group_id: str | None
     busid: int | None
     url_from_message: bool = False
+    owner_key: str = ""
 
 
 def cleanup_chat_file_inbox(root) -> None:
     """Bound descriptors independently of the quota for downloaded originals."""
-    with _LOCK:
+    with STORE_LOCK:
         inbox = root / "_incoming"
         if not inbox.exists() or inbox.is_symlink():
             return
@@ -63,15 +63,16 @@ class ChatFileInbox:
         self.directory = workspace.root / "_incoming" / workspace.directory.name
 
     def _path(self, file_id: str):
+        self.workspace.adopt_legacy()
         if not _ID.fullmatch(file_id):
-            raise FileTaskError("file_not_found", "请先 list_files 选择当前用户的 file_id。")
+            raise FileTaskError("file_not_found", "请先 list_files 选择当前会话的 file_id。")
         path = self.directory / f"{file_id}.json"
         if any(parent.is_symlink() for parent in (self.directory.parent, self.directory, path)) or not path.resolve().is_relative_to(self.workspace.root):
             raise FileTaskError("file_not_found", "附件记录不可访问。")
         return path
 
     def get(self, file_id: str) -> ReceivedFile:
-        with _LOCK:
+        with STORE_LOCK:
             return self._get(file_id)
 
     def _get(self, file_id: str) -> ReceivedFile:
@@ -84,10 +85,11 @@ class ChatFileInbox:
                 raise ValueError("expired")
             return item
         except (OSError, ValueError, TypeError):
-            raise FileTaskError("file_not_found", "附件记录不存在、已过期或不属于当前用户。请重新发送文件。") from None
+            raise FileTaskError("file_not_found", "附件记录不存在、已过期或不属于当前会话。请先 list_files。") from None
 
     def list(self) -> list[ReceivedFile]:
-        with _LOCK:
+        with STORE_LOCK:
+            self.workspace.adopt_legacy()
             if not self.directory.exists() or self.directory.is_symlink() or self.directory.parent.is_symlink():
                 return []
             items = []
@@ -99,6 +101,35 @@ class ChatFileInbox:
                 except FileTaskError:
                     continue
             return sorted(items, key=lambda item: item.received_at, reverse=True)
+
+    def materialize(self, received: ReceivedFile, data: bytes, name: str, *, content_type: str, source_key: str) -> Artifact:
+        # Recheck after the network await: deletion or expiry wins over a late download.
+        with STORE_LOCK:
+            current = self.get(received.file_id)
+            if (source_key != received.source_key or current.source_key != source_key
+                    or current.received_at != received.received_at or current.owner_key != received.owner_key):
+                raise FileTaskError("file_not_found", "附件登记已改变，请重新查看文件列表。")
+            return self.workspace.save(data, name, content_type=content_type, source_key=source_key, owner_key=received.owner_key)
+
+    def delete(self, file_ids: Sequence[str]) -> int:
+        """Resolve both handles without fetching, and authorize the whole selection first."""
+        with STORE_LOCK:
+            saved = self.workspace.list()
+            received = self.list()
+            selected = set(file_ids)
+            entries = [item for item in (*saved, *received) if item.file_id in selected]
+            if {item.file_id for item in entries} != selected:
+                raise FileTaskError("file_not_found", "有文件不存在、已过期或不在当前会话。请先 list_files 重新选择。")
+            sources = {item.source_key for item in entries if item.source_key}
+            files = [item for item in saved if item.file_id in selected or item.source_key in sources]
+            aliases = [item for item in received if item.file_id in selected or item.source_key in sources]
+            if any(not self.workspace.can_delete(item.owner_key) for item in (*files, *aliases)):
+                raise FileTaskError("delete_forbidden", "所选文件未删除。只能删除自己的文件，其他成员的文件请让群主或管理员清理。")
+            for artifact in files:
+                self.workspace.delete(artifact.file_id)
+            for alias in aliases:
+                self._path(alias.file_id).unlink(missing_ok=True)
+            return sum(item.size for item in files)
 
     def register(self, file: File, *, message_id: str, index: int, group_id: str | None, metadata: dict[str, Any] | None = None) -> ReceivedFile:
         data = dict(getattr(file.origin, "data", {}) or {})
@@ -121,9 +152,25 @@ class ChatFileInbox:
         source_key = chat_file_source_key(file, message_id, index)
         item = ReceivedFile(source_key[:32], source_key, clean_filename(file.name), file.id or "", url,
                             (file.mimetype or "")[:200], size, time.time(), message_id, index, group_id, busid,
-                            url_from_message=bool(url))
-        with _LOCK:
+                            url_from_message=bool(url), owner_key=self.workspace.owner_key)
+        with STORE_LOCK:
             path = self._path(item.file_id)
+            if path.exists():
+                try:
+                    previous = self.get(item.file_id)
+                except FileTaskError:
+                    pass
+                else:
+                    # OneBot can send both a bare upload notice and a richer file message.
+                    if previous.owner_key != item.owner_key or previous.source_key != item.source_key:
+                        return previous
+                    item = replace(previous, url=item.url or previous.url,
+                                   url_from_message=item.url_from_message or previous.url_from_message,
+                                   size=previous.size if previous.size is not None else item.size,
+                                   busid=previous.busid if previous.busid is not None else item.busid,
+                                   mimetype=previous.mimetype or item.mimetype)
+                    if item == previous:
+                        return previous
             descriptor = json.dumps(asdict(item), ensure_ascii=False)
             if len(descriptor.encode("utf-8")) > 16384:
                 raise FileTaskError("invalid_file", "附件元信息过长。")

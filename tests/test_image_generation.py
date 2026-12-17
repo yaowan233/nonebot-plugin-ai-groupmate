@@ -310,11 +310,7 @@ async def test_group_member_can_edit_image_previously_published_by_bot(monkeypat
         followup = json.loads(await generate.ainvoke({"prompt": "再加一个红色帽子", "reference_file_ids": [artifact.file_id]}))
         assert followup["status"] == "succeeded", followup
         assert provider.call_args.args[2][0][0] == png("red")
-        if editing_user != "alice":
-            from nonebot_plugin_ai_groupmate.agent.file_workspace import FileTaskError
-
-            with pytest.raises(FileTaskError):
-                editor.read(artifact.file_id)
+        assert editor.read(artifact.file_id) == png("red")
 
 
 @pytest.mark.parametrize(("private", "other_scope"), [

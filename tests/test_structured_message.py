@@ -45,11 +45,17 @@ async def test_registered_files_bind_only_when_native_order_matches(tmp_path):
     marker, ids = register_chat_file_resources(files, workspace, message_id="message", group_id=session)
     assert "a.csv" in marker
     assert len(ids) == 2
-    assert all(ids) and ids[0] is not None
+    assert all(ids)
+    assert ids[0] is not None
     assert ChatFileInbox(workspace).get(ids[0]).name == "a.csv"
     other = FileWorkspace(tmp_path, session_id=session, user_id="bob", bot_id="bot", is_private=False)
-    with pytest.raises(FileTaskError):
-        ChatFileInbox(other).get(ids[0])
+    assert ChatFileInbox(other).get(ids[0]).name == "a.csv"
+    with pytest.raises(FileTaskError, match="只能删除自己的文件"):
+        ChatFileInbox(other).delete([ids[0]])
+    for peer_session, private in ((session + "-other", False), (session, True)):
+        foreign = FileWorkspace(tmp_path, session_id=peer_session, user_id="alice", bot_id="bot", is_private=private)
+        with pytest.raises(FileTaskError):
+            ChatFileInbox(foreign).get(ids[0])
     event = SimpleNamespace(original_message=native)
     async with get_session() as db:
         base = {"scope": "group", "session_id": session, "sender_id": "alice", "sender_name": "Alice",

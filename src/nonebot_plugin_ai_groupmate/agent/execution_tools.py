@@ -14,7 +14,7 @@ from .execution_backend import MAX_INPUT_BYTES, Language, ExecutionError, run_lo
 
 EXECUTION_PROMPT = """写代码跑程序与工作区规矩：
 - 需要计算、处理数据、转文件格式、生成程序或者做图和动画时，用 `run_code` 在配好的环境里跑 Python、JavaScript 或 Shell；普通聊天不用加载。
-- 每次运行都是新的工作目录：`file_ids` 传入的文件放在 `inputs/`，要保留的结果写进 `out/`。拿返回的 `file_id` 继续处理、用 `read_file` 查看或用 `send_file` 发给用户。路径用相对路径，别读取 Bot 密钥或与任务无关的宿主机文件。
+- 每次运行使用新的临时目录。同群换人或换 Bot 也能接着改，先用 `list_files` 找到原件或最新版本。未下载附件先用 `read_file` 获取保存后的 ID。`file_ids` 传入的文件放在 `inputs/`，需留给下一轮的源码和成品都写进 `out/`，用返回的 ID 继续处理或发送。路径用相对路径，别读取 Bot 密钥或与任务无关的宿主机文件。
 - 做可视化或动画可以用 HTML/SVG/Canvas/JavaScript；依赖和浏览器是否可用，以当前执行环境和实际运行结果为准。
 - 生成视觉作品后先渲染成 `out/` 里的 PNG/GIF 等位图，再用 `read_file(mode="image")` 检查关键帧，按实际问题修改。代码没报错或帧动起来不代表画面质量达标；看不了图时说明验证范围。
 - 用可执行检查核对计算、数据和程序结果，报错只当诊断资料。看剩余调用和 Token 预算决定是否继续改进，别为凑步骤反复执行，也别活没做完就用进度承诺收场。
@@ -94,13 +94,15 @@ def create_execution_tool(cfg: ScopedConfig, workspace: FileWorkspace, session_i
             names = [Path(name).name for name, _ in outputs]
             if len(set(names)) != len(names):
                 raise ExecutionError("输出文件的末级名称重复，请改成不同文件名。")
-            artifacts = [workspace.save(data, name).public() for name, (_, data) in zip(names, outputs)]
+            artifacts = await asyncio.to_thread(workspace.save_outputs, [(Path(name).name, data) for name, data in outputs])
             data = {"exit_code": result["exit_code"], "stdout": str(result.get("stdout", ""))[:1200], "stderr": str(result.get("stderr", ""))[:1200],
-                    "files": [{"file_id": item["file_id"], "name": item["name"], "size": item["size"]} for item in artifacts]}
+                    "files": [{"file_id": item.file_id, "name": item.name, "size": item.size} for item in artifacts]}
             if result["exit_code"] != 0:
                 return tool_failure("execution_failed", "程序未成功结束；可依据错误修正代码，返回的文件仍可读取。", data=data)
             return tool_success("code_executed", "代码已执行；检查结果后再发送文件。", data=data)
         except (FileTaskError, ExecutionError) as error:
+            if isinstance(error, FileTaskError) and error.code == "workspace_full":
+                return tool_failure(error.code, str(error))
             return tool_failure("execution_failed", str(error))
         except Exception:
             return tool_failure("execution_failed", "执行服务失败或返回无效结果，请检查服务状态。")

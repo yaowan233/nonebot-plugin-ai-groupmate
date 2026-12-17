@@ -1706,7 +1706,7 @@ async def create_chat_graph(
     ordinary_tool_turn = not proactive_meme_only and not proactive_reaction_only and repeat_text is None
     if ordinary_tool_turn and plugin_config.agent_file_tools_enabled:
         agent_skills.append(AgentSkill(
-            name="file_tools", description="按需读取、下载、编辑或创建文件、附件、表格与网页链接，包括继续处理之前的文件。",
+            name="file_tools", description="查看工作区容量，按需读取、下载、编辑、创建或清理文件和附件，接着修改同群之前的作品，处理表格与网页链接。",
             prompt=FILE_TOOLS_PROMPT,
         ))
     if ordinary_tool_turn:
@@ -1828,6 +1828,7 @@ async def create_chat_graph(
             root=plugin_data_dir / "agent_files",
             user_id=str(user_id), bot_id=str(bot_id or plugin_config.bot_name),
             is_private=is_private, bot_name=plugin_config.bot_name, send_target=send_target,
+            group_members=member_snapshot,
             bot=bot, event=event,
             current_message_id=tool_current_message_id,
             replied_message_id=reply_to_id,

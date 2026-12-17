@@ -85,6 +85,9 @@ class ScopedConfig(BaseModel):
     agent_max_total_tokens: int = Field(default=2000000, ge=1)
     agent_tool_result_max_chars: int = Field(default=6000, ge=256)
     agent_file_tools_enabled: bool = True
+    agent_workspace_group_files: int = Field(default=100, ge=1, le=10000)
+    agent_workspace_group_mib: int = Field(default=128, ge=1, le=1048576)
+    agent_workspace_total_mib: int = Field(default=512, ge=1, le=1048576)
     agent_execution_backend: Literal["disabled", "local", "sandbox", "docker", "remote"] = "disabled"
     agent_execution_image: str = "ai-groupmate-executor:local"
     agent_execution_url: str = ""

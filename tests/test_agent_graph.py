@@ -2553,6 +2553,22 @@ async def test_delivery_finalizer_rejects_new_work_and_unknown_files(requested):
     assert result["messages"][0].content == module.TOOL_MARKUP_FALLBACK
 
 
+def test_delivery_finalizer_excludes_deleted_files():
+    from langchain_core.messages import ToolMessage
+
+    from nonebot_plugin_ai_groupmate.agent.graph import _pending_generated_file_ids
+    from nonebot_plugin_ai_groupmate.agent.tool_results import tool_success
+
+    deleted, final = "a" * 32, "b" * 32
+    messages = [
+        AIMessage(content="", tool_calls=[{"name": "run_code", "args": {}, "id": "generate"}]),
+        ToolMessage(content=tool_success("code_executed", "generated", data={"files": [{"file_id": deleted}, {"file_id": final}]}), tool_call_id="generate"),
+        AIMessage(content="", tool_calls=[{"name": "delete_file", "args": {"file_id": deleted}, "id": "delete"}]),
+        ToolMessage(content=tool_success("file_deleted", "deleted", data={"file_ids": [deleted]}), tool_call_id="delete"),
+    ]
+    assert _pending_generated_file_ids(messages) == {final}
+
+
 def test_delivery_finalizer_never_retries_a_previously_attempted_file():
     from langchain_core.messages import ToolMessage
 

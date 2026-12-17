@@ -144,7 +144,8 @@ async def test_repeated_upload_deduplicates_without_redownload(tmp_path, incomin
     assert first.file_id == second.file_id
     assert len(store.list()) == 1
     download.assert_awaited_once()
-    for scope in ({"user_id": "other"}, {"bot_id": "other"}, {"session_id": "other"}, {"is_private": True}):
+    assert workspace(tmp_path, user_id="other", bot_id="other").list() == [first]
+    for scope in ({"session_id": "other"}, {"is_private": True}):
         assert workspace(tmp_path, **scope).list() == []
 
 
