@@ -79,6 +79,7 @@ from .agent.delivery import OutboundIdentity, send_and_finalize
 from .agent.feedback import PostContext, post_context, opening_allowed, recent_feedback, record_response
 from .agent.reaction import is_onebot_context, requested_reaction_emoji
 from .group_affinity import note_group_activity, load_group_affinities
+from .onebot_results import guard_onebot_results
 from .runtime_config import (
     RESTART_REQUIRED_FIELDS,
     get_runtime_config,
@@ -211,6 +212,12 @@ register_usage_webui(
 # Register the group-owned model configuration commands. The public Mayumi
 # relay is the default; deployments can still override it with their own URL.
 from . import group_api_commands as group_api_commands
+
+
+@get_driver().on_startup
+async def _guard_onebot_results() -> None:
+    if guard_onebot_results():
+        logger.info("已启用 OneBot V11 2.4.6 迟到和重复回包保护")
 
 
 @get_driver().on_startup
