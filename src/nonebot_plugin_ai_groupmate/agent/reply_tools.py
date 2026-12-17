@@ -12,8 +12,9 @@ from .delivery import OutboundIdentity, send_and_finalize
 from .chat_text import plain_chat_text, wants_original_format
 from ..reply_guard import is_request_active
 from .member_tools import member_aliases
-from .tool_results import tool_failure, tool_skipped, tool_success
+from .tool_results import tool_failure, tool_skipped, tool_success, parse_tool_result
 from .outbound_plan import compose_segments
+from .schedule_tools import _create_task, resolve_promise
 from ..message_metadata import is_reliable_platform_id
 from ..message_repository import find_by_platform_id, structured_id_in_scope
 from ..cross_group_privacy import hide_other_group_ids
@@ -81,6 +82,8 @@ def create_reply_tool(
     outbound_identity: OutboundIdentity | None = None,
     cross_group_spaces: dict[str, list[str]] | None = None,
     casual_meme_sender: Callable[..., Awaitable[str | None]] | None = None,
+    promise_bot_id: str | None = None,
+    on_confirmed_text: Callable[[str], None] | None = None,
 ):
     """
     核心工具：用于发送消息。
@@ -109,6 +112,8 @@ def create_reply_tool(
         reply_to: str | None = None,
         meme_intent: str = "",
         meme_only: bool = False,
+        promise_text: str = "",
+        promise_minutes: int = 0,
     ) -> str:
         """向当前聊天发一条消息。配图文字可以随发图工具的 text 一起发。
         Args:
@@ -116,7 +121,9 @@ def create_reply_tool(
             next_step: 说完用 end；还有新内容要发用 continue。
             reply_to: 引用当前消息填 current，引用其他消息填本会话真实平台 ID；默认不引用。
             meme_intent: 闲聊配表情包时写情绪和回应对象。
-            meme_only: 只发表情包；content 作未匹配到图时的兜底。"""
+            meme_only: 只发表情包；content 作未匹配到图时的兜底。
+            promise_text: 自主看群时，确实要承诺稍后在本群发固定文字，填将来要发的原文。普通委托用定时工具。
+            promise_minutes: 和 promise_text 同填，10 到 10080 分钟。"""
         if request_id is not None and not await is_request_active(
             session_id, request_id
         ):
@@ -165,7 +172,11 @@ def create_reply_tool(
             if (normalized_content, quoted_id) in attempted_sends:
                 return tool_skipped("duplicate_reply", "本轮已尝试发送该消息，请勿重复发送。", delivery_state="not_attempted")
 
-            if casual_meme_sender is not None and meme_intent.strip() and next_step == "end" and repeat_text is None and "@" not in content:
+            promising = bool(promise_text or promise_minutes)
+            if promising and (not promise_bot_id or not promise_text.strip() or len(promise_text) > 400
+                              or not 10 <= promise_minutes <= 10080 or next_step != "end" or meme_only):
+                return tool_failure("invalid_promise", "没有安排后续消息。请说明限制或不作承诺。", delivery_state="not_attempted")
+            if not promising and casual_meme_sender is not None and meme_intent.strip() and next_step == "end" and repeat_text is None and "@" not in content:
                 try:
                     result = await casual_meme_sender(intent=meme_intent.strip()[:500], text=content, image_only=meme_only, reply_to=reply_to)
                 except Exception as error:
@@ -257,17 +268,44 @@ def create_reply_tool(
                     content=f"id: {msg_id}\n" + (f"回复id: {quoted_id}\n" if quoted_id is not None else "") + content,
                     user_name=bot_name,
                 )]
+            promise_data = {}
+            if promising:
+                from ..participation import group_delivery_allowed
+
+                if not group_delivery_allowed(session_id):
+                    return tool_skipped("paused", "主动发言已暂停。", delivery_state="not_attempted")
+                scheduled = await _create_task(
+                    session_id, request_id, is_private=False, bot_id=promise_bot_id, bot_name=bot_name,
+                    task_type="promise", content=hide_other_group_ids(promise_text, session_id, cross_group_spaces or {}),
+                    delay_minutes=promise_minutes, delay_hours=0,
+                )
+                task_result = parse_tool_result(scheduled)
+                if not task_result or not task_result["ok"]:
+                    return scheduled
+                promise_data = {"promise_job_id": task_result["data"]["job_id"]}
             attempted_sends.add((normalized_content, quoted_id))
             send_started = True
             options = {"target": send_target} if send_target is not None else {}
-            delivery = await send_and_finalize(db_session, session_id, outgoing, send_options=options, record=record,
-                                               recovery_enabled=recovery_enabled, outbound_identity=outbound_identity,
-                                               reply_to_id=quoted_id)
+            confirmed, resolved = False, False
+            try:
+                delivery = await send_and_finalize(db_session, session_id, outgoing, send_options=options, record=record,
+                                                   recovery_enabled=recovery_enabled, outbound_identity=outbound_identity,
+                                                   reply_to_id=quoted_id)
+                confirmed = is_reliable_platform_id(delivery.message_id)
+            finally:
+                if promise_data:
+                    resolved = await resolve_promise(promise_data["promise_job_id"], confirmed)
+            if promise_data and (not confirmed or not resolved):
+                return tool_failure("promise_unconfirmed", "未确认承诺的发送和登记，不要重复发送，请核实任务状态。",
+                                    delivery_state="unknown")
+            if on_confirmed_text and delivery.history_saved and is_reliable_platform_id(delivery.message_id):
+                on_confirmed_text(delivery.message_id)
             logger.info(f"Bot已回复: {content}")
             return tool_success(
                 "message_sent",
                 delivery.note or "消息已发送。",
-                data={"message_id": delivery.message_id, "reply_to_message_id": quoted_id, "history_saved": delivery.history_saved},
+                data={"message_id": delivery.message_id, "reply_to_message_id": quoted_id, "history_saved": delivery.history_saved,
+                      **promise_data},
                 delivery_state="completed",
             )
         except Exception as error:

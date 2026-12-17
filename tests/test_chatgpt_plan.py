@@ -349,6 +349,80 @@ def test_nonebot_dotenv_plan_and_explicit_disable(monkeypatch):
     assert chatgpt_plan.simulation_plan() is None
 
 
+@pytest.mark.parametrize("private", [False, True])
+async def test_local_subscription_scope_for_background_jobs(monkeypatch, private):
+    from nonebot_plugin_ai_groupmate import group_model_config as scoped
+    from nonebot_plugin_ai_groupmate.config import ScopedConfig
+    from nonebot_plugin_ai_groupmate.agent.chatgpt_plan import background_plan
+
+    monkeypatch.setattr(scoped, "_active_configs", {})
+    monkeypatch.setattr(scoped, "_active_private_configs", {})
+    monkeypatch.setenv("GROUPMATE_CHATGPT_SIMULATION_MODEL", "gpt-6.3-astra")
+    monkeypatch.setenv("GROUPMATE_CHATGPT_REASONING_EFFORT", "low")
+    cfg = ScopedConfig()
+    row = SimpleNamespace(
+        group_id="owner", user_id="owner", api_format="chatgpt", base_url="https://api.openai.com/v1",
+        chat_model="gpt-6.3-astra", chat_multimodal=True, reply_probability=0.07,
+        api_key_ciphertext="", allow_global_fallback=False, version=2,
+    )
+    result = SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [row]))
+    db = AsyncMock()
+    db.execute.return_value = result
+    load = scoped.load_private_model_configs if private else scoped.load_group_model_configs
+    assert await load(db, AsyncMock(spec=scoped.LocalSecretCipher), cfg) == 1
+    plan = background_plan("owner", is_private=private)
+    assert plan is not None
+    assert plan.model == row.chat_model
+    assert plan.effort == "low"
+    assert background_plan("owner", is_private=not private) is None
+    assert background_plan("other", is_private=private) is None
+    if not private:
+        assert scoped.resolve_group_reply_probability("owner", cfg) == 0.07
+    monkeypatch.setenv("GROUPMATE_CHATGPT_SIMULATION_MODEL", "")
+    assert background_plan("owner", is_private=private) is None
+    with pytest.raises(scoped.GroupModelConfigError):
+        scoped.resolve_session_chat_config(
+            session_id="owner", user_id="owner", is_private=private, global_config=cfg
+        )
+
+
+async def test_global_plan_handles_jargon_and_respects_explicit_background_routes(monkeypatch):
+    from pydantic import ValidationError
+
+    from nonebot_plugin_ai_groupmate import group_model_config as scoped
+    from nonebot_plugin_ai_groupmate.config import ScopedConfig, create_chat_llm
+    from nonebot_plugin_ai_groupmate.agent.chatgpt_plan import PlanError, ChatGPTPlan, background_plan
+    from nonebot_plugin_ai_groupmate.agent.jargon_learning import JargonExtraction
+
+    monkeypatch.setattr(scoped, "_active_configs", {})
+    monkeypatch.setattr(scoped, "_active_private_configs", {})
+    monkeypatch.setenv("GROUPMATE_CHATGPT_SIMULATION_MODEL", "gpt-6.3-astra")
+    monkeypatch.setenv("GROUPMATE_CHATGPT_REASONING_EFFORT", "low")
+    cfg = ScopedConfig(chat_api_format="chatgpt", chat_model="gpt-6.3-astra")
+    plan = create_chat_llm(cfg)
+    assert isinstance(plan, ChatGPTPlan)
+    assert plan.effort == "low"
+    assert background_plan("group", is_private=False, global_config=cfg) == plan
+    assert background_plan("user", is_private=True, global_config=cfg) == plan
+    scoped.set_active_group_model_config(scoped.ActiveGroupModelConfig(
+        group_id="group", api_format="openai", chat_model="other", chat_multimodal=False,
+        base_url="https://example.org/v1", api_key="local-test",
+    ))
+    assert background_plan("group", is_private=False, global_config=cfg) is None
+    mock = AsyncMock(return_value=AIMessage(content='{"terms":[]}'))
+    monkeypatch.setattr(ChatGPTPlan, "ainvoke", mock)
+    structured = plan.with_structured_output(JargonExtraction)
+    result = await structured.ainvoke([HumanMessage(content="example")])
+    assert result == JargonExtraction(terms=[])
+    assert "source_ids" in mock.call_args.args[0][0].content
+    mock.return_value = AIMessage(content='{"terms":[{"term":"invalid"}]}')
+    with pytest.raises(ValidationError):
+        await structured.ainvoke([HumanMessage(content="example")])
+    monkeypatch.setenv("GROUPMATE_CHATGPT_SIMULATION_MODEL", "")
+    with pytest.raises(PlanError):
+        create_chat_llm(cfg)
+
+
 def test_personal_chat_history_isolation():
     from evals.personal_chat import Push
 

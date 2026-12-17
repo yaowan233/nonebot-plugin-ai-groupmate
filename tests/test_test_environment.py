@@ -17,3 +17,23 @@ def test_background_scheduler_does_not_start_during_tests():
 
     assert plugin_config.apscheduler_autostart is False
     assert scheduler.running is False
+
+
+def test_vector_store_is_not_inherited_from_the_development_environment():
+    import nonebot_plugin_ai_groupmate as plugin
+
+    assert not plugin.plugin_config.qdrant_uri
+    assert plugin._rag_backfill_task is None
+
+
+def test_agent_services_do_not_inherit_live_keys_or_print_them_in_failures():
+    from nonebot_plugin_ai_groupmate.config import ScopedConfig
+    from nonebot_plugin_ai_groupmate.runtime_config import SECRET_FIELDS, get_environment_config
+
+    # Startup can generate a fresh encryption key under the private test directory.
+    initial = get_environment_config()
+    populated = {field for field in SECRET_FIELDS if getattr(initial, field)}
+    assert not populated
+    sample = ScopedConfig.model_validate(dict.fromkeys(SECRET_FIELDS, "test-only-private-value"))
+    assert "test-only-private-value" not in repr(sample)
+    assert "test-only-private-value" not in str(sample)

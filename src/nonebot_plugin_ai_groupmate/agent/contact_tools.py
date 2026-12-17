@@ -45,6 +45,8 @@ def create_contact_tools(
     inbound_id: str = "",
     platform: str = "unknown",
     binding: TaskBinding | None = None,
+    pending: dict[str, dict] | None = None,
+    native_friend: bool = False,
 ):
     named_destinations: set[str] = set()
 
@@ -195,8 +197,11 @@ def create_contact_tools(
         )
 
     @tool
-    async def request_friend(target_user_id: str, comment: str, shared_group_id: str = "") -> str:
-        """为需要建立私聊联系的任务向群成员发好友申请。私聊中须提供共同群号。comment 是对方看到的验证消息。"""
+    async def request_friend(target_user_id: str, comment: str, shared_group_id: str = "", invitation_text: str = "") -> str:
+        """有明确联络意愿时邀请共同群成员加好友，确认后只续办同轮对该人的未发私聊。
+        comment 只用于原生验证。无原生接口时在当前群公开发送 invitation_text，请用自己的口吻简短邀请，勿带私密内容和账号。
+        私聊中须提供共同群号，不会自动在其他群公开邀请。"""
+        from .friendship import invite
         group_id = shared_group_id.strip() if is_private else session_id
         target = target_user_id.strip()
         if (
@@ -215,22 +220,21 @@ def create_contact_tools(
             return tool_failure("member_unavailable", "无法确认共同群中的好友目标。", delivery_state="not_attempted")
         if result := await expired():
             return result
-        try:
-            await bot.call_api("add_friend", group_id=int(group_id), user_id=int(target), comment=comment)
-        except (ActionFailed, ApiNotAvailable):
-            return tool_failure(
-                "friend_request_rejected",
-                "协议端未受理好友申请，可能未实现 add_friend。可请对方添加 Bot。",
-            )
-        except Exception:
-            return tool_failure(
-                "friend_request_unconfirmed",
-                "好友申请状态未知，请勿立即重试。",
-                delivery_state="unknown",
-            )
-        return tool_success("friend_request_submitted", "已提交好友申请，等待对方处理。", delivery_state="completed")
+        return await invite(bot, group_id, session_id, is_private, requester, target, bot_name,
+                            native_friend, comment, invitation_text, (pending or {}).get(target), request_id)
+
+    @tool
+    async def cancel_friend_invitation(target_user_id: str) -> str:
+        """本人拒绝邀约或发起人撤回等待时使用。填原收件人 ID。不会删除已建立的好友关系。"""
+        from .friendship import cancel_invitations
+
+        if result := await expired():
+            return result
+        if await cancel_invitations(str(bot.self_id), session_id, requester, recipient=target_user_id.strip()):
+            return tool_success("invitation_cancelled", "已停止等待并清除待发私聊。")
+        return tool_skipped("invitation_not_found", "当前会话没有可撤销的邀约。")
 
     available = [find_shared_group, send_group_message] if group_delivery else []
     if friend_requests and bot.adapter.get_name() == "OneBot V11":
-        available.append(request_friend)
+        available.extend([request_friend, cancel_friend_invitation])
     return available

@@ -10,6 +10,7 @@ from collections.abc import Sequence, AsyncIterator
 
 import httpx
 from nonebot import get_driver
+from pydantic import BaseModel
 from httpx_sse import aconnect_sse
 from nonebot.log import logger
 from langchain_core.messages import (
@@ -20,10 +21,12 @@ from langchain_core.messages import (
     AIMessageChunk,
     message_chunk_to_message,
 )
+from langchain_core.runnables import RunnableLambda
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from ..config import ScopedConfig
 from ..chatgpt_auth import RESOURCE, PlanError, plan_home, access_token
+from ..group_model_config import uses_chatgpt_plan
 
 NAMESPACE = "groupmate"
 
@@ -219,12 +222,25 @@ class ChatGPTPlan:
                 "chat_reasoning_effort": self.effort,
                 "chat_base_url": RESOURCE,
                 "chat_api_key": "",
-                "chat_api_format": "openai",
+                "chat_api_format": "chatgpt",
                 "chat_responses_builtin_tools": [],
                 "chat_multimodal": True,
                 "chat_explicit_prompt_cache": False,
             }
         )
+
+    def with_structured_output(self, schema: type[BaseModel]) -> RunnableLambda:
+        """Validate structured learning results locally on the subscription route."""
+        instruction = SystemMessage(content=(
+            "只输出一个符合以下 JSON Schema 的 JSON 对象，不要附加解释或 Markdown。\n"
+            + json.dumps(schema.model_json_schema(), ensure_ascii=False)
+        ))
+
+        async def extract(messages: Sequence[BaseMessage]) -> BaseModel:
+            result = await self.ainvoke([instruction, *messages])
+            return schema.model_validate_json(result.text)
+
+        return RunnableLambda(extract)
 
     def bind_tools(self, tools: Sequence[Any]) -> "ChatGPTPlan":
         schemas = []
@@ -332,3 +348,12 @@ def simulation_plan() -> ChatGPTPlan | None:
         return None
     effort = setting("GROUPMATE_CHATGPT_REASONING_EFFORT").lower()
     return ChatGPTPlan(model, reasoning_effort=effort or None)
+
+
+def background_plan(
+    owner_id: str, *, is_private: bool, global_config: ScopedConfig | None = None,
+) -> ChatGPTPlan | None:
+    """An explicit scope takes priority over the global background provider."""
+    if not uses_chatgpt_plan(owner_id, is_private=is_private, global_config=global_config):
+        return None
+    return simulation_plan()

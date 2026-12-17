@@ -2,6 +2,7 @@
 
 import time
 import asyncio
+from typing import TYPE_CHECKING
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import field, replace, dataclass
@@ -11,6 +12,9 @@ from nonebot_plugin_uninfo import Uninfo, QryItrface
 
 from .message_batching import current_input_batch
 from .message_metadata import is_reliable_platform_id
+
+if TYPE_CHECKING:
+    from .agent.initiative import Wake
 
 current_transport_message_id: ContextVar[str | None] = ContextVar("current_transport_message_id", default=None)
 
@@ -33,7 +37,7 @@ class ReplyRequest:
     session: Uninfo
     interface: QryItrface
     bot: Bot
-    event: Event
+    event: Event | None
     bot_name: str
     user_id: str
     user_name: str | None
@@ -53,6 +57,9 @@ class ReplyRequest:
     message_id: str | None = None
     normalized_parts: tuple[dict[str, str], ...] | None = None
     durable_job_id: str | None = None
+    continuation_of: float | None = None
+    wake: "Wake | None" = None
+    discovery: bool = False
 
 
 @dataclass

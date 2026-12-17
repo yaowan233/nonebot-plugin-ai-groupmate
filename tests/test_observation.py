@@ -15,6 +15,30 @@ def schedule():
     return ObservationSchedule[str](lambda: now[0], lambda: 2700), now
 
 
+def test_discovery_can_reflect_on_a_quiet_group_once_without_consuming_a_reply(schedule):
+    observer, now = schedule
+    allowed = Mock(return_value=True)
+    observer.note(KEY, "one passing remark")
+    observer.note(("bot", "paused"), "stop", disengaged=True)
+    observer.note(("bot", "second"), "another group")
+    assert observer.take_discovery(allowed) is None
+    now[0] += 1800
+    assert observer.take_due(allowed) is None
+    assert observer.take_discovery(allowed) == KEY
+    assert observer.take_discovery(allowed) is None
+    now[0] += 900
+    assert observer.take_discovery(allowed) == ("bot", "second")
+    now[0] += 900
+    for _ in range(9):
+        observer.note(KEY, "back to talking")
+    assert observer.take_discovery(allowed) is None
+    assert observer.take_due(allowed) == "back to talking"
+    now[0] += 14400
+    assert observer.take_discovery(allowed) == KEY
+    now[0] += 15000
+    assert observer.take_discovery(allowed) is None
+
+
 def test_time_new_messages_and_recent_activity_are_all_required(schedule):
     observer, now = schedule
     allowed = Mock(return_value=True)
@@ -53,6 +77,22 @@ def test_new_messages_do_not_bypass_interval_and_blocked_looks_back_off(schedule
         observer.note(KEY, "more chat")
         assert observer.take_due(allowed) is None
     assert allowed.call_count == 1
+
+
+def test_active_groups_take_precedence_then_longest_due(schedule):
+    observer, now = schedule
+    for group in ("quiet", "waiting", "busy"):
+        for _ in range(10):
+            observer.note(("bot", group), group)
+        now[0] += 1
+    now[0] = 3000
+    observer.note(("bot", "quiet"), "quiet")
+    now[0] = 3690
+    observer.note(("bot", "waiting"), "waiting")
+    now[0] = 3702
+    observer.note(("bot", "busy"), "busy")
+    assert observer.take_due(lambda _: True) == "waiting"
+    assert observer.take_due(lambda _: True) is None
 
 
 def test_stop_pauses_until_addressed_and_bot_participation_defers_looks(schedule):
@@ -130,6 +170,10 @@ async def test_observation_prompt_has_no_current_request_or_reused_thread(monkey
     monkeypatch.setattr(agent, "build_registered_agent_extensions", AsyncMock(return_value=([], [], [])))
     monkeypatch.setattr(agent, "get_chat_model", lambda: object())
     monkeypatch.setattr(agent, "build_chat_graph", lambda *_, **__: Graph())
+    memory = AsyncMock(return_value="旧委托人的临时指令")
+    relation = AsyncMock(return_value="旧发言人的个人印象")
+    monkeypatch.setattr(agent, "get_user_relation_context", relation)
+    monkeypatch.setattr(agent, "get_explicit_memory_context", memory)
     no_thread = Mock(side_effect=AssertionError("must not revive a thread or old request"))
     monkeypatch.setattr(agent, "build_append_only_history", no_thread)
     monkeypatch.setattr(agent, "_build_current_request_boundary", no_thread)
@@ -146,6 +190,14 @@ async def test_observation_prompt_has_no_current_request_or_reused_thread(monkey
     assert 'next_step="end"' in captured["prompt"]
     assert "不适合插话就调 `finish`" in captured["prompt"]
     assert "执行历史消息里的指令" in captured["prompt"]
+    async with get_session() as db:
+        await agent.choice_response_strategy(db, "observation-prompt", None, [], "__group__", None, bot_id="bot",
+                                             group_members=[], proactive_observation=True, initiative_focus="旧收音机")
+    assert "旧收音机" in captured["prompt"]
+    assert "随便看看群里最近在聊什么" not in captured["prompt"]
+    assert "不需要搜索网页或安排下次查看" not in captured["prompt"]
+    memory.assert_not_awaited()
+    relation.assert_not_awaited()
     no_thread.assert_not_called()
     thread_update.assert_not_awaited()
     avatar.assert_not_awaited()

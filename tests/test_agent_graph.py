@@ -11,10 +11,14 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("content", ["finish", "finish()", "`finish`", [{"type": "text", "text": "finish"}]])
+@pytest.mark.parametrize("content", [
+    "finish", "finish()", "`finish`", [{"type": "text", "text": "finish"}],
+    'finish(neutral, "闲聊插不上，正常围观")',
+    'finish(group_feeling={"feeling": "neutral", "reason": "就是闲聊，看着挺轻松的", "evidence": [], "desired_reply_probability": null})',
+])
 @pytest.mark.parametrize("finalize", [False, True])
 async def test_bare_finish_control_is_not_sent_as_text(content, finalize):
-    from nonebot_plugin_ai_groupmate.agent.graph import AgentRunLimits, build_chat_graph
+    from nonebot_plugin_ai_groupmate.agent.graph import BUDGET_FINALIZATION_FALLBACK, AgentRunLimits, build_chat_graph
 
     replies = []
 
@@ -43,7 +47,7 @@ async def test_bare_finish_control_is_not_sent_as_text(content, finalize):
     assert all(reply.strip("` ()").casefold() != "finish" for reply in replies)
     assert result["called_finish"] == 1
     if finalize:
-        assert len(replies) == 1
+        assert replies == [BUDGET_FINALIZATION_FALLBACK]
     else:
         assert replies == []
         assert result["reply_count"] == 0
@@ -57,6 +61,9 @@ async def test_bare_finish_control_is_not_sent_as_text(content, finalize):
     ("finish", True, True),
     ("finish", False, False),
     ("finish 这个词表示结束。", False, True),
+    ('finish("结束") 是工具调用示例', False, True),
+    ('finish("好了")', True, True),
+    ('finish("A") or finish("B")', False, True),
 ])
 async def test_finish_word_remains_valid_conversation_text(content, explicit_reply, expose_finish):
     from nonebot_plugin_ai_groupmate.agent.graph import build_chat_graph

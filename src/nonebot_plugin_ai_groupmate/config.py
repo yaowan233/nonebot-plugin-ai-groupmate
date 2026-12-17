@@ -19,6 +19,10 @@ class ScopedConfig(BaseModel):
     bot_name: str = "bot"
     reply_probability: float = 0.03
     proactive_observation_enabled: bool = True
+    initiative_enabled: bool = True
+    initiative_discovery_enabled: bool = True
+    initiative_discovery_web_enabled: bool = False
+    agent_event_decisions_enabled: bool = True
     # Explicit group lists define which groups may share observation summaries.
     cross_group_spaces: dict[str, list[str]] = Field(default_factory=dict)
     cross_group_proactive_enabled: bool = False
@@ -40,6 +44,7 @@ class ScopedConfig(BaseModel):
     proactive_meme_probability: float = Field(default=0.02, ge=0.0, le=1.0)
     cross_group_message: bool = True
     proactive_friend_request: bool = True
+    native_friend_request_enabled: bool = False
     proactive_private_message: bool = True
     continuous_conversation_minutes: float = 5.0
     group_style_learning_enabled: bool = True
@@ -49,11 +54,11 @@ class ScopedConfig(BaseModel):
     group_message_debounce_max_seconds: float = Field(default=4.0, ge=0, le=10)
     usage_webui_enabled: bool = True
     usage_webui_path: str = "/ai-groupmate/usage"
-    usage_webui_token: str = ""
+    usage_webui_token: str = Field(default="", repr=False)
     # === 分群模型 API 中转（启动配置） ===
     group_api_relay_url: str = "https://mayumi.xyz"
-    group_api_relay_registration_token: str = ""
-    group_api_local_encryption_key: str = ""
+    group_api_relay_registration_token: str = Field(default="", repr=False)
+    group_api_local_encryption_key: str = Field(default="", repr=False)
     group_api_relay_timeout_seconds: float = Field(default=15.0, gt=0)
     group_api_ticket_ttl_seconds: int = Field(default=900, ge=60, le=3600)
     group_api_allowed_provider_hosts: list[str] = Field(default_factory=list)
@@ -83,7 +88,7 @@ class ScopedConfig(BaseModel):
     agent_execution_backend: Literal["disabled", "local", "sandbox", "docker", "remote"] = "disabled"
     agent_execution_image: str = "ai-groupmate-executor:local"
     agent_execution_url: str = ""
-    agent_execution_token: str = ""
+    agent_execution_token: str = Field(default="", repr=False)
     agent_execution_sandbox_windows_runner: str = ""
     agent_execution_timeout_seconds: float = Field(default=20.0, ge=1, le=120)
     chat_long_context_threshold_tokens: int = 256000
@@ -93,20 +98,20 @@ class ScopedConfig(BaseModel):
     chat_long_explicit_cached_input_cost_per_million: float = 0.6
     chat_long_cache_creation_input_cost_per_million: float = 7.5
     personality_setting: str = ""
-    tavily_api_key: str = ""
+    tavily_api_key: str = Field(default="", repr=False)
     web_search_provider: Literal["tavily", "deepseek"] = "tavily"
-    deepseek_search_api_key: str = ""
+    deepseek_search_api_key: str = Field(default="", repr=False)
     deepseek_tts_enabled: bool = True
-    deepseek_tts_api_key: str = ""
+    deepseek_tts_api_key: str = Field(default="", repr=False)
     deepseek_tts_voice: Literal["stella", "tide"] = "stella"
 
     # === LLM 通用配置（作为各角色的默认值） ===
-    llm_api_key: str = ""
+    llm_api_key: str = Field(default="", repr=False)
     llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
     # === 聊天主模型（对话、工具调用） ===
     chat_model: str = "qwen3.7-plus"
-    chat_api_key: str = ""
+    chat_api_key: str = Field(default="", repr=False)
     chat_base_url: str = ""
     chat_temperature: float = 0.7
     chat_reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = Field(
@@ -115,7 +120,7 @@ class ScopedConfig(BaseModel):
     chat_max_tokens: int | None = Field(
         default=32768, ge=1, description="主模型单次输出上限；留空使用供应商默认，推理是否计入由供应商决定",
     )
-    chat_api_format: Literal["openai", "anthropic", "vertex"] = "openai"
+    chat_api_format: Literal["openai", "anthropic", "vertex", "chatgpt"] = "openai"
     chat_multimodal: bool = True  # 主聊天模型是否支持图片输入
     chat_responses_builtin_tools: list[
         Literal[
@@ -137,7 +142,7 @@ class ScopedConfig(BaseModel):
     # === GPT 绘图（独立 Images API，默认关闭） ===
     image_generation_enabled: bool = False
     image_generation_model: str = "gpt-image-2.5-sunburst"
-    image_generation_api_key: str = ""
+    image_generation_api_key: str = Field(default="", repr=False)
     image_generation_base_url: str = ""
     image_generation_quality: Literal["low", "medium", "high", "xhigh", "max", "auto"] = "medium"
     image_generation_timeout_seconds: float = Field(default=120.0, ge=10, le=600)
@@ -152,11 +157,11 @@ class ScopedConfig(BaseModel):
     # `gcloud auth application-default login` 提供。
     vertex_project: str = ""
     vertex_location: str = "global"
-    vertex_api_key: str = ""
+    vertex_api_key: str = Field(default="", repr=False)
     vertex_credentials_path: str = ""
 
     # === SerpApi Google Lens（配置密钥后优先用于以图搜图） ===
-    serpapi_api_key: str = ""
+    serpapi_api_key: str = Field(default="", repr=False)
     serpapi_monthly_limit: int = Field(default=100, ge=1, le=100000)
     serpapi_cache_days: int = Field(default=30, ge=1, le=365)
     serpapi_timeout_seconds: float = Field(default=30.0, gt=0, le=60)
@@ -175,30 +180,30 @@ class ScopedConfig(BaseModel):
 
     # === 快速决策模型（Gatekeeper） ===
     gatekeeper_provider: Literal["flash", "decisions"] = "flash"
-    decisions_api_key: str = ""
+    decisions_api_key: str = Field(default="", repr=False)
     flash_model: str = "qwen-flash"
-    flash_api_key: str = ""
+    flash_api_key: str = Field(default="", repr=False)
     flash_base_url: str = ""
     flash_temperature: float = 0.0
     flash_max_tokens: int = 10
 
     # === 群摘要模型（更新群体认知档案） ===
     summary_model: str = "qwen-flash"
-    summary_api_key: str = ""
+    summary_api_key: str = Field(default="", repr=False)
     summary_base_url: str = ""
     summary_temperature: float = 0.3
     summary_max_tokens: int = 800
 
     # === 图片标注模型（表情包识别与描述） ===
     tagging_model: str = "qwen3-vl-plus"
-    tagging_api_key: str = ""
+    tagging_api_key: str = Field(default="", repr=False)
     tagging_base_url: str = ""
     tagging_temperature: float = 0.01
     tagging_api_format: Literal["openai", "anthropic", "vertex"] = "openai"
 
     # === 图片回读辅助模型（主模型不支持图片时，用它对工具返回的图片做内容总结） ===
     vision_model: str = ""
-    vision_api_key: str = ""
+    vision_api_key: str = Field(default="", repr=False)
     vision_base_url: str = ""
     vision_temperature: float = 0.01
     vision_api_format: Literal["openai", "anthropic", "vertex"] = "openai"
@@ -207,12 +212,12 @@ class ScopedConfig(BaseModel):
 
     # === 兼容旧配置 ===
     base_model: str = ""
-    qwen_token: str = ""
+    qwen_token: str = Field(default="", repr=False)
 
     # === 向量数据库 & 其他 ===
     qdrant_uri: str = ""
-    qdrant_api_key: str = ""
-    embedding_api_key: str = ""
+    qdrant_api_key: str = Field(default="", repr=False)
+    embedding_api_key: str = Field(default="", repr=False)
     embedding_base_url: str = ""
     embedding_model: str = "BAAI/bge-m3"
     # 请求是否携带 dimensions 参数及文本向量维度。
@@ -254,7 +259,7 @@ class ScopedConfig(BaseModel):
         return list(dict.fromkeys(item.strip() for item in value if item.strip()))
 
     rerank_api_url: str = ""
-    rerank_api_key: str = ""
+    rerank_api_key: str = Field(default="", repr=False)
 
     # 表情包向量化模式:
     #   "multimodal": 使用 qwen3-vl-embedding 生成描述文本 + 原图双向量，
@@ -418,6 +423,14 @@ def create_vertex_llm(
 
 
 def create_chat_llm(cfg: ScopedConfig, *, max_retries: int | None = None, request_timeout: float | None = None) -> Any:
+    if cfg.chat_api_format == "chatgpt":
+        from .chatgpt_auth import PlanError
+        from .agent.chatgpt_plan import simulation_plan
+
+        plan = simulation_plan()
+        if plan is None:
+            raise PlanError("全局模型已选择 ChatGPT 订阅，请启用个人模拟模式或重新配置 API。")
+        return plan
     client_options: dict[str, Any] = {}
     if max_retries is not None:
         client_options["max_retries"] = max_retries

@@ -87,11 +87,14 @@ def test_vertex_service_account_credentials_take_precedence(monkeypatch):
     assert "api_key" not in captured
 
 
-def test_nonebot_dotenv_vertex_api_key_is_loaded_directly(tmp_path):
+def test_nonebot_dotenv_vertex_api_key_is_loaded_directly(tmp_path, monkeypatch):
     from nonebot.config import BaseSettings
 
     from nonebot_plugin_ai_groupmate.config import Config
 
+    # Exercise this fixture's .env without the higher-priority test environment.
+    monkeypatch.delenv("AI_GROUPMATE__VERTEX_API_KEY", raising=False)
+    monkeypatch.delenv("AI_GROUPMATE__CHAT_API_FORMAT", raising=False)
     dotenv = tmp_path / ".env"
     dotenv.write_text(
         "AI_GROUPMATE__CHAT_API_FORMAT=vertex\n"

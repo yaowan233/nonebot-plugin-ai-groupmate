@@ -52,6 +52,7 @@ async def test_staging_merge_and_restart_preserve_messages(monkeypatch):
         monkeypatch.setattr(queue, "get_interface", lambda _: object())
         recovered = queue.restore(job, second.bot)
         assert recovered.input_batch == second.input_batch
+        assert recovered.event is not None
         assert recovered.event.get_message().extract_plain_text() == "test"
         assert recovered.session.scene.id == group
     assert await queue.transition(second.durable_job_id, "queued", "running")

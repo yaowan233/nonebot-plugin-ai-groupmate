@@ -493,6 +493,70 @@ class GroupMemory(NulSafeModel):
     updated_at: Mapped[datetime] = mapped_column(default=datetime.now, onupdate=datetime.now, index=True)
 
 
+class AgentEvent(NulSafeModel):
+    """Durable, scoped decisions about external events. Times are naive UTC."""
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    platform: Mapped[str] = mapped_column(String(64))
+    bot_id: Mapped[str] = mapped_column(String(255))
+    kind: Mapped[str] = mapped_column(String(64))
+    actor_id: Mapped[str] = mapped_column(String(255))
+    sealed_payload: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16))
+    action: Mapped[str] = mapped_column(String(64))
+    attempts: Mapped[int]
+    occurred_at: Mapped[datetime]
+    review_at: Mapped[datetime | None]
+    expires_at: Mapped[datetime]
+
+    __table_args__ = (
+        Index("ix_agent_event_due", "status", "review_at"),
+        Index("ix_agent_event_expiry", "expires_at"),
+    )
+
+
+class FriendInvitation(NulSafeModel):
+    """An account-specific, short-lived OneBot invitation. Timestamps in UTC."""
+
+    sender_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    recipient: Mapped[str] = mapped_column(String(255), primary_key=True)
+    token: Mapped[str] = mapped_column(String(32))
+    host_id: Mapped[str] = mapped_column(String(255))
+    group_id: Mapped[str] = mapped_column(String(255))
+    origin: Mapped[str] = mapped_column(String(255))
+    private: Mapped[bool]
+    requester: Mapped[str] = mapped_column(String(255))
+    task_name: Mapped[str] = mapped_column(String(80))
+    version: Mapped[int]
+    payload: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(16))
+    created_at: Mapped[datetime]
+    expires_at: Mapped[datetime]
+
+    __table_args__ = (Index("ix_friend_invitation_status", "status", "expires_at"),)
+
+
+class Initiative(NulSafeModel):
+    """A bot's own local wishes, views and experiences. Times are naive UTC."""
+
+    bot_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    title: Mapped[str] = mapped_column(String(40), primary_key=True)
+    revision: Mapped[str] = mapped_column(String(32))
+    kind: Mapped[str] = mapped_column(String(16))
+    thought: Mapped[str] = mapped_column(Text)
+    progress: Mapped[list[str] | None] = mapped_column(JSON)
+    sources: Mapped[list[int]] = mapped_column(JSON)
+    signals: Mapped[list[str]] = mapped_column(JSON)
+    peer: Mapped[str | None] = mapped_column(String(255))
+    wake_at: Mapped[datetime | None]
+    wake_reason: Mapped[str] = mapped_column(String(32))
+    updated_at: Mapped[datetime]
+    expires_at: Mapped[datetime]
+
+    __table_args__ = (Index("ix_initiative_due", "wake_at"), Index("ix_initiative_expiry", "expires_at"))
+
+
 class GroupAffinity(NulSafeModel):
     """One bot's slowly learned group preference; timestamps are naive UTC."""
 

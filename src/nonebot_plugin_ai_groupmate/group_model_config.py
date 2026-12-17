@@ -23,6 +23,10 @@ PRIVATE_API_KEY_PURPOSE_PREFIX = "ai-groupmate:private-api-key:"
 LOCAL_ENCRYPTION_KEY_FILENAME = "group_api_local_encryption.key"
 MAX_GROUP_REPLY_PROBABILITY = 0.1
 
+# Only a local configuration can reference the operator's subscription.
+# GroupModelPayload intentionally accepts API providers only.
+ActiveProvider = Literal["openai", "anthropic", "vertex", "chatgpt"]
+
 
 class GroupModelConfigError(RuntimeError):
     """Base error for safe, user-actionable group model configuration failures."""
@@ -78,7 +82,7 @@ class ActiveGroupModelConfig(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     group_id: str
-    api_format: Literal["openai", "anthropic", "vertex"]
+    api_format: ActiveProvider
     base_url: str
     api_key: str = Field(repr=False)
     chat_model: str
@@ -94,7 +98,7 @@ class ActivePrivateModelConfig(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     user_id: str
-    api_format: Literal["openai", "anthropic", "vertex"]
+    api_format: ActiveProvider
     base_url: str
     api_key: str = Field(repr=False)
     chat_model: str
@@ -347,9 +351,9 @@ def _active_from_row(
 ) -> ActiveGroupModelConfig:
     return ActiveGroupModelConfig(
         group_id=row.group_id,
-        api_format=cast(Literal["openai", "anthropic", "vertex"], row.api_format),
+        api_format=cast(ActiveProvider, row.api_format),
         base_url=row.base_url,
-        api_key=cipher.decrypt(
+        api_key="" if row.api_format == "chatgpt" else cipher.decrypt(
             row.api_key_ciphertext,
             purpose=_api_key_purpose(row.group_id),
         ),
@@ -367,9 +371,9 @@ def _active_private_from_row(
 ) -> ActivePrivateModelConfig:
     return ActivePrivateModelConfig(
         user_id=row.user_id,
-        api_format=cast(Literal["openai", "anthropic", "vertex"], row.api_format),
+        api_format=cast(ActiveProvider, row.api_format),
         base_url=row.base_url,
-        api_key=cipher.decrypt(
+        api_key="" if row.api_format == "chatgpt" else cipher.decrypt(
             row.api_key_ciphertext,
             purpose=_private_api_key_purpose(row.user_id),
         ),
@@ -408,7 +412,7 @@ async def load_group_model_configs(
     loaded: dict[str, ActiveGroupModelConfig] = {}
     for row in result.scalars().all():
         try:
-            if global_config is not None:
+            if global_config is not None and row.api_format != "chatgpt":
                 await validate_group_provider_resolution(
                     row.base_url,
                     global_config.group_api_allowed_provider_hosts,
@@ -432,7 +436,7 @@ async def load_private_model_configs(
     loaded: dict[str, ActivePrivateModelConfig] = {}
     for row in result.scalars().all():
         try:
-            if global_config is not None:
+            if global_config is not None and row.api_format != "chatgpt":
                 await validate_group_provider_resolution(
                     row.base_url,
                     global_config.group_api_allowed_provider_hosts,
@@ -468,6 +472,14 @@ def has_group_model_config(group_id: str) -> bool:
 
 def has_private_model_config(user_id: str) -> bool:
     return str(user_id) in _active_private_configs
+
+
+def uses_chatgpt_plan(owner_id: str, *, is_private: bool, global_config: ScopedConfig | None = None) -> bool:
+    configs = _active_private_configs if is_private else _active_configs
+    active = configs.get(str(owner_id))
+    if active is not None:
+        return active.api_format == "chatgpt"
+    return global_config is not None and global_config.chat_api_format == "chatgpt"
 
 
 def resolve_group_reply_probability(
@@ -557,6 +569,9 @@ def _resolve_active_chat_config(
     global_config: ScopedConfig,
 ) -> ScopedConfig:
 
+    if scoped_config.api_format == "chatgpt":
+        # Never construct an API client with a fallback key for a subscription.
+        raise GroupModelConfigError("此会话使用本机 ChatGPT 订阅，请启用个人模拟模式或重新配置 API")
     resolved = global_config.model_copy(deep=True)
     resolved.chat_api_format = scoped_config.api_format
     resolved.chat_api_key = scoped_config.api_key

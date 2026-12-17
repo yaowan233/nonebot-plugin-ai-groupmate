@@ -1,5 +1,6 @@
 """LangGraph-based agent replacement for create_agent + middleware."""
 import re
+import ast
 import json
 import time
 import asyncio
@@ -55,7 +56,7 @@ BUDGET_FINALIZATION_FALLBACK = (
 )
 TOOL_MARKUP_FALLBACK = "本轮未能完成操作，请让我继续处理。"
 SIDE_EFFECT_TOOL_NAMES = frozenset({
-    "save_task_record", "manage_task_round", "send_group_message", "request_friend",
+    "save_task_record", "manage_task_round", "send_group_message", "request_friend", "cancel_friend_invitation",
     "request_cross_group_coordination",
     "add_message_reaction",
     "cancel_scheduled_task",
@@ -103,6 +104,7 @@ class AgentRunLimits:
     tool_result_max_chars: int = 6_000
     max_replies: int = MAX_REPLY_COUNT
     finalize_on_budget_exhaustion: bool = True
+    finish_only_on_last_call: bool = False
 
 
 @dataclass(frozen=True)
@@ -570,7 +572,18 @@ def _message_text_content(message: AIMessage) -> str:
 
 def _is_bare_finish_control(text: str) -> bool:
     """Recognize a standalone terminal marker, not prose mentioning the tool."""
-    return text.strip().strip("`").strip().casefold() in {"finish", "finish()"}
+    marker = text.strip().strip("`").strip()
+    if marker.casefold() == "finish":
+        return True
+    if not marker.endswith(")") or not re.match(r"finish\s*\(", marker, re.IGNORECASE):
+        return False
+    try:
+        expression = ast.parse(marker, mode="eval").body
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    # Only recognize the call shape. Its arguments are never evaluated or run.
+    return (isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name)
+            and expression.func.id.casefold() == "finish" and ast.get_source_segment(marker, expression) == marker)
 
 
 def is_multimodal_unsupported_error(error: Exception) -> bool:
@@ -680,20 +693,21 @@ def _bind_model_tools(
     model: Any,
     visible_tools: list[BaseTool],
     builtin_tools: Sequence[dict[str, Any]],
-    terminal_metadata: TerminalMetadata | None = None,
+    terminal_metadata: Sequence[TerminalMetadata] = (),
 ) -> Any:
-    if not builtin_tools and terminal_metadata is None:
+    if not builtin_tools and not terminal_metadata:
         return model.bind_tools(visible_tools)
 
     # langchain-openai only recognizes OpenAI's built-in tool names. DashScope
     # adds web_extractor/web_search_image/image_search, so bypass bind_tools'
     # allowlist after converting the bot's local functions ourselves.
     formatted_local_tools = [convert_to_openai_tool(tool) for tool in visible_tools]
-    if terminal_metadata is not None:
+    if terminal_metadata:
         for tool_schema in formatted_local_tools:
             function = tool_schema.get("function", {})
             if function.get("name") in {"reply_user", "finish"}:
-                function.setdefault("parameters", {}).setdefault("properties", {})[terminal_metadata.argument_name] = terminal_metadata.schema
+                properties = function.setdefault("parameters", {}).setdefault("properties", {})
+                properties.update({item.argument_name: item.schema for item in terminal_metadata})
     if not builtin_tools:
         return model.bind_tools(formatted_local_tools)
     return model.bind(tools=[*formatted_local_tools, *builtin_tools])
@@ -775,7 +789,7 @@ def _make_agent_node(
     limits: AgentRunLimits,
     request_kwargs_factory: Callable[[str], dict[str, Any]] | None = None,
     builtin_tools: Sequence[dict[str, Any]] = (),
-    terminal_metadata: TerminalMetadata | None = None,
+    terminal_metadata: Sequence[TerminalMetadata] = (),
 ) -> Any:
     system_messages = normalize_system_messages(system_prompt)
     bound_models: dict[tuple[str, ...], Any] = {}
@@ -791,6 +805,8 @@ def _make_agent_node(
         image_search_tools = _image_search_allowed_tools(state["messages"])
         if image_search_tools is not None:
             visible_tools = [tool for tool in visible_tools if tool.name in image_search_tools]
+        if limits.finish_only_on_last_call and state.get("llm_call_count", 0) + 1 >= limits.max_llm_calls:
+            visible_tools = [tool for tool in visible_tools if tool.name == "finish"]
         tool_names = tuple(tool.name for tool in visible_tools)
         bound_model = bound_models.get(tool_names)
         if bound_model is None:
@@ -799,7 +815,8 @@ def _make_agent_node(
             # local tool node.
             bound_model = _bind_model_tools(model, visible_tools, builtin_tools if image_search_tools is None else (), terminal_metadata)
             bound_models[tool_names] = bound_model
-        full: list[BaseMessage] = system_messages + [HumanMessage(content=COMPLETION_RULE)] + list(state["messages"])
+        delivery_rule = [HumanMessage(content=COMPLETION_RULE)] if "reply_user" in tool_names else []
+        full: list[BaseMessage] = [*system_messages, *delivery_rule, *state["messages"]]
         if image_search_tools is not None:
             verification_hint = (
                 "仍可调用 search_web 核对候选资料与原图，再回答身份；不要求找到原图的精确匹配。"
@@ -1171,12 +1188,13 @@ def _make_tool_node(
     image_summarizer: Any | None = None,
     required_side_effect_tool: str | None = None,
     required_side_effect_count: int = 1,
-    terminal_metadata: TerminalMetadata | None = None,
+    terminal_metadata: Sequence[TerminalMetadata] = (),
 ):
-    async def observe_terminal(value: object) -> None:
-        if terminal_metadata is not None:
+    async def observe_terminal(values: dict[str, Any] | None) -> None:
+        for item in terminal_metadata:
             try:
-                await asyncio.wait_for(terminal_metadata.on_complete(value), timeout=min(5.0, limits.tool_timeout_seconds))
+                await asyncio.wait_for(item.on_complete((values or {}).get(item.argument_name)),
+                                       timeout=min(5.0, limits.tool_timeout_seconds))
             except Exception:
                 logger.exception("保存本轮内部状态失败，保留原有对话结果")
 
@@ -1315,10 +1333,14 @@ def _make_tool_node(
         for tc_index, tc in enumerate(tool_calls):
             name: str = tc["name"]
             tool_call_id = tc.get("id") or ""
+            if (limits.finish_only_on_last_call and state.get("llm_call_count", 0) >= limits.max_llm_calls
+                    and name != "finish"):
+                results.append(ToolMessage(content=tool_skipped("budget", "本轮只可结束。"), tool_call_id=tool_call_id))
+                continue
             args: dict[str, Any] = dict(tc.get("args", {}))
-            metadata_value: object = None
-            if terminal_metadata is not None and name in {"reply_user", "finish"}:
-                metadata_value = args.pop(terminal_metadata.argument_name, None)
+            metadata_value = {}
+            if name in {"reply_user", "finish"}:
+                metadata_value = {item.argument_name: args.pop(item.argument_name, None) for item in terminal_metadata}
             if name == "reply_user" and isinstance(args.get("content"), str):
                 args = {**args, "content": _safe_reply_text(args["content"])}
             if name in {"send_meme_image", "send_web_image", "send_file"} and isinstance(args.get("text"), str):
@@ -2011,7 +2033,9 @@ def build_chat_graph(
     request_kwargs_factory: Callable[[str], dict[str, Any]] | None = None,
     builtin_tools: Sequence[dict[str, Any]] = (),
     terminal_metadata: TerminalMetadata | None = None,
+    initiative_metadata: TerminalMetadata | None = None,
 ) -> Any:
+    private_fields = tuple(item for item in (terminal_metadata, initiative_metadata) if item is not None)
     tools_by_name: dict[str, BaseTool] = {t.name: t for t in tools}
     base_tools = list(base_tools) if base_tools is not None else list(tools)
     tools_by_skill = tools_by_skill or {}
@@ -2028,7 +2052,7 @@ def build_chat_graph(
             limits,
             request_kwargs_factory,
             builtin_tools,
-            terminal_metadata,
+            private_fields,
         ),
     )
     builder.add_node(
@@ -2043,7 +2067,7 @@ def build_chat_graph(
             image_summarizer=image_summarizer,
             required_side_effect_tool=required_side_effect_tool,
             required_side_effect_count=required_side_effect_count,
-            terminal_metadata=terminal_metadata,
+            terminal_metadata=private_fields,
         ),
     )
     builder.add_node(

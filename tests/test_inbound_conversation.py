@@ -203,6 +203,41 @@ def deliver_message(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("continues", [False, True])
+async def test_unquoted_response_to_proactive_turn_requires_real_continuation(deliver_message, monkeypatch, continues):
+    from nonebot_plugin_orm import get_session
+
+    import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate.model import ChatHistory
+
+    deliver, queued, _ = deliver_message
+    group = f"open-topic-{continues}"
+    key = ("bot-1", group)
+    monkeypatch.setattr(plugin, "resolve_group_reply_probability", lambda _: 0.01)
+    monkeypatch.setattr(plugin.plugin_config, "global_model_daily_group_limit_enabled", False)
+    async with get_session() as db:
+        db.add(ChatHistory(session_id=group, user_id="bot-1", user_name="咕咕", content_type="bot", content="还有人想换个方向试试吗"))
+        await db.commit()
+    plugin.participation.sent(key, proactive=True)
+    await deliver(group, "20001", "我可以试下", user_id="member-3")
+    queued.assert_awaited_once()
+
+    async def decide(*args, **kwargs):
+        if continues:
+            kwargs["on_continuation"]()
+        return True  # Eligible group banter alone may not bypass the cooldown.
+
+    agent = AsyncMock(return_value=SimpleNamespace(need_reply=False, text=None))
+    monkeypatch.setattr(plugin, "check_if_should_reply", decide)
+    monkeypatch.setattr(plugin, "choice_response_strategy", agent)
+    await plugin.handle_reply_request(queued.await_args.args[1])
+    assert agent.await_count == int(continues)
+    for i in range(4):
+        await deliver(group, str(20100 + i), "其他发言", user_id=f"member-{i + 5}")
+    assert queued.await_count <= 3
+
+
+@pytest.mark.asyncio
 async def test_continuation_survives_bot_switch_for_same_user(deliver_message, monkeypatch):
     import nonebot_plugin_ai_groupmate as plugin
 
@@ -788,3 +823,40 @@ async def test_inbound_handler_only_records_opted_in_human_message(deliver_messa
         assert len(rows) == 1
         assert rows[0].scene_id == group
         assert rows[0].text == "周末有活动"
+
+
+async def test_real_inbound_topic_bypasses_random_draw_but_ignores_duplicate_and_bot_text(deliver_message, monkeypatch):
+    from uuid import uuid4
+    from datetime import datetime
+
+    import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate.model import ChatHistorySchema
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, prepare_initiative
+
+    group = uuid4().hex
+    bot = "bot-1"
+    monkeypatch.setattr(plugin, "resolve_group_reply_probability", lambda _: .01)
+    source = ChatHistorySchema(msg_id=26, user_id="member-1", user_name="群友", session_id=group,
+                               content="前面的想法", content_type="text", created_at=datetime.now())
+    note, _ = await prepare_initiative(bot, group, [source], bot_name="群友甲", request_id=None)
+    await note.on_complete({"kind": "wish", "title": "最近的兴趣", "thought": "我想知道新进度",
+                            "sources": [26], "signals": ["木刻板"]})
+    deliver, queued, _ = deliver_message
+    await deliver(group, "5300", "木刻板", user_id="bot-2")
+    await deliver(group, "5301", "聊点别的")
+    await deliver(group, "5301", "木刻板")
+    assert not any(w.key == (bot, group) for w in await due_wakes([bot], utcnow()))
+    await deliver(group, "5302", "这块木刻板的纹理不一样")
+    assert any(w.key == (bot, group) for w in await due_wakes([bot], utcnow()))
+    queued.assert_not_awaited()
+
+
+async def test_unambiguous_decline_cancels_only_the_speakers_active_invitation(deliver_message, monkeypatch):
+    import nonebot_plugin_ai_groupmate as plugin
+
+    deliver, queued, _ = deliver_message
+    cancel = AsyncMock(return_value=True)
+    monkeypatch.setattr(plugin, "cancel_invitations", cancel)
+    await deliver("decline-friend", "9601", "不用加我好友了", user_id="member-4", addressed=True)
+    cancel.assert_awaited_once_with("bot-1", "decline-friend", "member-4")
+    queued.assert_not_awaited()

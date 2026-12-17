@@ -1,14 +1,14 @@
 import re
 import json
 import hashlib
-from typing import cast
-from sqlalchemy.engine import CursorResult
 from uuid import uuid4
+from typing import cast
 from datetime import datetime, timezone
 from dataclasses import dataclass
 
 from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.engine import CursorResult
 from nonebot_plugin_orm import get_session
 
 from ..model import BrainTask, BrainWait, BrainAction, TaskDelivery, AgentTaskRecord
@@ -185,6 +185,7 @@ async def reserve(
     kind="private",
     sender_bot_id=None,
     material_step="",
+    expected_version=None,
 ):
     """Commit the claim before transport I/O. A crash leaves delivery unknown."""
     scope = (*_scope(bot_id, origin, private), TaskDelivery.destination_kind == kind)
@@ -193,6 +194,10 @@ async def reserve(
             blocked = await _check_open_delivery(db, bot_id, origin, private, name, material_step)
             if blocked:
                 return None, blocked
+            if expected_version is not None:
+                task = await db.get(AgentTaskRecord, (bot_id, origin, private, name))
+                if not task or task.completed or task.version != expected_version:
+                    return None, tool_skipped("stale_task", "原任务已经变化，本次不再投递。")
         else:
             prior = await db.scalar(
                 select(TaskDelivery.id)

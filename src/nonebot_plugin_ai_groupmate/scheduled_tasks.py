@@ -28,13 +28,26 @@ def utcnow() -> datetime:
 
 async def execute_scheduled_task(task: ScheduledTask) -> None:
     """Resolve executable code at run time, so restarting needs no saved closures."""
-    if task.task_type == "message":
+    if task.task_type in {"message", "promise"}:
+        from .participation import participation
+        from .message_metadata import is_reliable_platform_id
         from .agent.schedule_tools import send_scheduled_text
 
-        await send_scheduled_text(
+        key = (task.bot_id or "", task.session_id)
+        if task.task_type == "promise":
+            from . import plugin_config, _observation_enabled
+
+            if not plugin_config.initiative_enabled or not _observation_enabled(key) or not participation.can_reply(key):
+                raise RuntimeError("主动发言已暂停，未发送承诺的消息")
+        receipt = await send_scheduled_text(
             task.session_id, task.content, is_private=task.is_private,
             bot_id=task.bot_id, bot_name=task.bot_name,
         )
+        if task.task_type == "promise":
+            if not is_reliable_platform_id(receipt):
+                raise RuntimeError("未获得承诺消息回执，请核实，不重复投递")
+            participation.sent(key, proactive=True)
+            logger.info(f"[主动承诺] job={task.job_id} message_id={receipt}")
     elif task.task_type == "agent":
         from .agent import _run_scheduled_agent_task
 
@@ -147,7 +160,7 @@ async def poll_scheduled_tasks() -> None:
         ScheduledTask.run_at < now - timedelta(seconds=MISFIRE_GRACE_SECONDS),
     )
     interrupted_filter = (
-        ScheduledTask.status == "running", ScheduledTask.lease_until < now,
+        ScheduledTask.status.in_(("running", "preparing")), ScheduledTask.lease_until < now,
     )
     # Even an UPDATE matching zero rows takes SQLite's writer lock. Discover
     # maintenance candidates with reads, and release that transaction first.

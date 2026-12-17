@@ -23,6 +23,7 @@ class Participation:
     last_backoff: float = 0
     pending_since: float | None = None
     messages_since: int = 0
+    reply_checks: int = 0
     activity: deque[tuple[float, bool]] = field(default_factory=lambda: deque(maxlen=40))
     proactive_sends: deque[float] = field(default_factory=lambda: deque(maxlen=20))
 
@@ -79,14 +80,25 @@ class ParticipationPolicy:
                 state.pending_since = None
                 state.engaged_until = 0
 
-    def can_reply(self, key: tuple[str, str]) -> bool:
+    def continuation_candidate(self, key: tuple[str, str]) -> float | None:
+        """Only a short, bounded chance to classify replies to our own last post."""
+        state = self.state(key)
+        if state.pending_since is None or state.reply_checks >= 3 or not self.can_reply(key, continuation_of=state.last_sent):
+            return None
+        state.reply_checks += 1
+        return state.last_sent
+
+    def can_reply(self, key: tuple[str, str], *, continuation_of: float | None = None) -> bool:
         state = self.state(key)
         now = self.clock()
         cooldown = (45 if now < state.engaged_until else 120) * (2 ** state.unanswered)
         recent = [bot for at, bot in state.activity if now - at < 600]
+        timing = now - state.last_sent >= cooldown
+        if continuation_of is not None:
+            timing = state.pending_since is not None and continuation_of == state.last_sent and now - state.last_sent <= 90
         return (
             now >= state.quiet_until
-            and now - state.last_sent >= cooldown
+            and timing
             and sum(now - at < 600 for at in state.proactive_sends) < 3
             and not (sum(recent) >= 3 and sum(recent) / len(recent) >= 0.25)
         )
@@ -119,6 +131,7 @@ class ParticipationPolicy:
             if state.pending_since is None:
                 state.pending_since = now
                 state.messages_since = 0
+                state.reply_checks = 0
         else:
             self.engaged(key)
 

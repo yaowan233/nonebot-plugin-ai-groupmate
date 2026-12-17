@@ -14,6 +14,20 @@ os.environ["ENVIRONMENT"] = "test"
 os.environ["DRIVER"] = "~none"
 # Tests invoke jobs explicitly; background scheduling races with monkeypatched resources.
 os.environ["APSCHEDULER_AUTOSTART"] = "false"
+# The startup backfill uses asyncio directly, independently of APScheduler.
+# Never inherit a developer's live vector store from the project .env.
+os.environ["AI_GROUPMATE__QDRANT_URI"] = ""
+# NoneBot also reads the developer's .env under pytest. Tests supply their own
+# placeholder keys explicitly, including for agent-initiated web lookups.
+for _secret in (
+    "USAGE_WEBUI_TOKEN", "GROUP_API_RELAY_REGISTRATION_TOKEN", "GROUP_API_LOCAL_ENCRYPTION_KEY",
+    "AGENT_EXECUTION_TOKEN", "TAVILY_API_KEY", "DEEPSEEK_SEARCH_API_KEY", "DEEPSEEK_TTS_API_KEY",
+    "LLM_API_KEY", "CHAT_API_KEY", "IMAGE_GENERATION_API_KEY", "VERTEX_API_KEY",
+    "SERPAPI_API_KEY", "DECISIONS_API_KEY", "FLASH_API_KEY", "SUMMARY_API_KEY", "TAGGING_API_KEY",
+    "VISION_API_KEY", "QWEN_TOKEN", "QDRANT_API_KEY", "EMBEDDING_API_KEY", "RERANK_API_KEY",
+    "GOOGLE_WEB_DETECTION_CREDENTIALS_PATH", "VERTEX_CREDENTIALS_PATH",
+):
+    os.environ[f"AI_GROUPMATE__{_secret}"] = ""
 os.environ["LOCALSTORE_CACHE_DIR"] = str(_TEST_PROCESS_ROOT / "cache")
 os.environ["LOCALSTORE_CONFIG_DIR"] = str(_TEST_PROCESS_ROOT / "config")
 os.environ["LOCALSTORE_DATA_DIR"] = str(_TEST_PROCESS_ROOT / "data")

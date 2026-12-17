@@ -62,19 +62,15 @@ async def test_find_and_deliver_to_shared_group(contacts, monkeypatch):
     assert "101" in audit.content
 
 
-async def test_friend_submission_scope_and_failure(contacts):
-    from nonebot.exception import ApiNotAvailable
-
+async def test_private_invite_does_not_publish_to_a_group_or_assume_native_api(contacts):
     tools, _, bot, _ = contacts
     args = {"shared_group_id": "102", "target_user_id": "20", "comment": "联络"}
     request = tools["request_friend"]
     assert not json.loads(await request.ainvoke(args))["ok"]
     bot.call_api.assert_not_awaited()
     args["shared_group_id"] = "101"
-    assert json.loads(await request.ainvoke(args))["reason_code"] == "friend_request_submitted"
-    bot.call_api.assert_awaited_once_with("add_friend", group_id=101, user_id=20, comment="联络")
-    bot.call_api.side_effect = ApiNotAvailable("OneBot V11")
-    assert json.loads(await request.ainvoke(args))["reason_code"] == "friend_request_rejected"
+    assert json.loads(await request.ainvoke(args))["reason_code"] == "friend_request_unsupported"
+    bot.call_api.assert_not_awaited()
 
 
 async def test_private_to_private_requires_shared_membership(contacts, monkeypatch):

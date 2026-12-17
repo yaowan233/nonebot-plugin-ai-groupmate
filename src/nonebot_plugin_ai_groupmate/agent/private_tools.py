@@ -12,16 +12,16 @@ from nonebot_plugin_alconna import Target, UniMessage
 
 from ..model import ChatHistory
 from .delivery import OutboundIdentity, finalize_delivery
+from .task_rounds import render_material
 from ..reply_guard import is_request_active
 from .task_privacy import REFERENCE, TaskAudience, task_items, expand_items
-from ..task_disclosure import ROUND_REF
-from .task_rounds import render_material
-from .tool_results import tool_failure, tool_skipped, tool_success
+from .tool_results import tool_failure, tool_skipped, tool_success, parse_tool_result
 from .contact_tools import receipt_message_id, shared_group_members
 from .task_delivery import TaskBinding, reserve, set_delivery_state
 from ..runtime_config import get_runtime_config
 from .private_routing import private_sender, send_account_text
 from ..message_rollout import message_pilot_enabled
+from ..task_disclosure import ROUND_REF
 from ..message_metadata import is_reliable_platform_id
 
 
@@ -39,6 +39,9 @@ def create_private_message_tool(
     requester: str | None = None,
     binding: TaskBinding | None = None,
     platform: str = "unknown",
+    pending: dict[str, dict] | None = None,
+    confirmed_sender: Bot | None = None,
+    expected_version: int | None = None,
 ):
     async def _resolve_group_member(
         target_user_id: str | None, target_name: str | None, group_id: str
@@ -110,7 +113,7 @@ def create_private_message_tool(
         给当前群或指定共同群的成员发送私聊消息。
 
         适用于私下询问、个人分工、收集反馈和传递私密信息。代为询问时在正文中说明反馈去向。
-        QQ 私聊自动按好友关系和任务回执绑定发送账号。需要加好友时转告工具给出的 QQ 号，回执不明时勿重发。
+        QQ 私聊自动按好友关系和任务回执绑定发送账号。返回 friend_required 后可用 request_friend 邀约并续办。回执不明时勿重发。
         不要群发，不要骚扰，不要绕过用户明确拒绝。
 
         Args:
@@ -158,6 +161,7 @@ def create_private_message_tool(
         if is_private and target_id == requester:
             return tool_skipped("current_chat", "请使用 reply_user 回复当前私聊。")
         name = task_name.strip() or (binding.name if binding and not standalone else "")
+        original_content = content
         material = bool(ROUND_REF.search(content))
         if material:
             try:
@@ -223,11 +227,23 @@ def create_private_message_tool(
                 if host is None or str(host.self_id) != str(bot_id):
                     return tool_failure("friend_route_unavailable", "主持账号暂时不可用。", retryable=True, delivery_state="not_attempted")
                 try:
-                    sender, blocked = await private_sender(host, session_id, is_private, name, target_id)
+                    if confirmed_sender is not None:
+                        sender, blocked = confirmed_sender, None
+                    else:
+                        sender, blocked = await private_sender(host, session_id, is_private, name, target_id)
                 except Exception as error:
                     logger.warning(f"读取私聊账号失败 error_type={type(error).__name__}")
                     return tool_failure("friend_route_unavailable", "暂时无法核对私聊账号，请稍后重试。", retryable=True, delivery_state="not_attempted")
                 if blocked:
+                    info = parse_tool_result(blocked) or {}
+                    if pending is not None and info.get("reason_code") == "friend_required":
+                        # Keep the original references, not expanded private task material.
+                        pending[target_id] = {
+                            "sender_id": info["data"]["sender_bot_id"], "group": group_id,
+                            "args": {"content": original_content, "target_user_id": target_id,
+                                     "shared_group_id": group_id, "task_name": name, "reply_topic": reply_topic,
+                                     "after_delivery_id": after_delivery_id, "standalone": standalone},
+                        }
                     return blocked
                 if sender is None:
                     return tool_failure("friend_route_unavailable", "暂时无法确认私聊发送账号。", retryable=True, delivery_state="not_attempted")
@@ -249,6 +265,7 @@ def create_private_message_tool(
                     platform=platform,
                     sender_bot_id=sender_id,
                     material_step="hand" if material else "",
+                    expected_version=expected_version,
                 )
                 if blocked:
                     return blocked

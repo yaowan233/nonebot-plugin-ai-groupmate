@@ -20,7 +20,7 @@ from ..message_rollout import message_pilot_enabled
 from ..scheduled_tasks import utcnow
 from ..structured_message import adapter_name
 
-TaskStatus = Literal["scheduled", "running", "completed", "failed", "cancelled", "missed", "interrupted", "all"]
+TaskStatus = Literal["preparing", "scheduled", "running", "completed", "failed", "cancelled", "missed", "interrupted", "all"]
 
 
 async def send_scheduled_text(
@@ -30,7 +30,7 @@ async def send_scheduled_text(
     is_private: bool,
     bot_id: str | None,
     bot_name: str,
-) -> None:
+) -> str:
     try:
         target = Target(
             id=session_id,
@@ -48,6 +48,7 @@ async def send_scheduled_text(
                                            recovery_enabled=pilot, outbound_identity=identity, session_factory=get_session)
         if not receipt.history_saved or not receipt.structured_saved:
             logger.warning("定时消息已发送，但本地记录不完整")
+        return receipt.message_id
     except Exception as e:
         logger.error(f"[定时任务] 发送失败 {session_id}: {e}")
         raise
@@ -118,10 +119,18 @@ async def _create_task(
         job_id=f"{prefix}_{session_id}_{uuid.uuid4().hex}",
         session_id=session_id, is_private=is_private, bot_id=bot_id, bot_name=bot_name,
         task_type=task_type, content=content, run_at=now + datetime.timedelta(seconds=delay_seconds),
-        status="scheduled", created_at=now, updated_at=now,
+        status="preparing" if task_type == "promise" else "scheduled", created_at=now, updated_at=now,
+        lease_until=now + datetime.timedelta(minutes=5) if task_type == "promise" else None,
     )
     try:
         async with get_session() as session:
+            if task_type == "promise":
+                pending = await session.scalar(select(ScheduledTask.job_id).where(
+                    ScheduledTask.session_id == session_id, ScheduledTask.bot_id == bot_id,
+                    ScheduledTask.task_type == "promise", ScheduledTask.status.in_(("preparing", "scheduled", "running")),
+                ).limit(1))
+                if pending:
+                    return tool_failure("promise_pending", "本群还有未兑现的承诺，暂时不要再答应。", delivery_state="not_attempted")
             session.add(task)
             await session.flush()
             data = _task_data(task)
@@ -136,6 +145,19 @@ async def _create_task(
         "schedule_created", f"定时任务已保存，将在 {data['run_at']} 执行。",
         data=data, delivery_state="completed",
     )
+
+
+async def resolve_promise(job_id: str, confirmed: bool) -> bool:
+    """Release a prepared message only after its public commitment has a receipt."""
+    now = utcnow()
+    async with get_session() as session:
+        result = await session.execute(update(ScheduledTask).where(
+            ScheduledTask.job_id == job_id, ScheduledTask.status == "preparing", ScheduledTask.task_type == "promise",
+            ScheduledTask.lease_until > now,
+        ).values(status="scheduled" if confirmed else "cancelled", lease_until=None,
+                 finished_at=None if confirmed else now, updated_at=now))
+        await session.commit()
+        return cast(CursorResult[Any], result).rowcount == 1
 
 
 def create_schedule_message_tool(
