@@ -321,6 +321,41 @@ async def test_idle_poll_does_not_lock_unrelated_sqlite_writes(monkeypatch, mode
     await poll
 
 
+async def test_due_task_survives_database_recovery_and_runs_once(task_database, monkeypatch):
+    import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate import database_poll, scheduled_tasks
+
+    class CannotConnectNowError(Exception):
+        pgcode = "57P03"
+
+    job_id = (await create_task())["job_id"]
+    await make_due(task_database, job_id)
+    received = []
+
+    async def execute(task):
+        received.append(task.job_id)
+
+    def offline():
+        raise CannotConnectNowError
+
+    now = 100.0
+    monkeypatch.setattr(database_poll, "_recovery", database_poll.PollRecovery())
+    monkeypatch.setattr(database_poll, "monotonic", lambda: now)
+    monkeypatch.setattr(database_poll, "get_session", task_database.sessions)
+    monkeypatch.setattr(scheduled_tasks, "execute_scheduled_task", execute)
+    with monkeypatch.context() as outage:
+        outage.setattr(scheduled_tasks, "get_session", offline)
+        await plugin._poll_scheduled_tasks()
+    await plugin._poll_scheduled_tasks()
+    assert (await record(task_database, job_id)).status == "scheduled"
+    now += 3
+    await plugin._poll_scheduled_tasks()
+    await asyncio.gather(*list(scheduled_tasks._running_tasks.values()))
+    await plugin._poll_scheduled_tasks()
+    assert received == [job_id]
+    assert (await record(task_database, job_id)).status == "completed"
+
+
 @pytest.mark.parametrize("task_type", ["message", "agent"])
 async def test_restarted_worker_executes_latest_database_content_once(task_database, monkeypatch, task_type):
     from nonebot_plugin_ai_groupmate import scheduled_tasks

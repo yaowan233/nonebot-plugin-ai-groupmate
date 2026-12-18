@@ -71,6 +71,7 @@ from .concurrency import agent_run_gate, maintenance_gate, background_image_gate
 from .observation import GLOBAL_DISCOVERY_INTERVAL, RECENT_PARTICIPATION_SECONDS, ObservationSchedule
 from .drawing_poll import poll_drawing_jobs, stop_drawing_jobs, start_drawing_jobs
 from .shared_cards import MAX_CARD_TEXT, save_card_links, parse_shared_segment
+from .database_poll import guard_database_poll
 from .media_message import format_media_markers
 from .message_trace import trace_id
 from .participation import participation, delivery_context, observation_guard, confirmed_turn_delivery
@@ -312,11 +313,9 @@ async def _load_webui_runtime_config() -> None:
 
 
 @scheduler.scheduled_job("interval", seconds=1, max_instances=1, coalesce=True, id="ai_groupmate_poll_scheduled_tasks")
+@guard_database_poll("扫描数据库定时任务失败，将在下次扫描重试")
 async def _poll_scheduled_tasks() -> None:
-    try:
-        await poll_scheduled_tasks()
-    except Exception:
-        logger.exception("扫描数据库定时任务失败，将在下次扫描重试；请确认已执行 nb orm upgrade")
+    await poll_scheduled_tasks()
 
 
 @get_driver().on_startup
@@ -325,11 +324,9 @@ async def _start_drawing_jobs() -> None:
 
 
 @scheduler.scheduled_job("interval", seconds=2, max_instances=1, coalesce=True, id="ai_groupmate_poll_drawing_jobs")
+@guard_database_poll("扫描绘图任务失败，将在下次扫描重试")
 async def _poll_drawing_jobs() -> None:
-    try:
-        await poll_drawing_jobs(plugin_data_dir / "agent_files", get_runtime_config())
-    except Exception:
-        logger.exception("扫描绘图任务失败，将在下次扫描重试")
+    await poll_drawing_jobs(plugin_data_dir / "agent_files", get_runtime_config())
 
 
 @scheduler.scheduled_job("interval", seconds=30, max_instances=1, coalesce=True, id="ai_groupmate_recover_deliveries")
@@ -349,24 +346,22 @@ async def _prune_delivery_receipts() -> None:
 
 
 @scheduler.scheduled_job("interval", seconds=5, max_instances=1, coalesce=True, id="ai_groupmate_backfill_history_index")
+@guard_database_poll("历史消息索引回填失败，将稍后继续")
 async def _backfill_history_index() -> None:
-    try:
-        groups = plugin_config.message_refactor_pilot_groups
-        if not groups and not plugin_config.message_refactor_pilot_private:
-            return
-        allowed = None if "*" in groups or plugin_config.message_refactor_pilot_private else list(groups)
-        # Do not occupy the shared maintenance slot when there is no work.
-        async with get_session() as db_session:
-            pending = await has_pending_backfill(db_session, allowed_sessions=allowed)
-        if not pending:
-            return
-        async with maintenance_gate.slot(wait=False) as granted:
-            if granted:
-                async with get_session() as db_session:
-                    await backfill_one(db_session, allowed_sessions=allowed)
-                    await db_session.commit()
-    except Exception:
-        logger.exception("历史消息索引回填失败，将稍后继续")
+    groups = plugin_config.message_refactor_pilot_groups
+    if not groups and not plugin_config.message_refactor_pilot_private:
+        return
+    allowed = None if "*" in groups or plugin_config.message_refactor_pilot_private else list(groups)
+    # Do not occupy the shared maintenance slot when there is no work.
+    async with get_session() as db_session:
+        pending = await has_pending_backfill(db_session, allowed_sessions=allowed)
+    if not pending:
+        return
+    async with maintenance_gate.slot(wait=False) as granted:
+        if granted:
+            async with get_session() as db_session:
+                await backfill_one(db_session, allowed_sessions=allowed)
+                await db_session.commit()
 
 
 @scheduler.scheduled_job("interval", minutes=5, max_instances=1, coalesce=True, id="ai_groupmate_expire_explicit_memories")
@@ -441,6 +436,7 @@ async def _poll_cross_group_observations() -> None:
 
 
 @scheduler.scheduled_job("interval", seconds=5, max_instances=1, coalesce=True, id="ai_groupmate_cross_group_tasks")
+@guard_database_poll("跨群任务调度失败")
 async def _poll_cross_group_tasks() -> None:
     if not plugin_config.cross_group_spaces:
         return
@@ -449,12 +445,9 @@ async def _poll_cross_group_tasks() -> None:
     connected_bots = get_bots()
     connected = {str(bot_id): adapter_name(bot) for bot_id, bot in connected_bots.items()}
 
-    try:
-        await poll(spaces=lambda: plugin_config.cross_group_spaces, connected=connected, model_factory=get_chat_model,
-                   sender=_send_cross_group_message, target_names=plugin_config.cross_group_scene_names,
-                   name_resolver=_resolve_cross_group_names)
-    except Exception:
-        logger.exception("跨群任务调度失败")
+    await poll(spaces=lambda: plugin_config.cross_group_spaces, connected=connected, model_factory=get_chat_model,
+               sender=_send_cross_group_message, target_names=plugin_config.cross_group_scene_names,
+               name_resolver=_resolve_cross_group_names)
 
 
 async def _send_cross_group_message(platform: str, bot_id: str, scene_id: str, text: str, reply_to: str | None) -> str:
@@ -693,23 +686,21 @@ async def _init_durable_queue() -> None:
 
 
 @scheduler.scheduled_job("interval", seconds=5, max_instances=1, coalesce=True, id="ai_groupmate_durable_group_queue")
+@guard_database_poll("持久化群请求调度失败")
 async def _poll_durable_group_queue() -> None:
     from .durable_group_queue import queued, restore
 
-    try:
-        await _init_durable_queue()
-        bots = get_bots()
-        for job in await queued():
-            bot = bots.get(job.bot_id)
-            if bot is None or job.job_id in _durable_dispatched:
-                continue
-            try:
-                request = restore(job, bot)
-                await _queue_group_reply_request(job.scene_id, request)
-            except Exception:
-                logger.exception(f"持久化群请求无法恢复 job={job.job_id}")
-    except Exception:
-        logger.exception("持久化群请求调度失败")
+    await _init_durable_queue()
+    bots = get_bots()
+    for job in await queued():
+        bot = bots.get(job.bot_id)
+        if bot is None or job.job_id in _durable_dispatched:
+            continue
+        try:
+            request = restore(job, bot)
+            await _queue_group_reply_request(job.scene_id, request)
+        except Exception:
+            logger.exception(f"持久化群请求无法恢复 job={job.job_id}")
 
 # 多bot去重锁: 每个群串行化消息记录,防止并发SELECT查不到对方未提交数据
 _dedup_locks: dict[str, asyncio.Lock] = {}
