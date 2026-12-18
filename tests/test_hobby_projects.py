@@ -126,6 +126,36 @@ async def test_hobbies_need_repeated_evidence_and_make_bounded_durable_revisions
     assert after.revision == final.revision
 
 
+async def test_a_personal_reaction_is_not_an_offer_to_publish_the_work(scope):
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, claim_share, pending_shares
+
+    await seed(scope)
+    fields = {"goal": "做一组不同的声响", "basis": ["初稿", "第二稿"], "next_step": "再试一种材质"}
+    await note(scope, "听感", "试了两种材质", work="不公开的第一稿", **fields)
+    assert not await pending_shares([scope], utcnow())
+    await note(scope, "听感", "意外喜欢旧版", work="不公开的第二稿", next_step="换一种速度",
+               moment={"change": "换了材质反而更钝了", "reaction": "有点舍不得第一版"})
+    now = utcnow()
+    wake, = await pending_shares([scope], now)
+    assert "换了材质" in wake.proposal
+    assert "舍不得" in wake.proposal
+    assert "不公开" not in wake.proposal
+    assert "换一种速度" not in wake.proposal
+    assert await claim_share(wake, now)
+    await record_post(scope, "demo", "1807", "不公开的第二稿", title="听感", opening=True, now=now, revision=wake.revision)
+    item = await saved(scope, "听感")
+    assert item is not None
+    assert item.project
+    assert len(item.project["editions"]) == 2
+    assert "receipt" not in item.project
+    assert "offered" not in item.project
+    assert item.next_step == "换一种速度"
+    await note(scope, "听感", "想换个听众", invite="猜猜哪版更短")
+    offer, = await pending_shares([scope], utcnow())
+    assert "不公开的第二稿" in offer.proposal
+
+
 async def test_only_a_claimed_current_edition_with_a_receipt_reaches_the_workspace(scope, tmp_path, monkeypatch):
     from nonebot_plugin_ai_groupmate import agent, plugin_config
     from nonebot_plugin_ai_groupmate.agent.feedback import record_post

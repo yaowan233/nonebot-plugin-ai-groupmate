@@ -17,6 +17,24 @@ DISCOVERY_DELAY = 1800
 DISCOVERY_INTERVAL = 4 * 3600
 GLOBAL_DISCOVERY_INTERVAL = 900
 OPENING_PAUSE = 90
+MIN_OPENING_PAUSE = 30
+MAX_OPENING_PAUSE = 24 * 3600
+
+
+@dataclass
+class OpeningWindow:
+    """Keep a day's timing evidence without retaining a speaker, an adapter event or its payload."""
+
+    last_activity: float
+    generation: int
+    messages: int = 0
+    reviewed_opening: str = ""
+    reviewed_shares: set[tuple[str, bool, bool]] = field(default_factory=set)
+    reconsider_at: float = 0
+
+    def review_key(self, revision: str, deferred: bool, gap: float) -> tuple[str, bool, bool]:
+        # Declining a quick reply says nothing about starting independently later.
+        return revision, deferred, gap < OPENING_PAUSE
 
 
 @dataclass
@@ -25,9 +43,6 @@ class _Watch(Generic[T]):
     due: float
     last_activity: float
     messages: int = 0
-    opening_messages: int = 0
-    reviewed_opening: str = ""
-    reviewed_shares: set[str] = field(default_factory=set)
     paused: bool = False
     discovery_due: float | None = None
     discovery_after: float = 0.0
@@ -42,31 +57,53 @@ class ObservationSchedule(Generic[T]):
         self.clock = clock
         self.delay = delay
         self.watches: OrderedDict[GroupKey, _Watch[T]] = OrderedDict()
+        self.windows: OrderedDict[GroupKey, OpeningWindow] = OrderedDict()
+        self._generation = 0
         self.next_wake = 0.0
         self.next_discovery = 0.0
 
     def clear(self) -> None:
         self.watches.clear()
+        self.windows.clear()
         self.next_wake = 0.0
         self.next_discovery = 0.0
 
     def participated(self, key: GroupKey) -> None:
+        self.windows.pop(key, None)
         watch = self.watches.get(key)
         if watch is not None:
             watch.due = self.clock() + self.delay()
             watch.messages = 0
 
-    def in_lull(self, key: GroupKey) -> bool:
-        """A short pause after some conversation, not a busy exchange or a dormant room."""
-        watch = self.watches.get(key)
-        return (watch is not None and not watch.paused and min(watch.messages, watch.opening_messages) >= 3
-                and OPENING_PAUSE <= self.clock() - watch.last_activity <= RECENT_ACTIVITY_SECONDS)
+    def in_lull(self, key: GroupKey, generation: int | None = None) -> bool:
+        """Check freshness again at the transport boundary, including during slow model calls."""
+        window = self.windows.get(key)
+        now = self.clock()
+        if not window or now < window.reconsider_at or generation is not None and generation != window.generation:
+            return False
+        gap = now - window.last_activity
+        return (MIN_OPENING_PAUSE <= gap <= MAX_OPENING_PAUSE
+                and (window.messages >= 3 or gap > RECENT_ACTIVITY_SECONDS))
 
     def interrupted(self, key: GroupKey) -> None:
         # A directed exchange is not material for starting an unrelated topic.
+        self.windows.pop(key, None)
+
+    def note_activity(self, key: GroupKey) -> None:
+        """Media can change the rhythm without starting a text observation or retaining an event."""
         watch = self.watches.get(key)
-        if watch:
-            watch.opening_messages = 0
+        if watch and watch.paused:
+            return
+        now = self.clock()
+        previous = self.windows.pop(key, None)
+        self._generation += 1
+        count = previous.messages if previous and now - previous.last_activity <= RECENT_ACTIVITY_SECONDS else 0
+        self.windows[key] = OpeningWindow(
+            now, self._generation, min(3, count + 1),
+            reviewed_opening=previous.reviewed_opening if previous else "",
+        )
+        if len(self.windows) > 256:
+            self.windows.popitem(last=False)
 
     def note(self, key: GroupKey, payload: T, *, addressed: bool = False, disengaged: bool = False) -> None:
         now = self.clock()
@@ -74,19 +111,17 @@ class ObservationSchedule(Generic[T]):
         if watch is None or now - watch.last_activity > 21600:
             watch = _Watch(payload, now + self.delay(), now)
         watch.payload = payload
-        if now - watch.last_activity > RECENT_ACTIVITY_SECONDS:
-            watch.opening_messages = 0
         watch.last_activity = now
         if addressed or disengaged:
+            self.interrupted(key)
             watch.paused = disengaged
             if disengaged:
                 watch.discovery_due = None
             watch.due = now + self.delay()
             watch.messages = 0
         elif not watch.paused:
-            watch.reviewed_shares.clear()
+            self.note_activity(key)
             watch.messages = min(MIN_NEW_MESSAGES, watch.messages + 1)
-            watch.opening_messages = min(3, watch.opening_messages + 1)
             if watch.discovery_due is None:
                 watch.discovery_due = max(now + DISCOVERY_DELAY, watch.discovery_after)
         self.watches[key] = watch
@@ -113,6 +148,9 @@ class ObservationSchedule(Generic[T]):
 
     def take_due(self, allowed: Callable[[GroupKey], bool]) -> T | None:
         now = self.clock()
+        for key, window in list(self.windows.items()):
+            if now - window.last_activity > MAX_OPENING_PAUSE:
+                self.windows.pop(key)
         for key, watch in list(self.watches.items()):
             if now - watch.last_activity > 21600:
                 self.watches.pop(key)

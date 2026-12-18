@@ -9,6 +9,7 @@ from nonebot_plugin_alconna import Target, UniMessage
 
 from ..model import ChatHistory
 from .delivery import OutboundIdentity, send_and_finalize
+from .feedback import post_context
 from .chat_text import plain_chat_text, wants_original_format
 from ..reply_guard import is_request_active
 from .member_tools import member_aliases
@@ -151,6 +152,14 @@ def create_reply_tool(
                 )
             # 使用识别到的原文，避免模型添加不可见空白或改变换行。
             content = repeat_text
+
+        # The reviewer chose a real message from this group. Never let the
+        # writing turn infer a different target from chat text or user input.
+        source = post_context.get()
+        if source and source.revision:
+            if reply_to and reply_to != source.anchor:
+                return tool_failure("invalid_reply_target", "开场只能引用先前选定的本群消息。", delivery_state="not_attempted")
+            reply_to = source.anchor
 
         send_started = False
         try:

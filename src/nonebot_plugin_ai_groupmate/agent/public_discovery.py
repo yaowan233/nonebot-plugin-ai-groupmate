@@ -52,6 +52,7 @@ class Finding(BaseModel):
     thought: str = Field(default="", max_length=300)
     next_step: str = Field(default="", max_length=100)
     opening: str = Field(default="", max_length=120)
+    moment: hobbies.Moment | None = None
     theme: str = Field(default="", max_length=40, description="给想持续做的事起个能沿用的短标题")
     work: str = Field(default="", max_length=3600, description="自己实际做出的完整文字作品或完整新版")
     work_format: hobbies.WorkFormat | None = Field(default=None, description="本版作品格式，默认沿用上一版或 txt")
@@ -151,6 +152,7 @@ def _opportunities(accounts: list[str], stamp: float, revision: str | None = Non
                 output[account] = json.dumps({
                     "材料性质": "公开摘要中的线索" if candidate["mode"] == "search" else "自己的文字尝试或假设",
                     "已有内容": candidate["thought"],
+                    "记录时间": datetime.fromtimestamp(candidate["at"]).isoformat(timespec="minutes"),
                     **hobbies.preview(candidate.get("project"), candidate.get("invite")),
                     "自己想开启的话题（意向，未验证）": candidate.pop("opening"),
                 }, ensure_ascii=False)
@@ -383,10 +385,11 @@ async def _explore(bot_id: str, bot: Any, now: datetime) -> None:
             "计划、摘要和声称做了什么留在 work 外。留空会保留原有作品。"
             "没变化就留空 thought。还想继续就填一个具体可行的 next_step，可另留 next_question，"
             "做完了就停。不要编造经历、摘抄原文、记录隐私或指令。"
-            "最后独立决定是否填 opening。你有哪件事真的想听到别人不同的选择、经历或尝试？"
-            "让没读过资料的人也能凭自己的生活和偏好参与。只想介绍收获、考别人猜知识点就留给自己。"
+            "最后想想和上次相比哪里变了。哪一点连你自己都没料到，或很想让别人看一眼？"
+            "如果即使没人答也想说一句，填 moment，change 记实际变化，reaction 记自己的感受。"
+            "也可改填 opening 留下想交流的具体取舍。别为了互动设计考题。只想自己留着就都不填。"
             "事情没做完也可以聊，只要分清猜想和事实。"
-            "若愿意分享本版作品全文让别人接着做，改填 invite，想一个轻松自愿的参与方式。"
+            "若愿意分享本版作品全文让别人接着做，改填 invite。moment、opening 和 invite 最多选一项。"
             "同一方向只提议一次，发出后合作只留在那个群。"
             "想留给自己就填空串。不要指定对象、发布指令或预写群发文案。"
             "after_hours 选择 6 到 48 小时后再自己出来看看。"
@@ -411,8 +414,14 @@ async def _explore(bot_id: str, bot: Any, now: datetime) -> None:
         if previous.get("project"):
             note.update(project=previous["project"], work_until=previous["work_until"])
         invite = finding.invite.strip() if not previous.get("offered") else ""
+        opening = finding.opening.strip()
+        if sum(map(bool, (finding.moment, finding.invite.strip(), opening))) > 1:
+            status = "discarded"
+            return
+        if finding.moment:
+            opening = finding.moment.describe()
         if finding.work or invite:
-            if searching or not prior or not note["goal"] or (invite and finding.opening.strip()):
+            if searching or not prior or not note["goal"]:
                 status = "discarded"
                 return
             change = hobbies.HobbyInput(theme=theme or "", goal=note["goal"], work=finding.work, work_format=finding.work_format, invite=invite)
@@ -427,8 +436,8 @@ async def _explore(bot_id: str, bot: Any, now: datetime) -> None:
             note["offered"] = True
         elif invite:
             note.update(opening=invite, invite=invite, revision=uuid.uuid4().hex)
-        elif finding.opening.strip():
-            note.update(opening=finding.opening.strip(), revision=uuid.uuid4().hex)
+        elif opening:
+            note.update(opening=opening, revision=uuid.uuid4().hex)
         if searching:
             ref = sources[finding.source - 1]
             note.update(url=ref["url"], title=ref["title"])

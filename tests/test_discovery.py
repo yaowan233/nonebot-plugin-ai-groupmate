@@ -36,18 +36,20 @@ def explorer(monkeypatch):
     return model
 
 
-async def heard(group, text, *, age: float = 0, sender="2840123", **overrides):
+async def heard(group, text, *, age: float = 0, sender="2840123", parts=None, **overrides):
     from nonebot_plugin_orm import get_session
 
     from nonebot_plugin_ai_groupmate.structured_message import record_inbound
 
     scope = {"platform": "OneBot V11", "bot_id": "bot", "scope": "group", "session_id": group, "reply_to_id": None}
     scope.update(overrides)
+    message_id = str(uuid4().int)[:12]
     async with get_session() as db:
-        assert await record_inbound(db, **scope, platform_id=str(uuid4().int)[:12], sender_id=sender,
-                                    sender_name="过客", parts=[{"type": "text", "text": text}],
+        assert await record_inbound(db, **scope, platform_id=message_id, sender_id=sender,
+                                    sender_name="过客", parts=parts or [{"type": "text", "text": text}],
                                     created_at=datetime.now() - timedelta(hours=age))
         await db.commit()
+    return message_id
 
 
 async def discover(group):
@@ -608,20 +610,28 @@ async def test_offering_an_idea_is_optional_one_shot_and_independent_of_the_publ
     notebook.ainvoke.assert_not_awaited()
 
 
-async def test_topic_turn_separates_a_private_plan_from_the_work_so_far(explorer, notebook):
+@pytest.mark.parametrize("intent", [
+    {"opening": "想听大家怎么续"},
+    {"moment": {"change": "第一行压得太短", "reaction": "反而有点喜欢"}},
+])
+async def test_topic_turn_separates_a_private_plan_from_the_work_so_far(explorer, notebook, intent):
     from nonebot_plugin_ai_groupmate.agent.public_discovery import claim_opening, pending_openings, poll_public_discovery
 
     now = datetime.now()
     explorer.decisions.extend([
         ("choose_public_query", {"mode": "develop", "query": "找个开头"}),
-        ("remember_public_interest", {"source": 0, "thought": "我先写了前两行", "opening": "想听大家怎么续",
+        ("remember_public_interest", {"source": 0, "thought": "我先写了前两行", **intent,
                                       "next_step": "完成余下十行", "next_question": "最后是否要押韵"}),
     ])
     await poll_public_discovery(now=now)
     revision = (await pending_openings(["bot"], now))["bot"]
     focus = await claim_opening("bot", revision, now)
     assert "我先写了前两行" in focus
-    assert "想听大家怎么续" in focus
+    if "moment" in intent:
+        assert "第一行压得太短" in focus
+        assert "反而有点喜欢" in focus
+    else:
+        assert "想听大家怎么续" in focus
     assert "完成余下十行" not in focus
     assert "最后是否要押韵" not in focus
     assert revision not in focus
@@ -813,10 +823,12 @@ async def test_own_topic_starts_in_a_lull_without_a_request_and_never_broadcasts
     queue.assert_not_awaited()
 
 
-async def test_two_proposals_cannot_keep_rechecking_the_same_single_speaker(explorer, monkeypatch):
+@pytest.fixture
+def room(monkeypatch):
+    from nonebot_plugin_alconna import UniMessage
+
     import nonebot_plugin_ai_groupmate as plugin
     from nonebot_plugin_ai_groupmate.observation import ObservationSchedule
-    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
 
     group = uuid4().hex
     key = ("bot", group)
@@ -831,6 +843,22 @@ async def test_two_proposals_cannot_keep_rechecking_the_same_single_speaker(expl
     monkeypatch.setattr(plugin, "background_plan", lambda *a, **kw: None)
     monkeypatch.setattr(plugin, "resolve_group_reply_probability", lambda g: .01 if g == group else 0)
     monkeypatch.setattr(plugin.plugin_config, "global_model_daily_group_limit_enabled", False)
+    monkeypatch.setattr(plugin.plugin_config, "initiative_discovery_web_enabled", False)
+    sent = []
+
+    async def intercept(message, **kwargs):
+        sent.append(message)
+        return SimpleNamespace(msg_ids=[{"message_id": str(uuid4().int)[:12]}])
+
+    monkeypatch.setattr(UniMessage, "send", intercept)
+    return SimpleNamespace(plugin=plugin, schedule=schedule, clock=clock, key=key, queue=queue, sent=sent)
+
+
+async def test_two_proposals_cannot_keep_rechecking_the_same_single_speaker(explorer, room):
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+
+    plugin, schedule, clock, key, queue = room.plugin, room.schedule, room.clock, room.key, room.queue
+    group = key[1]
     for i in range(3):
         await heard(group, f"只有我在聊{i}")
         schedule.note(key, object())
@@ -856,6 +884,160 @@ async def test_two_proposals_cannot_keep_rechecking_the_same_single_speaker(expl
     clock[0] += 310
     await plugin._occasionally_observe_groups()
     queue.assert_awaited_once()
+
+
+@pytest.mark.parametrize("usual_hour", [True, False, "busy"])
+async def test_an_unprompted_personal_update_can_open_after_a_night_only_at_a_familiar_hour(explorer, room, usual_hour, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import group_life
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+
+    group = room.key[1]
+    if usual_hour == "busy":
+        monkeypatch.setattr(group_life, "RECENT_LIMIT", 2)
+    shift = 0 if usual_hour else 5
+    await heard(group, "拼完还剩一颗螺丝", age=48 + shift)
+    await heard(group, "我反着装也能转", age=24 + shift, sender="9123812")
+    await heard(group, "先去睡了", age=10)
+    room.schedule.note(room.key, object())
+    room.clock[0] += 36000
+    room.schedule.take_due(lambda _: True)
+    assert room.key not in room.schedule.watches
+    explorer.decisions.extend([
+        ("finish", {"initiative": {"kind": "view", "title": "少一块", "thought": "试着删了一步",
+                                    "moment": {"change": "去掉一个齿轮后更顺了", "reaction": "白折腾了半天"}}}),
+        ("finish", {"fit": {"basis": "interest", "evidence": [2, 3], "angle": "多装了一块的尴尬"}}),
+        ("reply_user", {"content": "我把那个多余的齿轮拆了，居然顺了", "next_step": "end"}),
+    ])
+    await discover(group)
+    await room.plugin._queue_own_topic()
+    if not usual_hour:
+        room.queue.assert_not_awaited()
+        assert len(explorer.inputs) == 1
+        return
+    room.queue.assert_awaited_once()
+    request = room.queue.await_args.args[1]
+    assert request.event is None
+    await set_latest_request_id(group, request.request_id)
+    await room.plugin.handle_reply_request(request)
+    assert "安静后独立开口" in explorer.inputs[-2]
+    assert "白折腾了半天" in explorer.inputs[-1]
+    assert "9123812" not in explorer.inputs[-2]
+    assert len(room.sent) == 1
+    assert str(room.sent[0]) == "我把那个多余的齿轮拆了，居然顺了"
+    assert not await room.plugin._queue_own_topic()
+
+
+@pytest.mark.parametrize("anchor", [0, 1, 2, 99, "interrupted", "new_image", "during_writing"])
+async def test_a_brief_opening_must_follow_the_actual_last_sentence(explorer, room, anchor, monkeypatch):
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+
+    group = room.key[1]
+    last = ""
+    for i, line in enumerate(("这一页还是太密", "我改了下字距", "看着舒服些了", "留白多一点真好")):
+        last = await heard(group, line, age=(4 - i) * 45 / 3600, sender=str(702002 + i % 2))
+        room.schedule.note(room.key, object())
+    if anchor == "new_image":
+        await heard(group, "", parts=[{"type": "image"}])
+        room.schedule.note_activity(room.key)
+    room.clock[0] += 45
+    explorer.decisions.extend([
+        ("finish", {"initiative": {"kind": "view", "title": "排版", "thought": "对比了两个版本",
+                                    "moment": {"change": "少一行更好", "reaction": "还是空点顺眼"}}}),
+        ("finish", {"fit": {"basis": "interest", "evidence": [1, 2], "angle": "试了留白", "anchor": 1 if isinstance(anchor, str) else anchor}}),
+        ("reply_user", {"content": "我试了下，整行去掉还真舒服了", "next_step": "end"}),
+    ])
+    await discover(group)
+    assert await room.plugin._queue_own_topic()
+    request = room.queue.await_args.args[1]
+    await set_latest_request_id(group, request.request_id)
+    if anchor == "interrupted":
+        room.schedule.note(room.key, object())
+        room.clock[0] += 140
+    if anchor == "during_writing":
+        invoke = explorer.ainvoke
+
+        async def interrupt(messages, **kwargs):
+            if explorer.decisions[0][0] == "reply_user":
+                room.schedule.note_activity(room.key)
+                room.clock[0] += 140
+            return await invoke(messages, **kwargs)
+
+        monkeypatch.setattr(explorer, "ainvoke", interrupt)
+    await room.plugin.handle_reply_request(request)
+    if anchor == 1:
+        assert len(room.sent) == 1
+        assert room.sent[0][0].type == "reply"
+        assert room.sent[0][0].id == last
+        assert "留白多一点真好" in explorer.inputs[-1]
+        assert last not in explorer.inputs[-2]
+    else:
+        assert not room.sent
+        assert len(explorer.inputs) == {"interrupted": 1, "new_image": 1, "during_writing": 3}.get(anchor, 2)
+    if anchor == 0:
+        # There was no natural way to quote the latest sentence. The same
+        # thought may still stand on its own once that exchange has ended.
+        room.clock[0] += 305
+        explorer.decisions.insert(0, ("finish", {"fit": {"basis": "interest", "evidence": [1, 2], "angle": "更喜欢简洁的版本"}}))
+        assert await room.plugin._queue_own_topic()
+        later = room.queue.await_args.args[1]
+        await set_latest_request_id(group, later.request_id)
+        await room.plugin.handle_reply_request(later)
+        assert len(room.sent) == 1
+        assert room.sent[0][0].type == "text"
+
+
+def test_one_conversation_straddling_midnight_is_not_two_nights_of_evidence():
+    from nonebot_plugin_ai_groupmate.model import StructuredMessage
+    from nonebot_plugin_ai_groupmate.agent.group_life import observe
+
+    now = datetime(2026, 10, 8, 0, 5)
+    rows = [StructuredMessage(created_at=now - timedelta(minutes=age), parts=[{"type": "text", "text": "聊聊"}],
+                              sender_id="user", platform_id=str(age)) for age in (1600, 1450, 1430, 10)]
+    life = observe(rows, [], [], now, {})
+    assert life.active_days == 1
+    assert life.restarts > 0
+    assert not life.suitable(7200)
+
+
+async def test_participation_changes_which_idea_comes_first_without_exposing_people(explorer, room):
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post
+    from nonebot_plugin_ai_groupmate.scheduled_tasks import utcnow
+    from nonebot_plugin_ai_groupmate.agent.group_life import group_life
+
+    group = room.key[1]
+    await record_post(room.key, "OneBot V11", "57312", "还差最后一笔", title="画到一半", opening=True,
+                      now=utcnow() - timedelta(hours=26))
+    await heard(group, "我的版本画了六条腿", age=25.94, reply_to_id="57312", sender="606060")
+    await heard(group, "还差最后一笔", age=25.93, reply_to_id="57312", sender="606061")
+    await heard(group, "/help", age=25.92, reply_to_id="57312")
+    await heard(group, "私聊内容", age=25.94, reply_to_id="57312", scope="private")
+    await heard(group, "其他账号", age=25.94, reply_to_id="57312", bot_id="other")
+    await heard(group, "别处的回复", age=25.94, reply_to_id="57312", platform="Elsewhere")
+    await heard(uuid4().hex, "其他群", age=25.94, reply_to_id="57312")
+    await heard(group, "新画", age=.05, sender="606060")
+    await heard(group, "", age=.049, sender="606060", parts=[{"type": "image"}])
+    await heard(group, "确实可爱")
+    for _ in range(3):
+        room.schedule.note(room.key, object())
+    aliases = {}
+    life = await group_life(room.key[0], group, "OneBot V11", aliases)
+    assert life.familiar("画到一半")
+    assert not life.familiar("更早的念头")
+    assert len(life.contacts) == 1
+    assert life.contacts[0]["发言人"] == aliases["606060"]
+    assert "606060" not in str(life.context())
+    assert "2字 → 图" in str(life.style)
+    for title in ("更早的念头", "画到一半"):
+        explorer.decisions.append(("finish", {"initiative": {
+            "kind": "view", "title": title, "thought": "改了几笔", "share": "改完居然分不清正反了",
+        }}))
+        await discover(group)
+    assert "接过话的人" in explorer.inputs[-1]
+    assert "606060" not in explorer.inputs[-1]
+    assert "我的版本画了六条腿" not in explorer.inputs[-1]
+    room.clock[0] += 120
+    assert await room.plugin._queue_own_topic()
+    assert room.queue.await_args.args[1].wake.title == "画到一半"
 
 
 @pytest.mark.parametrize("next_choice", ["wait", "try", "pass", "stale"])

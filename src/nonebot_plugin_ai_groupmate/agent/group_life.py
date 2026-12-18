@@ -1,0 +1,180 @@
+"""Learn how one room starts talking, and who actually engaged with this bot.
+
+Derived from bounded local history. Neither the account's public notebook nor
+the search provider receives these samples or speaker identities.
+"""
+
+import statistics
+from datetime import datetime, timedelta
+from dataclasses import field, dataclass
+from collections.abc import Sequence
+
+from nonebot import get_bots
+from sqlalchemy import or_, select, union_all
+from nonebot_plugin_orm import get_session
+
+from ..model import InitiativePost, StructuredMessage
+from .feedback import RETENTION, FEEDBACK_WINDOW, _local, _compact
+from ..observation import OPENING_PAUSE, MIN_OPENING_PAUSE, RECENT_ACTIVITY_SECONDS
+from ..scheduled_tasks import utcnow
+
+RECENT_LIMIT = 768
+HOUR = timedelta(hours=1)
+LONG_PAUSE = timedelta(seconds=RECENT_ACTIVITY_SECONDS)
+
+
+@dataclass
+class GroupLife:
+    style: dict = field(default_factory=dict)
+    contacts: list[dict] = field(default_factory=list)
+    present: set[str] = field(default_factory=set)
+    active_days: int = 0
+    restarts: int = 0
+    quick_turns: int = 0
+    latest_id: str | None = None
+    pauses: dict[str, int] = field(default_factory=dict)
+
+    def familiar(self, title: str) -> bool:
+        return bool(title) and any(c["话题"] == title and c["发言人"] in self.present for c in self.contacts)
+
+    def suitable(self, seconds: float) -> bool:
+        if seconds > RECENT_ACTIVITY_SECONDS:
+            return self.active_days >= 2 and self.restarts > 0
+        if seconds < OPENING_PAUSE:
+            return self.quick_turns >= 3
+        return True
+
+    def context(self, seconds: float | None = None) -> dict:
+        return {
+            "本群开口习惯": self.style, "以往这个时段有活动的天数": self.active_days,
+            "以往这个时段长时间安静后开口的次数": self.restarts,
+            "近十五分钟说过话": sorted(self.present), "曾接过我的话（引用不代表赞同）": self.contacts,
+            **({"本群已安静秒数": int(seconds)} if seconds is not None else {}),
+        }
+
+
+def _text(row: StructuredMessage) -> str:
+    return "".join(str(part.get("text", "")) for part in row.parts if part.get("type") == "text").strip()
+
+
+def _ordinary(row: StructuredMessage) -> bool:
+    return not _text(row).startswith(("!", "！", "/", "#", "?", "\\")) and bool(_shape(row))
+
+
+def _shape(row: StructuredMessage) -> str:
+    types = {part.get("type") for part in row.parts}
+    words = _text(row)
+    return (("引用+" if row.reply_to_id else "") + ("图+" if types & {"image", "mface", "face", "video"} else "")
+            + (f"{len(words)}字" if words else "")).rstrip("+")
+
+
+def _directed(row: StructuredMessage) -> bool:
+    return bool(row.reply_to_id) or any(p.get("type") == "mention" for p in row.parts)
+
+
+def _past_hours(rows: Sequence[StructuredMessage], now: datetime) -> tuple[int, int]:
+    """Count prior daily windows, including when one window straddles midnight."""
+    days: set[int] = set()
+    starts = 0
+    for i, row in enumerate(rows):
+        age = now - row.created_at
+        day = round(age / timedelta(days=1))
+        if day < 1 or abs(age - timedelta(days=day)) > HOUR:
+            continue
+        days.add(day)
+        if i and not _directed(row) and row.created_at - rows[i - 1].created_at > LONG_PAUSE:
+            starts += 1
+    return len(days), starts
+
+
+def observe(rows: Sequence[StructuredMessage], posts: Sequence[InitiativePost], replies: Sequence[StructuredMessage],
+            now: datetime, aliases: dict[str, str], prior_hours: Sequence[StructuredMessage] | None = None) -> GroupLife:
+    """Rows are ordered by local time. Replies have a separate lookback even in busy groups."""
+    life = GroupLife(latest_id=rows[-1].platform_id if rows else None)
+
+    def person(row: StructuredMessage) -> str:
+        return aliases.setdefault(row.sender_id, f"群友{len(aliases) + 1}")
+
+    starts: list[int] = []
+    life.active_days, life.restarts = _past_hours(prior_hours if prior_hours is not None else rows, now)
+    count_quotes = 0
+    for i, row in enumerate(rows):
+        at = row.created_at
+        if at >= now - LONG_PAUSE:
+            life.present.add(person(row))
+        count_quotes += int(bool(row.reply_to_id))
+        if not i or _directed(row):
+            continue
+        gap = (at - rows[i - 1].created_at).total_seconds()
+        if gap >= OPENING_PAUSE:
+            starts.append(i)
+            life.pauses[row.platform_id] = int(gap)
+        elif gap >= MIN_OPENING_PAUSE and row.sender_id != rows[i - 1].sender_id:
+            life.quick_turns += 1
+    lengths = [len(t) for i in starts if (t := _text(rows[i]))]
+    shapes = []
+    for i in starts[-6:]:
+        parts = [_shape(rows[i])]
+        for other in rows[i + 1:i + 3]:
+            if other.sender_id != rows[i].sender_id or other.created_at - rows[i].created_at > timedelta(seconds=15):
+                break
+            parts.append(_shape(other))
+        shapes.append(" → ".join(parts))
+    recent = []
+    for i in range(max(0, len(rows) - 6), len(rows)):
+        row = rows[i]
+        interval = f"隔{int((row.created_at - rows[i - 1].created_at).total_seconds())}秒 " if i else ""
+        recent.append(f"{interval}{person(row)} {_shape(row)}")
+    life.style = {"样本数": len(rows), "引用条数": count_quotes, "停顿后首条数": len(starts),
+                  "首条有字时的字数中位数": statistics.median(lengths) if lengths else None,
+                  "最近首条和连发形式": shapes, "近期发言顺序": recent}
+
+    accepted = {p.message_id: p for p in posts if not p.stopped}
+    continued = {p.continued_by: p for p in accepted.values() if p.continued_by}
+    seen = set()
+    for row in replies:
+        post = accepted.get(row.reply_to_id) if row.reply_to_id else continued.get(row.platform_id)
+        if not post or not _local(post.created_at) < row.created_at <= _local(post.created_at + FEEDBACK_WINDOW):
+            continue
+        text = _compact(_text(row))
+        if not text or not _ordinary(row) or text == _compact(post.excerpt) or (row.sender_id, post.message_id) in seen:
+            continue
+        seen.add((row.sender_id, post.message_id))
+        life.contacts.append({"发言人": person(row), "话题": post.title or post.excerpt[:40],
+                              "时间": row.created_at.isoformat(timespec="minutes"),
+                              "行为": "引用" if row.reply_to_id else "接话"})
+        if len(life.contacts) >= 12:
+            break
+    return life
+
+
+async def group_life(bot_id: str, group: str, platform: str, aliases: dict[str, str] | None = None,
+                     *, silence_seconds: float | None = None) -> GroupLife:
+    now = utcnow()
+    local_now = _local(now)
+    m = StructuredMessage
+    scope = (m.platform == platform, m.bot_id == bot_id, m.scope == "group", m.session_id == group,
+             m.sender_kind == "user", m.sender_id.not_in({bot_id, *get_bots()}),
+             m.created_at > _local(now - RETENTION), m.created_at <= local_now)
+    prior_hours = None
+    async with get_session() as db:
+        posts = (await db.scalars(select(InitiativePost).where(
+            InitiativePost.bot_id == bot_id, InitiativePost.session_id == group, InitiativePost.platform == platform,
+            InitiativePost.created_at > now - RETENTION, InitiativePost.created_at <= now,
+        ).order_by(InitiativePost.created_at.desc()).limit(40))).all()
+        rows = (await db.scalars(select(m).where(*scope).order_by(m.created_at.desc(), m.id.desc()).limit(RECENT_LIMIT))).all()
+        if len(rows) == RECENT_LIMIT and silence_seconds and silence_seconds > RECENT_ACTIVITY_SECONDS:
+            # Busy groups can fill the entire sample in one morning. Take the
+            # start of each earlier window, including a lead-in to detect gaps.
+            windows = []
+            for day in range(1, RETENTION.days):
+                at = local_now - timedelta(days=day)
+                batch = select(m.id).where(*scope, m.created_at.between(at - HOUR - LONG_PAUSE, at + HOUR))
+                windows.append(select(batch.order_by(m.created_at, m.id).limit(64).subquery().c.id))
+            history = await db.scalars(select(m).where(m.id.in_(union_all(*windows))).order_by(m.created_at, m.id))
+            prior_hours = [r for r in history if _ordinary(r)]
+        replies = (await db.scalars(select(m).where(*scope, or_(
+            m.reply_to_id.in_([p.message_id for p in posts]), m.platform_id.in_([p.continued_by for p in posts if p.continued_by]),
+        )).order_by(m.created_at.desc()).limit(64))).all() if posts else []
+    ordinary = [r for r in reversed(rows) if _ordinary(r)]
+    return observe(ordinary, posts, replies, local_now, aliases if aliases is not None else {}, prior_hours)

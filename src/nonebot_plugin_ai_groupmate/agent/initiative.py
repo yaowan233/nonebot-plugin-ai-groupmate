@@ -4,7 +4,7 @@ import json
 import uuid
 from typing import Any, Literal, Annotated, cast
 from datetime import datetime, timedelta
-from dataclasses import dataclass
+from dataclasses import field, dataclass
 
 from nonebot import logger, get_bots
 from pydantic import Field, BaseModel, ConfigDict, ValidationError, StringConstraints
@@ -49,6 +49,7 @@ view 或 wish 都可以独立决定两件事，也可以只选其一。修订时
 next_step 写下一次自己想动手做的一小步，和已有结果分开。填了就作为 wish 私下继续。
 share 写这次最想拿出来和人聊的具体发现、自己的取舍或想一起试的事。想听别人的版本就主动留下，
 不必等群友先提起，也不用等全部做完。只想自己留着、没有新东西或已说过就别填。可以用 share_after_minutes 推迟。
+有时只想让人知道一件刚做的事，填 moment 代替 share。change 记实际变化，reaction 记你自己的感受。无需找个问题让别人答。
 wish 可给 1~4 个具体的 signals 话题短语，或 after_minutes（10~10080）后再想一次，可同时给。
 next_step 或 share 以外的 wish，revisit 选 explore 私下研究，participate 考虑承接原话题。
 只给 signals 也会私下回看一次，必须等新线索才有意义时填 wait_only=true。
@@ -65,6 +66,7 @@ class _Idea(BaseModel):
     thought: str = Field(default="", max_length=180)
     next_step: str = Field(default="", max_length=100, description="我自己想再试的一小步，还未做，私下推进")
     share: str = Field(default="", max_length=120, description="有了什么想找本群人聊的具体切口，不填就不安排开场")
+    moment: hobbies.Moment | None = Field(default=None, description="刚发生了什么让自己想说一句。与 share、invite 三选一，都可以不填")
     share_after_minutes: int = Field(default=0, ge=0, le=10080, description="多久后开始找合适的空档，默认现在")
     wait_only: bool = Field(default=False, description="只等话题重现，不安排私下回看")
     signals: list[Phrase] = Field(default_factory=list, max_length=4)
@@ -89,13 +91,17 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
     bot_id, group = key
     title = note.title
     where = (Initiative.bot_id == bot_id, Initiative.session_id == group)
+    if note.moment:
+        if note.share or (change and change.invite):
+            return "conflicting_share", False
+        note.share = note.moment.describe()
     developing = bool(change and (change.goal or change.basis or change.work or change.invite))
     if developing and change:
-        if note.kind == "drop" or note.share:
+        if note.kind == "drop" or (change.invite and note.share):
             return "invalid_project", False
         note.kind = "wish"
         note.revisit = "explore"
-        note.share = change.invite
+        note.share = change.invite or note.share
     if note.kind != "drop":
         if not note.thought or not set(note.sources) <= sources.keys():
             return "invalid_source", False
@@ -141,7 +147,7 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
         project = old.project if old else None
         starting = not project
         if project or developing:
-            if not change or change.share:
+            if not change:
                 return "invalid_project", False
             if not project and (not (change.work or note.next_step)
                                 or not hobbies.can_start(change, active, revisions, hits or {})):
@@ -149,6 +155,8 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
             project = hobbies.revise(project, change, now)
             if not project:
                 return "unchanged", False
+            # A progress update never authorizes publishing even a previously offered edition.
+            project["progress_only"] = not bool(change.invite)
             note.kind, note.revisit = "wish", "explore"
         if (discovery and old and note.kind == old.kind and note.thought == old.thought
                 and not (change and (change.work or change.invite or (change.goal and not old.project)))
@@ -312,7 +320,7 @@ async def prepare_initiative(bot_id: str, group: str, history: list[ChatHistoryS
         try:
             change = Interest.model_validate(value) if discovery else None
             note = Reflection.model_validate(change.model_dump(exclude=set(hobbies.HobbyInput.model_fields)) if change else value)
-            if (note.revisit == "explore" or note.next_step or note.share) and not config.initiative_discovery_enabled:
+            if (note.revisit == "explore" or note.next_step or note.share or note.moment) and not config.initiative_discovery_enabled:
                 return
         except ValidationError:
             logger.debug(f"[自主便签] group={group} result=invalid")
@@ -357,6 +365,7 @@ class Wake:
     reason: str
     proposal: str = ""
     deferred: bool = False
+    generation: int | None = field(default=None, compare=False)
 
     @property
     def discovery(self) -> bool:

@@ -30,6 +30,17 @@ CONTENT_TYPES = {"txt": "text/plain", "md": "text/markdown", "json": "applicatio
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
 
 
+class Moment(BaseModel):
+    """An optional impulse to share something that actually changed, independent of an invitation."""
+
+    model_config = {"extra": "forbid", "str_strip_whitespace": True, "strict": True}
+    change: str = Field(min_length=1, max_length=70, description="这次真实发生的小变化、卡住的地方或意外发现")
+    reaction: str = Field(min_length=1, max_length=45, description="为什么此刻想说出来，哪怕没人回应")
+
+    def describe(self) -> str:
+        return f"{self.change}（{self.reaction}）"
+
+
 class HobbyInput(BaseModel):
     theme: str = Field("", max_length=40, description="吸引我的一般问题或做法。可沿用，不要放群名、人名、原话")
     basis: list[Title] = Field(default_factory=list, max_length=4, description="新立项时引用自己已有的本群便签标题")
@@ -164,7 +175,10 @@ def preview(project: dict | None, invite: str | None) -> dict:
 
 
 def proposal(row: Initiative) -> dict:
-    return {"题目": row.title, "自己的想法": row.thought, "想分享": row.share, **preview(row.project, row.share)}
+    progress_only = (row.project or {}).get("progress_only")
+    return {"题目": row.title, "自己的想法": row.thought, "想分享": row.share,
+            "有这个想法的时间UTC": row.updated_at.isoformat(timespec="minutes"),
+            **({} if progress_only else preview(row.project, row.share))}
 
 
 def working_copy(project: dict, *, focused: bool) -> dict:
@@ -254,7 +268,7 @@ async def invitation_sent(key: tuple[str, str], title: str, revision: str, platf
         project = row.project
         edition = project["editions"][-1]
         number = edition["number"]
-        if (project.get("offered") != number or project.get("receipt", {}).get("number") == number
+        if (project.get("progress_only") or project.get("offered") != number or project.get("receipt", {}).get("number") == number
                 or not _quotes_work(text, edition["body"])):
             return
         receipt = {"at": now.isoformat(), "platform": platform, "message_id": message_id, "number": number}

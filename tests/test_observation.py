@@ -39,6 +39,32 @@ def test_discovery_can_reflect_on_a_quiet_group_once_without_consuming_a_reply(s
     assert observer.take_discovery(allowed) is None
 
 
+def test_only_timing_survives_overnight_and_any_new_activity_invalidates_a_decision(schedule):
+    observer, now = schedule
+    observer.note(KEY, "private payload")
+    first = observer.windows[KEY].generation
+    now[0] += 9 * 3600
+    assert observer.take_due(lambda _: True) is None
+    assert KEY not in observer.watches
+    assert "private payload" not in repr(observer.windows)
+    assert observer.in_lull(KEY, first)
+    observer.note_activity(KEY)
+    assert KEY not in observer.watches
+    assert not observer.in_lull(KEY)
+    now[0] += 1800
+    assert observer.in_lull(KEY)
+    assert not observer.in_lull(KEY, first)
+    observer.note(KEY, "stop", disengaged=True)
+    observer.note_activity(KEY)
+    assert KEY not in observer.windows
+    observer.note(KEY, "asked", addressed=True)
+    observer.note(KEY, "chat")
+    now[0] += 86401
+    assert not observer.in_lull(KEY)
+    observer.take_due(lambda _: True)
+    assert KEY not in observer.windows
+
+
 def test_time_new_messages_and_recent_activity_are_all_required(schedule):
     observer, now = schedule
     allowed = Mock(return_value=True)

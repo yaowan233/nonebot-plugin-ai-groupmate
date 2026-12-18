@@ -68,7 +68,7 @@ from .memory import (
     CollectionEmbeddingConfigMismatchError,
 )
 from .concurrency import agent_run_gate, maintenance_gate, background_image_gate
-from .observation import GLOBAL_DISCOVERY_INTERVAL, RECENT_PARTICIPATION_SECONDS, ObservationSchedule
+from .observation import OPENING_PAUSE, RECENT_ACTIVITY_SECONDS, GLOBAL_DISCOVERY_INTERVAL, RECENT_PARTICIPATION_SECONDS, ObservationSchedule
 from .drawing_poll import poll_drawing_jobs, stop_drawing_jobs, start_drawing_jobs
 from .shared_cards import MAX_CARD_TEXT, save_card_links, parse_shared_segment
 from .database_poll import guard_database_poll
@@ -538,14 +538,15 @@ async def _queue_due_wish() -> bool:
 def _opening_allowed(key: tuple[str, str], wake: Wake | None = None) -> bool:
     return (plugin_config.initiative_enabled and plugin_config.initiative_discovery_enabled
             and (not wake or not wake.public_opening or plugin_config.initiative_discovery_web_enabled)
-            and _observation_schedule.in_lull(key)
+            and _observation_schedule.in_lull(key, wake.generation if wake else None)
             and participation.state(key).unanswered == 0)
 
 
 async def _queue_own_topic() -> bool:
+    from .agent.group_life import group_life
     from .agent.public_discovery import pending_openings
 
-    candidates = [key for key in reversed(_observation_schedule.watches)
+    candidates = [key for key in reversed(_observation_schedule.windows)
                   if _opening_allowed(key) and _observation_allowed(key)]
     if not candidates:
         return False
@@ -554,15 +555,36 @@ async def _queue_own_topic() -> bool:
         ready = await pending_openings(list(dict.fromkeys(bot for bot, _ in candidates)), datetime.datetime.now())
         proposals.extend(Wake(key, "", ready[key[0]], "public") for key in candidates if key[0] in ready)
     histories = {}
+    profiles = {}
+    ready_turns: list[tuple[int, Wake]] = []
     for wake in proposals:
-        watch = _observation_schedule.watches.get(wake.key)
+        watch = _observation_schedule.windows.get(wake.key)
         if not watch or not _opening_allowed(wake.key, wake) or not _observation_allowed(wake.key):
             continue
-        if (watch.reviewed_opening == wake.revision if wake.public_opening else wake.revision in watch.reviewed_shares):
+        gap = _observation_schedule.clock() - watch.last_activity
+        if wake.public_opening:
+            if watch.reviewed_opening == wake.revision:
+                continue
+        elif watch.review_key(wake.revision, wake.deferred, gap) in watch.reviewed_shares:
             continue
+        wake = replace(wake, generation=watch.generation)
+        platform = adapter_name(get_bots().get(wake.key[0]))
+        # A short pause can use the usual review. Earlier or much later needs
+        # evidence of that rhythm in this very room before spending a model call.
+        if not OPENING_PAUSE <= gap <= RECENT_ACTIVITY_SECONDS or len(proposals) > 1:
+            if wake.key not in profiles:
+                profiles[wake.key] = await group_life(*wake.key, platform, silence_seconds=gap)
+            if not profiles[wake.key].suitable(gap):
+                watch.reconsider_at = watch.last_activity + OPENING_PAUSE if gap < OPENING_PAUSE else _observation_schedule.clock() + 1800
+                continue
         if wake.key not in histories:
-            histories[wake.key] = await recent_feedback(wake.key, adapter_name(get_bots().get(wake.key[0])))
+            histories[wake.key] = await recent_feedback(wake.key, platform)
         if not opening_allowed(histories[wake.key], now=utcnow(), title=wake.title):
+            continue
+        familiar = wake.key in profiles and profiles[wake.key].familiar(wake.title)
+        ready_turns.append((int(familiar), wake))
+    for _, wake in sorted(ready_turns, key=lambda pair: pair[0], reverse=True):
+        if not _opening_allowed(wake.key, wake) or not _observation_allowed(wake.key):
             continue
         if await _queue_independent_turn(wake.key, wake):
             _observation_schedule.next_wake = _observation_schedule.clock() + 300
@@ -1662,7 +1684,12 @@ async def handle_message(
         and resolve_group_reply_probability(session.scene.id) > 0
     )
     if is_group and is_new_text_message and not track_observation and not sender_is_connected_bot:
-        _observation_schedule.interrupted((bot_id, session.scene.id))
+        if (imgs and plugin_config.proactive_observation_enabled and not command_like
+                and not (explicit_to_me or disengaged or has_at_mention or reply_id)
+                and resolve_group_reply_probability(session.scene.id) > 0):
+            _observation_schedule.note_activity((bot_id, session.scene.id))
+        else:
+            _observation_schedule.interrupted((bot_id, session.scene.id))
     pending_input = (is_group and not command_like and not disengaged and (not has_at_mention or explicit_to_me)
                      and _input_batch_key(bot_id, session.scene.id, user_id, reply_id) in _input_batcher.pending)
     if should_reply or track_observation or pending_input:
@@ -2454,19 +2481,22 @@ async def handle_reply_request(request: ReplyRequest) -> None:
 
                 if not _opening_allowed(participation_key, wake):
                     return
-                watch = _observation_schedule.watches[participation_key]
+                watch = _observation_schedule.windows[participation_key]
+                gap = _observation_schedule.clock() - watch.last_activity
                 if wake.public_opening:
                     if watch.reviewed_opening == wake.revision:
                         return
                     watch.reviewed_opening = wake.revision
                 else:
-                    if wake.revision in watch.reviewed_shares:
+                    review_key = watch.review_key(wake.revision, wake.deferred, gap)
+                    if review_key in watch.reviewed_shares:
                         return
-                    watch.reviewed_shares.add(wake.revision)
+                    watch.reviewed_shares.add(review_key)
                 charge = uses_global_model_quota and not has_group_model_config(session.scene.id)
                 angle = await asyncio.wait_for(
                     review_opening(*participation_key, platform=adapter_name(bot), revision=wake.revision,
                                    share=None if wake.public_opening else wake,
+                                   silence_seconds=gap,
                                    request_id=request_id, plan=plan, quota_limit=group_quota_limit if charge else 0),
                     timeout=plugin_config.agent_timeout_seconds,
                 )
@@ -2478,7 +2508,9 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                     focus = wake.proposal
                 if not focus or not _opening_allowed(participation_key, wake):
                     return
-                focus += "\n本群有过的共同兴趣或互动（只作参考，不复述）：" + angle
+                if source := post_context.get():
+                    post_context.set(replace(source, anchor=angle.anchor))
+                focus += "\n本群的前情和此刻节奏（仅供参考，勿照念）\n" + angle.context
             elif wake:
                 if not plugin_config.initiative_enabled or not await claim_wake(wake, utcnow()):
                     return
