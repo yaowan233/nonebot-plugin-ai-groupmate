@@ -1,0 +1,301 @@
+"""Exercise real private note, queue, review and receipt interfaces with isolated stores."""
+
+from uuid import uuid4
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import update
+
+
+@pytest.fixture
+def scope(monkeypatch):
+    from nonebot_plugin_ai_groupmate import plugin_config
+
+    monkeypatch.setattr(plugin_config, "initiative_enabled", True)
+    monkeypatch.setattr(plugin_config, "initiative_discovery_enabled", True)
+    monkeypatch.setattr(plugin_config, "proactive_observation_enabled", True)
+    return uuid4().hex, uuid4().hex
+
+
+async def prepare(key: tuple[str, str], focus=""):
+    from nonebot_plugin_ai_groupmate.agent.initiative import prepare_initiative
+
+    return await prepare_initiative(*key, [], request_id=None, bot_name="光", discovery=True, platform="demo", focus=focus)
+
+
+async def note(key, title, thought, **fields):
+    meta, _ = await prepare(key, title)
+    await meta.on_complete({"kind": "view", "title": title, "thought": thought, **fields})
+
+
+async def saved(key, title):
+    from nonebot_plugin_orm import get_session
+
+    from nonebot_plugin_ai_groupmate.model import Initiative
+
+    async with get_session() as db:
+        return await db.get(Initiative, (*key, title))
+
+
+async def earlier(key, title):
+    from nonebot_plugin_orm import get_session
+
+    from nonebot_plugin_ai_groupmate.model import Initiative
+    from nonebot_plugin_ai_groupmate.scheduled_tasks import utcnow
+
+    async with get_session() as db:
+        await db.execute(update(Initiative).where(
+            Initiative.bot_id == key[0], Initiative.session_id == key[1], Initiative.title == title,
+        ).values(updated_at=utcnow() - timedelta(days=2)))
+        await db.commit()
+
+
+async def seed(key):
+    await note(key, "初稿", "先试着让两个部分互换")
+    await earlier(key, "初稿")
+    await note(key, "第二稿", "隔一阵又想试试逆序")
+
+
+async def test_repeat_can_be_recognised_without_importing_another_rooms_material(scope, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import initiative
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, claim_wake, prune_initiatives
+
+    bot, group = scope
+    monkeypatch.setattr(initiative, "get_bots", lambda: {bot: object()})
+    elsewhere = (bot, uuid4().hex)
+    await note(elsewhere, "不能跨群的题目", "某个人的小秘密", theme="交换视角")
+    await earlier(elsewhere, "不能跨群的题目")
+    await note(scope, "步子", "这次从反面开始", theme="交换视角")
+    _, local = await prepare(scope)
+    assert "反复线索" in local
+    assert "某个人的小秘密" not in local
+    assert "不能跨群的题目" not in local
+    assert elsewhere[1] not in local
+    sibling = (uuid4().hex, group)
+    await note(sibling, "步子", "不同账号", theme="交换视角")
+    assert "反复线索" not in (await prepare(sibling))[1]
+    await prune_initiatives()
+    due = [w for w in await due_wakes([bot], utcnow()) if w.key == scope]
+    assert len(due) == 1
+    assert due[0].discovery
+    assert await claim_wake(due[0], utcnow())
+    assert not await claim_wake(due[0], utcnow())
+    await prune_initiatives()
+    assert not any(w.key == scope for w in await due_wakes([bot], utcnow()))
+    await note(scope, "另一面", "排出前后两段", basis=["步子"], goal="交换视角后还认得出来吗",
+               work="甲在门内，乙在门外。互换后，门消失了。", next_step="试试去掉角色名字")
+    item = await saved(scope, "另一面")
+    assert item
+    assert item.project
+
+
+async def test_hobbies_need_repeated_evidence_and_make_bounded_durable_revisions(scope):
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, claim_wake
+
+    await note(scope, "初稿", "想试一下")
+    proposal = {"goal": "探索顺序", "work": "先是风，后是雨。", "next_step": "换一次顺序"}
+    for basis in (["初稿"], ["初稿", "初稿"], ["初稿", "不存在"]):
+        await note(scope, "回环", "真的动手了", basis=basis, **proposal)
+        assert not await saved(scope, "回环")
+    await seed(scope)
+    await note(scope, "回环", "第一版", basis=["初稿", "第二稿"], **proposal)
+    item = await saved(scope, "回环")
+    assert item
+    assert item.project
+    assert item.kind == "wish"
+    assert item.project["goal"] == "探索顺序"
+    assert item.expires_at > utcnow() + timedelta(days=30)
+    due = next(w for w in await due_wakes([scope[0]], utcnow() + timedelta(hours=12)) if w.title == "回环")
+    assert due.discovery
+    assert await claim_wake(due, utcnow() + timedelta(hours=12))
+    assert "先是风，后是雨。" in (await prepare(scope, "回环"))[1]
+    assert "先是风，后是雨。" not in (await prepare((scope[0], uuid4().hex)))[1]
+    for i in range(6):
+        await note(scope, "回环", f"改到{i}", work=f"第{i}次变奏，雨后起风。", next_step="再删一行")
+    final = await saved(scope, "回环")
+    assert final
+    assert final.project
+    editions = final.project["editions"]
+    assert len(editions) == 4
+    assert editions[0]["body"] == proposal["work"]
+    assert editions[-1]["number"] == 7
+    assert "第5次变奏" in editions[-1]["body"]
+    await note(scope, "回环", "改名重复", work=editions[-1]["body"], next_step="再删一行")
+    after = await saved(scope, "回环")
+    assert after
+    assert after.revision == final.revision
+
+
+async def test_only_a_claimed_current_edition_with_a_receipt_reaches_the_workspace(scope, tmp_path, monkeypatch):
+    from nonebot_plugin_ai_groupmate import agent, plugin_config
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, claim_wake, claim_share, stop_wishes, pending_shares
+    from nonebot_plugin_ai_groupmate.agent.file_workspace import FileWorkspace
+
+    monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
+    monkeypatch.setattr(plugin_config, "agent_file_tools_enabled", True)
+    files = FileWorkspace(tmp_path / "agent_files", session_id=scope[1], user_id="participant", bot_id=scope[0], is_private=False)
+    await seed(scope)
+    fields = {"goal": "两次想法做成一件东西", "basis": ["初稿", "第二稿"], "invite": "自由改一处", "next_step": "再作一次变换"}
+    await note(scope, "变换", "不应展示", work="⟦受保护的任务引用⟧", **fields)
+    await note(scope, "变换", "还没写成", **fields)
+    assert not await saved(scope, "变换")
+    await note(scope, "变换", "旧稿", work="向前推动一步", **fields)
+    stale, = await pending_shares([scope], utcnow())
+    await note(scope, "变换", "新版", work="向后退两步", invite="自由改一处", next_step="待续", share_after_minutes=20)
+    assert not await claim_share(stale, utcnow())
+    assert not await pending_shares([scope], utcnow())
+    now = utcnow() + timedelta(minutes=21)
+    fresh, = await pending_shares([scope], now)
+
+    async def confirm(revision, message_id):
+        await record_post(scope, "demo", message_id, "向后退两步，想请大家改一处", title="变换", opening=True, now=now, revision=revision)
+
+    await confirm(fresh.revision, "291")
+    assert await claim_share(fresh, now)
+    assert not await claim_share(fresh, now)
+    await confirm(stale.revision, "292")
+    await confirm(fresh.revision, "")
+    await record_post(scope, "demo", "301", "临时换了个话题", title="变换", opening=True, now=now, revision=fresh.revision)
+    assert not files.list()
+    await confirm(fresh.revision, "293")
+    await confirm(fresh.revision, "293")
+    await confirm(fresh.revision, "294")
+    published, = files.list()
+    assert files.read(published.file_id).decode() == "向后退两步"
+    row = await saved(scope, "变换")
+    assert row
+    assert row.project
+    assert row.project["receipt"]["message_id"] == "293"
+    assert row.wake_at
+    assert row.feedback_at
+    assert row.wake_at > row.feedback_at
+    review, = await due_wakes([scope[0]], row.feedback_at)
+    assert review.reason == "feedback"
+    assert await claim_wake(review, row.feedback_at)
+    assert not await claim_wake(review, row.feedback_at)
+    future, = await due_wakes([scope[0]], row.wake_at)
+    assert future.reason == "explore_time"
+    await note(scope, "变换", "想重复发", invite="有谁再改一下")
+    assert not await pending_shares([scope], utcnow())
+    await stop_wishes(scope)
+    assert not await claim_wake(future, row.wake_at)
+    assert not await saved(scope, "变换")
+    assert len(files.list()) == 1
+
+
+async def test_full_shared_storage_keeps_private_work_and_does_not_evict_another_member(scope, tmp_path, monkeypatch):
+    from nonebot_plugin_ai_groupmate import agent, plugin_config
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, claim_share, pending_shares
+    from nonebot_plugin_ai_groupmate.agent.file_workspace import FileWorkspace
+
+    monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
+    monkeypatch.setattr(plugin_config, "agent_workspace_group_files", 1)
+    monkeypatch.setattr(plugin_config, "agent_file_tools_enabled", True)
+    files = FileWorkspace(tmp_path / "agent_files", session_id=scope[1], user_id="peer", bot_id=scope[0], is_private=False)
+    other = files.save(b"preserve me", "existing.md")
+    await seed(scope)
+    await note(scope, "留白", "想试试一起写", goal="压成两行", basis=["第二稿", "初稿"], work="起点\n终点", invite="中间加点什么")
+    offer, = await pending_shares([scope], utcnow())
+    assert await claim_share(offer, utcnow())
+    await record_post(scope, "demo", "345", "起点 终点，中间加点什么", title=offer.title, opening=True, now=utcnow(), revision=offer.revision)
+    item = await saved(scope, "留白")
+    assert item
+    assert item.project
+    assert item.feedback_at
+    assert "file_id" not in item.project["receipt"]
+    assert item.project["editions"][-1]["body"] == "起点\n终点"
+    assert not await pending_shares([scope], utcnow())
+    assert len(files.list()) == 1
+    assert files.read(other.file_id) == b"preserve me"
+
+
+async def test_time_separated_views_need_not_share_a_keyword_to_be_considered_together(scope, monkeypatch):
+    from nonebot_plugin_ai_groupmate import plugin_config
+    from nonebot_plugin_ai_groupmate.agent import initiative
+
+    monkeypatch.setattr(initiative, "get_bots", lambda: {scope[0]: object()})
+    await seed(scope)
+    assert "反复线索" not in (await prepare(scope))[1]
+    monkeypatch.setattr(plugin_config, "initiative_discovery_enabled", False)
+    await initiative.prune_initiatives()
+    assert not await initiative.due_wakes([scope[0]], initiative.utcnow())
+    monkeypatch.setattr(plugin_config, "initiative_discovery_enabled", True)
+    await initiative.prune_initiatives()
+    await initiative.prune_initiatives()
+    review, = await initiative.due_wakes([scope[0]], initiative.utcnow())
+    assert review.title == "第二稿"
+    assert review.reason == "reflect"
+    assert await initiative.claim_wake(review, initiative.utcnow())
+    await note(scope, "第二稿", "看来是巧合，不继续")
+    await initiative.prune_initiatives()
+    assert not await initiative.due_wakes([scope[0]], initiative.utcnow())
+
+
+async def test_same_note_must_have_distinct_attempts_over_time_and_cannot_be_overwritten_by_a_chat(scope):
+    from nonebot_plugin_ai_groupmate.agent.initiative import prepare_initiative
+
+    await note(scope, "映射", "先改顺序", kind="wish", next_step="打乱")
+    await note(scope, "映射", "又换了一次", kind="wish", next_step="还原")
+    assert "反复线索" not in (await prepare(scope))[1]
+    group = scope[0], uuid4().hex
+    await note(group, "曲线", "先画一个圆")
+    await earlier(group, "曲线")
+    await note(group, "曲线", "第二次把圆拆开")
+    assert "反复线索" in (await prepare(group))[1]
+    await note(group, "曲线", "有了新的办法", basis=["曲线"], goal="慢慢做成一组变换", work="开始 → 结束")
+    meta, prompt = await prepare_initiative(group[0], group[1], [], request_id=None, bot_name="光", speaker="member")
+    assert "开始 → 结束" not in prompt
+    await meta.on_complete({"kind": "drop", "title": "曲线"})
+    assert await saved(group, "曲线")
+    await note(group, "曲线", "", kind="drop")
+    assert not await saved(group, "曲线")
+
+
+async def test_structured_work_must_be_valid_and_can_be_edited_in_its_original_format(scope, monkeypatch, tmp_path):
+    import json
+
+    from nonebot_plugin_ai_groupmate import agent, plugin_config
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, claim_share, pending_shares
+    from nonebot_plugin_ai_groupmate.agent.file_workspace import FileWorkspace
+
+    monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
+    monkeypatch.setattr(plugin_config, "agent_file_tools_enabled", True)
+    await seed(scope)
+    fields = {"basis": ["初稿", "第二稿"], "goal": "变换的步骤"}
+    await note(scope, "转换", "填了一半", **fields, work='{"x":', work_format="json")
+    await note(scope, "转换", "不能指定路径", **fields, work="一行", work_format="../../secret")
+    assert not await saved(scope, "转换")
+    await note(scope, "转换", "第一次", **fields, work='{"x": 2}', work_format="json")
+    await note(scope, "转换", "再走一步", work='{"x": 3}', invite="试试其他方向")
+    offer, = await pending_shares([scope], utcnow())
+    assert await claim_share(offer, utcnow())
+    await record_post(scope, "demo", "678", '{"x": 3} 试试其他方向', title=offer.title, opening=True, now=utcnow(), revision=offer.revision)
+    files = FileWorkspace(tmp_path / "agent_files", session_id=scope[1], user_id="peer", bot_id=scope[0], is_private=False)
+    published, = files.list()
+    assert published.name == "转换 v2.json"
+    assert json.loads(files.read(published.file_id)) == {"x": 3}
+    assert not files.can_delete(published.owner_key)
+
+
+async def test_only_new_work_renews_a_project_after_it_stalls(scope):
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes
+
+    await seed(scope)
+    await note(scope, "复试", "还想试试", basis=["初稿", "第二稿"], goal="验证第一步", next_step="先选一个标记")
+    first = await saved(scope, "复试")
+    assert first
+    await note(scope, "复试", "改一改计划", next_step="缩小范围")
+    await note(scope, "复试", "再改一改计划", next_step="再缩小范围", after_minutes=20)
+    paused = await saved(scope, "复试")
+    assert paused
+    assert paused.expires_at == first.expires_at
+    assert not await due_wakes([scope[0]], utcnow() + timedelta(days=1))
+    await note(scope, "复试", "亲手试了", work="## 对照\n\n左三，右二。", work_format="md", next_step="换一下顺序")
+    active = await saved(scope, "复试")
+    assert active
+    assert active.expires_at > first.expires_at
+    assert active.wake_at
+    assert active.wake_reason == "explore_time"

@@ -651,13 +651,17 @@ async def test_superseded_or_expired_opener_cannot_be_claimed_and_new_ones_respe
     notebook.ainvoke.assert_not_awaited()
 
 
-@pytest.mark.parametrize("local", [False, True])
-async def test_own_topic_starts_in_a_lull_without_a_request_and_never_broadcasts(explorer, notebook, monkeypatch, local):
+@pytest.mark.parametrize("local", [False, True, "project"])
+async def test_own_topic_starts_in_a_lull_without_a_request_and_never_broadcasts(
+        explorer, notebook, monkeypatch, tmp_path, local):
+    from nonebot_plugin_orm import get_session
     from nonebot_plugin_alconna import UniMessage
 
     import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate.model import Initiative
     from nonebot_plugin_ai_groupmate.observation import ObservationSchedule
     from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow
     from nonebot_plugin_ai_groupmate.agent.public_discovery import poll_public_discovery
 
     bot = SimpleNamespace(self_id="bot", adapter=SimpleNamespace(get_name=lambda: "OneBot V11"))
@@ -684,8 +688,26 @@ async def test_own_topic_starts_in_a_lull_without_a_request_and_never_broadcasts
     await heard(group, "上次接句子太好玩了，再来", age=26, sender="8844123")
     if local:
         monkeypatch.setattr(plugin.plugin_config, "initiative_discovery_web_enabled", False)
+        intention = {"share": "想试试让别人接下半句"}
+        if local == "project":
+            monkeypatch.setattr(plugin.plugin_config, "agent_file_tools_enabled", True)
+            explorer.decisions.append(("finish", {"initiative": {
+                "kind": "view", "title": "白天", "thought": "想写没有结尾的短句", "theme": "留一半",
+            }}))
+            await discover(group)
+            async with get_session() as db:
+                first = await db.get(Initiative, ("bot", group, "白天"))
+                assert first
+                first.updated_at = utcnow() - timedelta(hours=2)
+                await db.commit()
+            explorer.decisions.append(("finish", {"initiative": {
+                "kind": "view", "title": "晚上", "thought": "我又刻意留下了空白", "theme": "留一半",
+            }}))
+            await discover(group)
+            intention = {"basis": ["晚上"], "goal": "做一组可接续的短句", "work": "把夜色裁成邮票，贴在窗上。",
+                             "invite": "想试试让别人接下半句", "next_step": "换一个场景", "after_minutes": 240}
         explorer.decisions.append(("finish", {"initiative": {
-            "kind": "view", "title": "夜晚", "thought": "把夜色裁成邮票", "share": "想试试让别人接下半句",
+            "kind": "view", "title": "夜晚", "thought": "把夜色裁成邮票", **intention,
         }}))
         await discover(group)
     else:
@@ -750,6 +772,40 @@ async def test_own_topic_starts_in_a_lull_without_a_request_and_never_broadcasts
     await discover(group)
     assert "夜色裁成邮票" in explorer.inputs[-1]
     assert "有人引用" in explorer.inputs[-1]
+    if local == "project":
+        from nonebot_plugin_ai_groupmate.agent import discovery
+        from nonebot_plugin_ai_groupmate.agent.initiative import due_wakes
+        from nonebot_plugin_ai_groupmate.agent.file_workspace import FileWorkspace
+
+        assert "贴在窗上" in explorer.inputs[-2]
+        assert "贴在窗上" in explorer.inputs[-3]
+        files = FileWorkspace(tmp_path / "agent_files", session_id=group, user_id="member", bot_id="bot", is_private=False)
+        published, = files.list()
+        assert files.read(published.file_id).decode() == "把夜色裁成邮票，贴在窗上。"
+        assert not FileWorkspace(tmp_path / "agent_files", session_id=other, user_id="member",
+                                 bot_id="bot", is_private=False).list()
+        later = utcnow() + timedelta(minutes=14)
+        feedback_wake, = [w for w in await due_wakes(["bot"], later) if w.key == ("bot", group)]
+        assert feedback_wake.reason == "feedback"
+        assert feedback_wake.discovery
+        monkeypatch.setattr(discovery, "utcnow", lambda: later)
+        explorer.decisions.append(("finish", {"initiative": {
+            "kind": "wish", "title": "夜晚", "thought": "更喜欢寄给未来的感觉",
+            "work": "把夜色裁成邮票，寄往尚未到来的清晨。", "next_step": "试试另一种时间",
+        }}))
+        await discovery.discover_interests("bot", group, platform="OneBot V11", request_id=None, wake=feedback_wake)
+        assert "对本群第1版邀请的直接回应" in explorer.inputs[-1]
+        assert "我接一句，寄给明天" in explorer.inputs[-1]
+        async with get_session() as db:
+            item = await db.get(Initiative, ("bot", group, "夜晚"))
+            assert item
+            assert item.project
+            assert item.project["receipt"]["file_id"] == published.file_id
+            assert item.project["editions"][-1]["number"] == 2
+            assert item.feedback_at is None
+        assert "尚未到来的清晨" not in await thoughts(group)
+        assert len(files.list()) == 1
+        send.assert_awaited_once()
     queue.reset_mock()
     enabled.add(other)
     clock[0] += 305
@@ -1005,3 +1061,78 @@ async def test_unrelated_observation_cannot_pick_an_unreviewed_public_topic(expl
                                              group_members=[], proactive_observation=True)
     assert explorer.tools[-1] == {"reply_user", "finish"}
     assert "秋天关进信箱" not in explorer.inputs[-1]
+
+
+async def test_public_hobby_survives_a_break_and_shares_only_the_selected_edition(explorer, notebook, tmp_path, monkeypatch):
+    from nonebot_plugin_orm import get_session
+
+    from nonebot_plugin_ai_groupmate import plugin_config
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+    from nonebot_plugin_ai_groupmate.model import Initiative
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, prepare_initiative
+    from nonebot_plugin_ai_groupmate.agent.file_workspace import FileWorkspace
+
+    monkeypatch.setattr(plugin_config, "agent_file_tools_enabled", True)
+    start = datetime.now() - timedelta(days=24)
+    key = ("bot", uuid4().hex)
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "线条的方向"}),
+        ("remember_public_interest", {"source": 1, "thought": "喜欢看两条线分开又合拢", "goal": "用文字表现运动"}),
+        ("choose_public_query", {"mode": "develop", "query": "做一组方向标记", "follow": 1}),
+        ("remember_public_interest", {"source": 0, "theme": "会走路的符号", "thought": "第一次画出一个分岔",
+                                      "work": "只给自己看的第一稿", "next_step": "试试让它绕回起点"}),
+    ])
+    await public.poll_public_discovery(now=start)
+    await public.poll_public_discovery(now=start + timedelta(hours=7))
+    assert not await public.pending_openings(["bot"], start + timedelta(hours=7))
+    assert "只给自己看的第一稿" not in await public.public_interest_context("bot")
+    for i in range(7):
+        explorer.decisions.extend([
+            ("choose_public_query", {"mode": "develop", "query": f"偶然的新念头{i}"}),
+            ("remember_public_interest", {"source": 0, "thought": f"刚想到的另外一件事{i}"}),
+        ])
+        await public.poll_public_discovery(now=start + timedelta(days=1, hours=7*i))
+    now = datetime.now()
+    explorer.decisions.extend([
+        ("choose_public_query", {"mode": "develop", "query": "再试一条折线", "follow": 1}),
+        ("remember_public_interest", {"source": 0, "thought": "这次可以循环了", "work": "→ ↓\n↑ ←", "invite": "给四个方向各加一个停靠点"}),
+    ])
+    await public.poll_public_discovery(now=now)
+    assert "只给自己看的第一稿" in explorer.inputs[-1]
+    assert "偶然的新念头" not in explorer.inputs[-2]
+    revision = (await public.pending_openings(["bot"], now))["bot"]
+    assert await public.shared_edition("bot", revision) is None
+    assert "→ ↓" not in await public.public_interest_context("bot")
+    assert "→ ↓" in await public.reserve_opening_review("bot", revision, now)
+    assert await public.shared_edition("bot", revision) is None
+    focus = await public.claim_opening("bot", revision, now)
+    assert "→ ↓" in focus
+    assert "第一稿" not in focus
+    assert "停靠点" in focus
+    assert await public.shared_edition("other", revision) is None
+    files = FileWorkspace(tmp_path / "agent_files", session_id=key[1], user_id="reader", bot_id="bot", is_private=False)
+    assert not files.list()
+    await record_post(key, "OneBot V11", "17621", "→ ↓\n↑ ← 想一起加个停靠点么", title="", opening=True, now=utcnow(), revision=revision)
+    published, = files.list()
+    assert files.read(published.file_id).decode() == "→ ↓\n↑ ←"
+    async with get_session() as db:
+        item = await db.get(Initiative, (*key, "会走路的符号"))
+        assert item
+        assert item.project
+        assert len(item.project["editions"]) == 1
+        assert item.project["receipt"]["number"] == 2
+        assert item.feedback_at
+    meta, private = await prepare_initiative(*key, [], request_id=None, bot_name="光", discovery=True, focus="会走路的符号")
+    assert "第一稿" not in private
+    await meta.on_complete({"kind": "wish", "title": "会走路的符号", "thought": "用不同的方向",
+                            "work": "只属于群友的新版", "next_step": "看看图案"})
+    explorer.decisions.extend([
+        ("choose_public_query", {"mode": "develop", "query": "续一组", "follow": 1}),
+        ("remember_public_interest", {"source": 0, "thought": "转一下", "work": "↑ →\n← ↓", "invite": "再聊聊"}),
+    ])
+    await public.poll_public_discovery(now=now + timedelta(days=2))
+    assert "只属于群友的新版" not in explorer.inputs[-1]
+    assert "→ ↓" in explorer.inputs[-1]
+    assert not await public.pending_openings(["bot"], now + timedelta(days=2))
+    notebook.ainvoke.assert_awaited_once()

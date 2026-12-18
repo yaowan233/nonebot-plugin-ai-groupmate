@@ -2066,7 +2066,8 @@ async def handle_reply_request(request: ReplyRequest) -> None:
     delivered = [False]
     delivered_token = confirmed_turn_delivery.set(delivered)
     post_token = post_context.set(
-        PostContext(adapter_name(bot), wake.title if wake else "", bool(wake))
+        PostContext(adapter_name(bot), wake.title if wake else "", bool(wake),
+                    wake.revision if wake and wake.opening else "")
         if autonomous and proactive_observation and not discovery and plugin_config.initiative_enabled else None
     )
     previous_sent = participation.state(participation_key).last_sent

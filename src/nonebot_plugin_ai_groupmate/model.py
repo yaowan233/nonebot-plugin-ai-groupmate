@@ -546,6 +546,10 @@ class Initiative(NulSafeModel):
     kind: Mapped[str] = mapped_column(String(16))
     thought: Mapped[str] = mapped_column(Text)
     progress: Mapped[list[str] | None] = mapped_column(JSON)
+    theme: Mapped[str | None] = mapped_column(String(40))
+    first_attempt_at: Mapped[datetime | None]
+    project: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    feedback_at: Mapped[datetime | None]
     next_step: Mapped[str | None] = mapped_column(Text)
     share: Mapped[str | None] = mapped_column(Text)
     share_at: Mapped[datetime | None]
@@ -559,7 +563,7 @@ class Initiative(NulSafeModel):
     expires_at: Mapped[datetime]
 
     __table_args__ = (Index("ix_initiative_due", "wake_at"), Index("ix_initiative_expiry", "expires_at"),
-                      Index("ix_initiative_share", "share_at"))
+                      Index("ix_initiative_share", "share_at"), Index("ix_initiative_feedback", "feedback_at"))
 
 
 class InitiativePost(NulSafeModel):

@@ -34,6 +34,7 @@ class PostContext:
     platform: str
     title: str
     opening: bool
+    revision: str = ""
 
 
 post_context: ContextVar[PostContext | None] = ContextVar("initiative_post", default=None)
@@ -47,13 +48,22 @@ class Feedback:
     opening: bool
     outcome: str
     response: str = ""
+    message_id: str = ""
+    contributions: tuple[str, ...] = ()
 
 
 async def record_post(key: GroupKey, platform: str, message_id: str, text: str, *,
-                      title: str, opening: bool, now: datetime) -> None:
+                      title: str, opening: bool, now: datetime, revision: str = "") -> None:
     if not is_reliable_platform_id(message_id) or not text.strip():
         return
     sent = participation.state(key).last_sent
+    shared = None
+    if opening and revision and not title:
+        from .public_discovery import shared_edition
+
+        shared = await shared_edition(key[0], revision)
+        if shared:
+            title = shared.title
     async with get_session() as db:
         db.add(InitiativePost(platform=platform, bot_id=key[0], session_id=key[1], message_id=message_id,
                               title=title[:40], excerpt=text.strip()[:180], opening=opening, created_at=now))
@@ -65,6 +75,10 @@ async def record_post(key: GroupKey, platform: str, message_id: str, text: str, 
     state = participation.state(key)
     if state.last_sent == sent:
         state.last_post_id = message_id
+    if opening and revision and title:
+        from .hobbies import invitation_sent
+
+        await invitation_sent(key, title, revision, platform, message_id, text, now, shared)
 
 
 async def confirmed_text(group: str, message_id: str, text: str) -> None:
@@ -74,7 +88,7 @@ async def confirmed_text(group: str, message_id: str, text: str) -> None:
         return
     try:
         await record_post(delivery[0], source.platform, message_id, text, title=source.title,
-                          opening=source.opening, now=utcnow())
+                          opening=source.opening, now=utcnow(), revision=source.revision)
     except Exception as error:
         # This happens after delivery. A bookkeeping error must never cause a retry.
         logger.warning(f"[主动发言] 记录回执失败 error_type={type(error).__name__}")
@@ -128,7 +142,7 @@ async def recent_feedback(key: GroupKey, platform: str, *, now: datetime | None 
         ).order_by(InitiativePost.created_at.desc()))
         for post in posts:
             if post.stopped:
-                results.append(Feedback(post.created_at, post.title, post.excerpt, post.opening, "stopped"))
+                results.append(Feedback(post.created_at, post.title, post.excerpt, post.opening, "stopped", message_id=post.message_id))
                 continue
             end = post.created_at + FEEDBACK_WINDOW
             rows = await db.scalars(select(StructuredMessage).where(
@@ -143,17 +157,26 @@ async def recent_feedback(key: GroupKey, platform: str, *, now: datetime | None 
             echo = False
             response = ""
             outcome = "unknown"
+            contributions = []
             for row in rows:
                 text = "".join(str(p.get("text", "")) for p in row.parts if p.get("type") == "text").strip()
                 if not text or text.startswith(("!", "！", "/", "#", "?", "\\")):
                     continue
                 if row.reply_to_id == post.message_id:
-                    outcome, response = "quoted", text[:60]
-                    break
+                    if not response:
+                        outcome, response = "quoted", text[:60]
+                    if not any(p.get("type") == "mention" for p in row.parts) and text[:160] not in contributions:
+                        contributions.append(text[:160])
+                    if len(contributions) == 3:
+                        break
+                    continue
                 if any(p.get("type") == "mention" for p in row.parts):
                     continue
                 if row.platform_id == post.continued_by:
-                    outcome, response = "continued", text[:60]
+                    if not response:
+                        outcome, response = "continued", text[:60]
+                    if text[:160] not in contributions:
+                        contributions.append(text[:160])
                     break
                 compact = _compact(text)
                 if len(compact) >= 3 and compact == _compact(post.excerpt):
@@ -167,7 +190,8 @@ async def recent_feedback(key: GroupKey, platform: str, *, now: datetime | None 
                     outcome = "echo"
                 elif now >= end and other >= 5:
                     outcome = "unanswered"
-            results.append(Feedback(post.created_at, post.title, post.excerpt, post.opening, outcome, response))
+            results.append(Feedback(post.created_at, post.title, post.excerpt, post.opening, outcome, response,
+                                    post.message_id, tuple(contributions)))
     return results
 
 
