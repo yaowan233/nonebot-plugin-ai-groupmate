@@ -6,12 +6,170 @@ import base64
 import asyncio
 from uuid import uuid4
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import Mock, AsyncMock
 
 import pytest
 from PIL import Image
 from test_image_generation import png, image_config, tool_fixture
 from langchain_core.messages import AIMessage
+
+
+def reviewer(*results):
+    model = Mock()
+    model.ainvoke = AsyncMock(side_effect=list(results))
+    return model
+
+
+@pytest.mark.parametrize("vision", ["", "backup"])
+async def test_multimodal_chat_reviews_both_stages_without_loading_backup(monkeypatch, tmp_path, vision):
+    from nonebot_plugin_ai_groupmate import agent
+
+    primary = reviewer(AIMessage(content="PASS"), AIMessage(content="PASS"))
+    backup = Mock(side_effect=AssertionError("unnecessary vision request"))
+    monkeypatch.setattr(agent, "get_chat_model", lambda: primary)
+    monkeypatch.setattr(agent, "get_vision_model", backup)
+    _, _, _, provider, tool, _ = tool_fixture(monkeypatch, tmp_path, vision_model=vision)
+    assert json.loads(await tool.ainvoke({"prompt": "湖边的小船"}))["status"] == "succeeded"
+    assert primary.ainvoke.await_count == 2
+    assert primary.ainvoke.await_args.args[0][1].content[1]["image_url"]["url"].startswith("data:image/jpeg;")
+    provider.assert_awaited_once()
+    backup.assert_not_called()
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+async def test_backup_handles_missing_images_or_transport_error_only(monkeypatch, tmp_path, multimodal):
+    from nonebot_plugin_ai_groupmate import agent
+
+    primary = reviewer(AIMessage(content="PASS"), asyncio.TimeoutError())
+    backup = reviewer(AIMessage(content="PASS"), AIMessage(content="PASS"))
+    monkeypatch.setattr(agent, "get_chat_model", lambda: primary)
+    monkeypatch.setattr(agent, "get_vision_model", lambda: backup)
+    _, _, _, provider, tool, _ = tool_fixture(monkeypatch, tmp_path, chat_multimodal=multimodal, vision_model="backup")
+    assert json.loads(await tool.ainvoke({"prompt": "湖边的小船"}))["status"] == "succeeded"
+    assert primary.ainvoke.await_count == (2 if multimodal else 0)
+    assert backup.ainvoke.await_count == (1 if multimodal else 2)
+    provider.assert_awaited_once()
+
+
+@pytest.mark.parametrize("verdict", ["BLOCK", "PASS or BLOCK", "无法判断"])
+async def test_never_shop_for_a_second_verdict(monkeypatch, tmp_path, verdict):
+    from nonebot_plugin_ai_groupmate import agent
+
+    primary = reviewer(AIMessage(content=verdict))
+    backup = reviewer(AIMessage(content="PASS"))
+    monkeypatch.setattr(agent, "get_chat_model", lambda: primary)
+    monkeypatch.setattr(agent, "get_vision_model", lambda: backup)
+    _, _, _, provider, tool, _ = tool_fixture(monkeypatch, tmp_path, vision_model="backup")
+    result = json.loads(await tool.ainvoke({"prompt": "湖边的小船"}))
+    assert result["reason_code"] == ("drawing_request_blocked" if verdict == "BLOCK" else "drawing_review_unavailable")
+    backup.ainvoke.assert_not_awaited()
+    provider.assert_not_awaited()
+
+
+async def test_no_image_capable_model_stops_before_spending(monkeypatch, tmp_path):
+    from nonebot_plugin_ai_groupmate import agent
+
+    backup = Mock()
+    monkeypatch.setattr(agent, "get_vision_model", backup)
+    _, _, _, provider, tool, _ = tool_fixture(monkeypatch, tmp_path, chat_multimodal=False, vision_model="")
+    assert json.loads(await tool.ainvoke({"prompt": "湖边的小船"}))["reason_code"] == "drawing_review_unavailable"
+    backup.assert_not_called()
+    provider.assert_not_awaited()
+
+
+async def test_subscription_review_survives_queue_without_sending_credentials_or_repeating_review(monkeypatch, tmp_path):
+    from nonebot_plugin_orm import get_session
+
+    from nonebot_plugin_ai_groupmate import agent, drawing_service
+    from nonebot_plugin_ai_groupmate.agent import drawing_safety, image_generation_tools
+    from nonebot_plugin_ai_groupmate.model import DrawingJob
+    from nonebot_plugin_ai_groupmate.drawing_runner import run_generation
+    from nonebot_plugin_ai_groupmate.agent.chatgpt_plan import ChatGPTPlan, _inputs
+    from nonebot_plugin_ai_groupmate.agent.file_workspace import FileWorkspace
+    from nonebot_plugin_ai_groupmate.agent.image_generation import GeneratedImage
+
+    group = uuid4().hex
+    cfg = image_config(chat_multimodal=False, vision_model="backup")
+    plan = ChatGPTPlan("primary")
+    calls = []
+
+    async def ask(self, messages):
+        assert not self.tools
+        assert self.model == plan.model
+        calls.append(_inputs(messages))
+        return AIMessage(content="PASS")
+
+    monkeypatch.setenv("GROUPMATE_CHATGPT_SIMULATION_MODEL", plan.model)
+    monkeypatch.setattr(ChatGPTPlan, "ainvoke", ask)
+    never = Mock(side_effect=AssertionError("unrelated model used"))
+    monkeypatch.setattr(agent, "get_chat_model", never)
+    monkeypatch.setattr(agent, "get_vision_model", never)
+    monkeypatch.setattr(image_generation_tools, "is_request_active", AsyncMock(return_value=True))
+    provider = AsyncMock(return_value=GeneratedImage(png(), {}))
+    monkeypatch.setattr(drawing_service, "request_image", provider)
+    workspace = FileWorkspace(tmp_path, session_id=group, user_id="alice", bot_id="bot", is_private=False)
+    async with get_session() as db:
+        tool = image_generation_tools.create_image_generation_tool(
+            db, group, "request", config=cfg, workspace=workspace, pic_dir=tmp_path, current_message_id="1",
+            replied_message_id=None, current_user_id="alice", background=True, bot_id="bot", platform="qq",
+            request_text="这句原话不要放进队列", reviewer=drawing_safety.ReviewModel(plan.config(cfg), plan),
+        )
+        result = json.loads(await tool.ainvoke({"prompt": "湖边的小船"}))
+        assert result["reason_code"] == "drawing_queued"
+        job = await db.get(DrawingJob, result["data"]["job_id"])
+        assert job is not None
+        assert job.image_options is not None
+        assert set(job.image_options) == {"review_digest", "review_subscription"}
+        assert job.image_options["review_subscription"] is True
+        job_id = job.job_id
+    assert await run_generation(job_id, lambda task: drawing_service.generate_job(task, root=tmp_path, config=cfg))
+    assert len(calls) == 2
+    assert "这句原话" in str(calls[0])
+    assert "这句原话" not in str(calls[1])
+    assert calls[1][-1]["content"][1]["type"] == "input_image"
+    assert provider.await_count == 1
+    assert provider.await_args is not None
+    assert not any(k.startswith("review_") for k in provider.await_args.kwargs)
+    never.assert_not_called()
+
+
+@pytest.mark.parametrize("private", [False, True])
+async def test_job_uses_scoped_main_and_rechecks_materials_after_model_change(monkeypatch, private):
+    from nonebot_plugin_ai_groupmate import agent, group_model_config as scoped
+    from nonebot_plugin_ai_groupmate.agent import drawing_safety
+
+    config = image_config()
+    options = {"api_format": "openai", "chat_model": "custom", "chat_multimodal": True,
+               "api_key": "group-secret", "base_url": "https://example.org/v1"}
+    monkeypatch.setattr(scoped, "_active_configs", {"group": scoped.ActiveGroupModelConfig.model_validate({"group_id": "group", **options})})
+    monkeypatch.setattr(scoped, "_active_private_configs", {"alice": scoped.ActivePrivateModelConfig.model_validate({"user_id": "alice", **options})})
+    model = reviewer(AIMessage(content="PASS"), AIMessage(content="BLOCK"))
+    group_client, private_client = Mock(return_value=model), Mock(return_value=model)
+    monkeypatch.setattr(agent, "get_group_chat_model", group_client)
+    monkeypatch.setattr(agent, "get_private_chat_model", private_client)
+    primary = drawing_safety.session_reviewer(config, "group", "alice", private)
+    (private_client if private else group_client).assert_called_once_with("alice" if private else "group")
+    (group_client if private else private_client).assert_not_called()
+    receipt = await drawing_safety.review_request(config, "普通请求", [], None, primary=primary)
+    assert primary.config.chat_model == "custom"
+    changed = replace(primary, config=primary.config.model_copy(update={"chat_model": "new"}))
+    with pytest.raises(drawing_safety.DrawingReviewError) as error:
+        await drawing_safety.review_request(config, "普通请求", [], None, primary=changed, previous=receipt)
+    assert error.value.code == "drawing_request_blocked"
+
+
+async def test_provider_content_filter_does_not_trigger_backup(monkeypatch):
+    from nonebot_plugin_ai_groupmate import agent
+    from nonebot_plugin_ai_groupmate.agent import drawing_safety
+    from nonebot_plugin_ai_groupmate.agent.chatgpt_plan import _RequestFailure
+
+    model = reviewer(_RequestFailure(200, "response.incomplete", {"incomplete_details": {"reason": "content_filter"}}))
+    backup = Mock()
+    monkeypatch.setattr(agent, "get_chat_model", lambda: model)
+    monkeypatch.setattr(agent, "get_vision_model", backup)
+    with pytest.raises(drawing_safety.DrawingReviewError):
+        await drawing_safety.review_request(image_config(vision_model="backup"), "普通请求", [], None)
+    backup.assert_not_called()
 
 
 @pytest.mark.parametrize(("raw", "description"), [
@@ -99,16 +257,17 @@ async def test_result_requires_an_explicit_pass_and_paid_request_is_never_retrie
 
 
 async def test_missing_reviewer_or_cancelled_turn_cannot_reach_provider(tmp_path, monkeypatch):
+    from nonebot_plugin_ai_groupmate import agent
     from nonebot_plugin_ai_groupmate.agent import drawing_safety
 
     _, _, _, provider, tool, _ = tool_fixture(monkeypatch, tmp_path)
-    monkeypatch.setattr(drawing_safety, "_reviewer", lambda: None)
+    monkeypatch.setattr(agent, "get_chat_model", lambda: None)
     result = json.loads(await tool.ainvoke({"prompt": "普通风景画"}))
     assert result["reason_code"] == "drawing_review_unavailable"
     provider.assert_not_awaited()
     reviewer = AsyncMock()
     reviewer.ainvoke.side_effect = asyncio.CancelledError()
-    monkeypatch.setattr(drawing_safety, "_reviewer", lambda: reviewer)
+    monkeypatch.setattr(agent, "get_chat_model", lambda: reviewer)
     with pytest.raises(asyncio.CancelledError):
         await drawing_safety.review_request(image_config(), "山水", [], None)
 

@@ -48,10 +48,10 @@ def benign_drawing_reviewer(monkeypatch):
 
     from langchain_core.messages import AIMessage
 
-    from nonebot_plugin_ai_groupmate.agent import drawing_safety
+    from nonebot_plugin_ai_groupmate import agent
 
     model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content="PASS")))
-    monkeypatch.setattr(drawing_safety, "_reviewer", lambda: model)
+    monkeypatch.setattr(agent, "get_chat_model", lambda: model)
     return model
 
 

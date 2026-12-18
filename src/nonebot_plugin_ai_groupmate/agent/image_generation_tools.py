@@ -50,7 +50,7 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                                  pic_dir: Path, current_message_id: str | None, replied_message_id: str | None,
                                  current_user_id: str | None = None, group_members: list[Any] | None = None, interface: QryItrface | None = None,
                                  background: bool = False, bot_id: str = "", bot_name: str = "bot", platform: str = "", is_private: bool = False,
-                                 request_text: str = ""):
+                                 request_text: str = "", reviewer: drawing_safety.ReviewModel | None = None):
     config = config.model_copy(deep=True)
     results: dict[str, str] = {}
     attempted: set[str] = set()
@@ -205,7 +205,8 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                 if markup_file_id:
                     markup_data = await asyncio.to_thread(workspace.read, markup_file_id)
                     markup = await asyncio.to_thread(prepare_markup, markup_data, references[0][0])
-                approval = await drawing_safety.review_request(config, prompt, references, markup, request_text=request_text)
+                primary = reviewer or drawing_safety.session_reviewer(config, session_id, str(current_user_id or ""), is_private)
+                approval = await drawing_safety.review_request(config, prompt, references, markup, request_text=request_text, primary=primary)
                 if not await active():
                     return tool_skipped("request_expired", "这轮请求已结束或取消，没有继续绘图。")
                 if background:
@@ -231,7 +232,7 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                         reference_file_ids=tuple(reference_ids), size=size,
                         transparent_background=transparent_background, model=config.image_generation_model,
                         quality=config.image_generation_quality, endpoint_hash=endpoint_hash(provider_base), deferred=defer_delivery,
-                        image_options={**options, "review_digest": approval},
+                        image_options={**options, "review_digest": approval, "review_subscription": primary.subscription},
                     ))
                     await db_session.commit()
                     if queued.status not in {"held", "queued", "running", "generated", "delivering", "completed"}:
@@ -254,7 +255,7 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                                       transparent_background=transparent_background, **request_options),
                         timeout=config.image_generation_timeout_seconds,
                     )
-                await drawing_safety.review_result(config, generated)
+                await drawing_safety.review_result(config, generated, primary=primary)
             artifact = await asyncio.to_thread(workspace.save, generated.data, f"gpt-image.{generated.output_format}", content_type=f"image/{generated.output_format}")
             result = tool_success("image_generated", "图已经生成并保存，还没发出去；用 send_file(as_image=true) 发给对方，不用重新生成。", data={**artifact.public(), "model": config.image_generation_model, "usage": generated.usage})
             results[fingerprint] = result

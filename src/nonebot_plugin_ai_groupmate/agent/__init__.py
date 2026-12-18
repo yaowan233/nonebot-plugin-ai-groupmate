@@ -94,6 +94,7 @@ from .custom_tools import (
     create_agent_skill_loader_tool,
     build_registered_agent_extensions,
 )
+from .onebot_quote import embedded_quote
 from .prompt_cache import (
     build_system_messages,
     add_ephemeral_cache_marker,
@@ -114,6 +115,7 @@ from .task_delivery import TaskBinding, inbox_context
 from ..media_message import LazyMediaRegistry, extract_media_message_refs
 from ..message_trace import trace_id
 from ..reply_request import resolve_current_message_id
+from .drawing_safety import ReviewModel
 from .file_workspace import FileWorkspace
 from .history_format import (
     parse_msg_meta,
@@ -1119,6 +1121,18 @@ def _turn_chat_config(
     )
 
 
+def _turn_chat_model(session_id: str, user_id: str, is_private: bool, plan: ChatGPTPlan | None) -> Any:
+    """Return the conversation's unbound client, before any agent tools are added."""
+    if plan is not None:
+        return plan
+    owner = resolve_session_model_owner(session_id=session_id, user_id=user_id, is_private=is_private)
+    if owner is None:
+        return get_chat_model()
+    if owner[0] == "private":
+        return get_private_chat_model(owner[1])
+    return get_group_chat_model(owner[1])
+
+
 async def create_chat_graph(
     db_session,
     session_id: str,
@@ -1333,19 +1347,7 @@ async def create_chat_graph(
 - 撤自己最近一条填 `target="latest_self"`；对方引用了目标就填 `target="reply"`；其他情况填 `target="content"`，把正文原样摘进 `target_text`，也可以用 `sender_name` 限定发送者，不用提供消息 ID。
 - 匹配到多条时别猜，换更完整的原文或请对方引用目标。
 """
-    model_owner = resolve_session_model_owner(
-        session_id=session_id,
-        user_id=str(user_id),
-        is_private=is_private,
-    )
-    if plan is not None:
-        model = plan
-    elif model_owner is None:
-        model = get_chat_model()
-    elif model_owner[0] == "private":
-        model = get_private_chat_model(model_owner[1])
-    else:
-        model = get_group_chat_model(model_owner[1])
+    model = _turn_chat_model(session_id, str(user_id), is_private, plan)
     responses_builtin_tools = resolve_chat_responses_builtin_tools(chat_config)
     code_interpreter_enabled = any(
         item.get("type") == "code_interpreter"
@@ -1861,6 +1863,7 @@ async def create_chat_graph(
                               "*" in plugin_config.image_generation_background_groups)
         image_generation_tools = [create_image_generation_tool(
             db_session, session_id, request_id, config=plugin_config,
+            reviewer=ReviewModel(chat_config, model),
             workspace=FileWorkspace(plugin_data_dir / "agent_files", session_id=session_id, user_id=str(user_id), bot_id=str(bot_id or plugin_config.bot_name), is_private=is_private),
             pic_dir=pic_dir,
             current_user_id=str(user_id), group_members=member_snapshot, interface=interface if not is_private else None,
@@ -2696,6 +2699,11 @@ async def choice_response_strategy(
         # Everything below may perform adapter I/O or wait for the LLM.  The
         # history rows are already materialized, so release the connection.
         await _finish_db_operation(db_session.commit())
+        if reply_to_id and quoted_sender is None and not replied_extra and not quote_lookup_failed:
+            # The bot may have been offline when the original message arrived.
+            embedded = await embedded_quote(bot, event, session_id, is_private, reply_to_id)
+            if embedded is not None:
+                structured_quote, structured_reply_images, structured_reply_failed = embedded
         if proactive_observation:
             # Looking at a group must not revive a long thread or keep a new
             # conversational window alive when the Bot decides to stay silent.

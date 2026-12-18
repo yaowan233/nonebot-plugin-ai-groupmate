@@ -55,9 +55,11 @@ async def generate_job(job: DrawingJob, *, root: Path, config: ScopedConfig) -> 
             options["markup"] = await asyncio.to_thread(prepare_markup, markup_data, references[0][0])
     except (OSError, ValueError) as error:
         raise DrawingPreflightFailed("reference_unavailable") from error
+    primary = drawing_safety.session_reviewer(cfg, job.session_id, job.user_id, job.is_private,
+                                             subscription=options.pop("review_subscription", False) is True)
     try:
         await drawing_safety.review_request(cfg, job.prompt, references, options.get("markup"),
-                                            previous=options.pop("review_digest", None))
+                                            previous=options.pop("review_digest", None), primary=primary)
     except drawing_safety.DrawingReviewError as error:
         raise DrawingPreflightFailed(error.code) from error
     # Synchronous rollout groups share the same provider limit with background jobs.
@@ -82,7 +84,7 @@ async def generate_job(job: DrawingJob, *, root: Path, config: ScopedConfig) -> 
                 raise DrawingGenerationRejected(error.code) from error
             raise
     try:
-        await drawing_safety.review_result(cfg, generated)
+        await drawing_safety.review_result(cfg, generated, primary=primary)
     except drawing_safety.DrawingReviewError as error:
         raise DrawingGenerationRejected(error.code) from error
     artifact = await asyncio.to_thread(workspace.save, generated.data, f"gpt-image.{generated.output_format}",

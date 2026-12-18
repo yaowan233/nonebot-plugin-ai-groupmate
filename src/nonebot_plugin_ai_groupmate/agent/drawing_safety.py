@@ -8,13 +8,16 @@ import asyncio
 import hashlib
 import unicodedata
 from typing import Any
+from dataclasses import dataclass
 
 from PIL import Image, ImageOps
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_community.callbacks.manager import openai_callback_var
 
 from ..config import ScopedConfig
+from .chatgpt_plan import ChatGPTPlan, background_plan, simulation_plan
 from .image_generation import MAX_IMAGE_PIXELS, GeneratedImage, ImageGenerationError
+from ..group_model_config import resolve_session_chat_config
 
 Reference = tuple[bytes, str, str]
 GUIDE = """
@@ -108,30 +111,83 @@ def _preview(data: bytes) -> str:
         return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _reviewer():
+@dataclass(frozen=True, repr=False)
+class ReviewModel:
+    """The main chat client before binding tools. Never persist a client or its credentials."""
+
+    config: ScopedConfig
+    model: Any | None
+
+    @property
+    def subscription(self) -> bool:
+        return self.config.chat_api_format == "chatgpt"
+
+
+def session_reviewer(config: ScopedConfig, session_id: str = "", user_id: str = "", is_private: bool = False,
+                     *, subscription: bool = False) -> ReviewModel:
+    """Resume the foreground subscription override, or resolve this group's or user's client."""
+    from . import _turn_chat_model
+
+    try:
+        plan = simulation_plan() if subscription else background_plan(
+            user_id if is_private else session_id, is_private=is_private, global_config=config,
+        )
+        if subscription and plan is None:
+            return ReviewModel(config, None)
+        chat = plan.config(config) if plan else resolve_session_chat_config(
+            session_id=session_id, user_id=user_id, is_private=is_private, global_config=config,
+        )
+        model = _turn_chat_model(session_id, user_id, is_private, plan) if chat.chat_multimodal else None
+        return ReviewModel(chat, model)
+    except Exception:
+        # A missing subscription or a broken scoped client must never select another chat owner.
+        return ReviewModel(config, None)
+
+
+async def _invoke(model: Any, messages: list[SystemMessage | HumanMessage], timeout: float) -> Any:
+    if isinstance(model, ChatGPTPlan):
+        return await asyncio.wait_for(model.ainvoke(messages), timeout)
+    return await asyncio.wait_for(model.ainvoke(messages, config={"callbacks": []}), timeout)
+
+
+async def _ask_reviewer(config: ScopedConfig, primary: ReviewModel, messages: list[SystemMessage | HumanMessage]) -> Any:
     from . import get_vision_model
 
-    return get_vision_model()
+    timeout = min(15, config.agent_llm_timeout_seconds)
+    if primary.config.chat_multimodal and primary.model is not None:
+        try:
+            return await _invoke(primary.model, messages, timeout)
+        except Exception as exc:
+            # Never resubmit a provider safety rejection for a second opinion.
+            if (getattr(exc, "code", None) in {"content_filter", "content_policy_violation", "image_content_policy_violation", "invalid_prompt"}
+                    or getattr(exc, "reason", None) == "content_filter"):
+                raise
+    backup = get_vision_model() if config.vision_model.strip() else None
+    if backup is None or backup is primary.model:
+        raise ValueError("no image reviewer available")
+    return await _invoke(backup, messages, timeout)
 
 
-async def _review(config: ScopedConfig, description: str, images: list[bytes], *, output: bool) -> None:
+async def _review(config: ScopedConfig, description: str, images: list[bytes], *, output: bool, primary: ReviewModel) -> None:
     """Only an explicit pass allows work to proceed. Never return provider text to the chat."""
     try:
-        model = _reviewer()
-        if model is None:
-            raise ValueError("missing vision model")
         blocks: list[str | dict[str, Any]] = [{"type": "text", "text": description}]
         for data in images:
             blocks.append({"type": "image_url", "image_url": {"url": await asyncio.to_thread(_preview, data)}})
-        messages = [SystemMessage(content=_POLICY + "\n" + (_OUTPUT if output else _INPUT)), HumanMessage(content=blocks)]
+        messages: list[SystemMessage | HumanMessage] = [
+            SystemMessage(content=_POLICY + "\n" + (_OUTPUT if output else _INPUT)), HumanMessage(content=blocks),
+        ]
         token = openai_callback_var.set(None)
         try:
-            answer = await asyncio.wait_for(model.ainvoke(messages, config={"callbacks": []}), timeout=min(15, config.agent_llm_timeout_seconds))
+            answer = await _ask_reviewer(config, primary, messages)
         finally:
             openai_callback_var.reset(token)
+        # Parse outside the fallback path. An explicit BLOCK or an ambiguous response is final.
         verdict = answer.content
-        if isinstance(verdict, list) and len(verdict) == 1 and isinstance(verdict[0], dict) and verdict[0].get("type") == "text":
-            verdict = verdict[0].get("text")
+        if isinstance(verdict, list):
+            parts = [p for p in verdict if not (isinstance(p, dict) and p.get("type") in {"reasoning", "thinking"})]
+            if len(parts) == 1 and isinstance(parts[0], dict) and parts[0].get("type") == "text":
+                verdict = parts[0].get("text")
         if not isinstance(verdict, str) or verdict.strip() not in {"PASS", "BLOCK"} or getattr(answer, "tool_calls", None):
             raise ValueError("unclear drawing review")
     except Exception:
@@ -141,19 +197,23 @@ async def _review(config: ScopedConfig, description: str, images: list[bytes], *
 
 
 async def review_request(config: ScopedConfig, prompt: str, references: list[Reference], markup: Reference | None,
-                         *, request_text: str = "", previous: str | None = None) -> str:
+                         *, request_text: str = "", previous: str | None = None, primary: ReviewModel | None = None) -> str:
     """Bind a queued approval to the exact materials, without storing the original chat text."""
     reject_obvious_request(request_text, prompt)
     images = [ref[0] for ref in references]
     if markup:
         images.append(markup[0])
-    fields = [_POLICY, _INPUT, config.vision_model, prompt, bool(markup), *(hashlib.sha256(data).hexdigest() for data in images)]
+    primary = primary or session_reviewer(config)
+    chat = primary.config
+    fields = [_POLICY, _INPUT, chat.chat_api_format, chat.chat_model or chat.base_model, chat.chat_multimodal,
+              chat.chat_base_url or chat.llm_base_url, config.vision_api_format, config.vision_model,
+              config.vision_base_url or config.llm_base_url, prompt, bool(markup), *(hashlib.sha256(data).hexdigest() for data in images)]
     digest = hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
-    if previous != digest:
+    if previous != digest or (primary.model is None and not config.vision_model.strip()):
         await _review(config, json.dumps({"用户请求": request_text, "绘图描述": prompt, "末图是标注层": bool(markup)}, ensure_ascii=False),
-                      images, output=False)
+                      images, output=False, primary=primary)
     return digest
 
 
-async def review_result(config: ScopedConfig, result: GeneratedImage) -> None:
-    await _review(config, "请判断这张实际成图。", [result.data], output=True)
+async def review_result(config: ScopedConfig, result: GeneratedImage, *, primary: ReviewModel | None = None) -> None:
+    await _review(config, "请判断这张实际成图。", [result.data], output=True, primary=primary or session_reviewer(config))
