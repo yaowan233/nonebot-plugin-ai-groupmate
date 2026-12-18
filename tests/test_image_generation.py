@@ -8,6 +8,8 @@ import httpx
 import pytest
 from PIL import Image
 
+pytestmark = pytest.mark.usefixtures("benign_drawing_reviewer")
+
 
 def png(color="blue"):
     buffer = io.BytesIO()

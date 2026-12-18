@@ -5,6 +5,8 @@ from typing import Any, cast
 import pytest
 from langchain_core.messages import AIMessage
 
+pytestmark = pytest.mark.usefixtures("benign_drawing_reviewer")
+
 
 async def test_unrelated_question_does_not_send_historical_image(monkeypatch, tmp_path):
     from uuid import uuid4

@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("benign_drawing_reviewer")
+
 
 async def test_published_image_search_uses_scoped_publication(monkeypatch, tmp_path):
     from nonebot_plugin_orm import get_session

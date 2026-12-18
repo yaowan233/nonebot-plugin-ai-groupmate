@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import Select
 
+pytestmark = pytest.mark.usefixtures("benign_drawing_reviewer")
+
 
 async def test_real_drawing_adapters_preserve_reference_and_reply(monkeypatch, tmp_path):
     from test_drawing_jobs import request

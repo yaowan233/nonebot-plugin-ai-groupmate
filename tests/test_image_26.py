@@ -10,6 +10,8 @@ import pytest
 from PIL import Image
 from test_image_generation import image_config
 
+pytestmark = pytest.mark.usefixtures("benign_drawing_reviewer")
+
 
 def animation():
     output = io.BytesIO()
@@ -106,7 +108,8 @@ async def test_gif_auto_size_survives_background_queue(monkeypatch, tmp_path):
                                                    "size": "1536x1024", "frame_count": 16}))
         assert result["reason_code"] == "drawing_queued"
         job = await db.get(DrawingJob, result["data"]["job_id"])
-        assert job is not None and job.image_options is not None
+        assert job is not None
+        assert job.image_options is not None
         assert job.size == "auto"
         assert job.image_options["frame_count"] == 16
 
@@ -200,7 +203,8 @@ async def test_background_gif_options_survive_queue_and_delivery(monkeypatch, tm
     assert any(getattr(segment, "raw", None) == animation() for segment in sent[0] if segment.type == "image")
     async with get_session() as db:
         job = await db.get(DrawingJob, queued.job_id)
-        assert job is not None and job.result_file_id is not None
+        assert job is not None
+        assert job.result_file_id is not None
         workspace = FileWorkspace(tmp_path, session_id=group, user_id=req.user_id, bot_id=req.bot_id, is_private=False, peer_bot_ids=())
         artifact = workspace.get(job.result_file_id)
         assert artifact.name.endswith(".gif")

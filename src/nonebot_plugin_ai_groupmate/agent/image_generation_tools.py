@@ -10,6 +10,7 @@ from nonebot.log import logger
 from langchain_core.tools import tool
 from nonebot_plugin_uninfo import SceneType, QryItrface
 
+from . import drawing_safety
 from ..model import MediaStorage
 from ..config import ScopedConfig
 from .web_fetch import download_public_url
@@ -24,10 +25,11 @@ from ..message_rollout import message_pilot_enabled
 from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError, request_image, prepare_markup, prepare_reference, resolve_image_credentials
 from .structured_image_resources import read_scoped_message_images
 
-_DRAWING_GUIDE = """
+_DRAWING_GUIDE = drawing_safety.GUIDE + """
 【GPT 绘图】
 - 用 generate_image 创作或改图。用户指定的图优先：当前图或引用图用 current/replied，历史图用真实消息 ID，已有文件用 file_id，群成员头像用 reference_user_ids（未知 ID 先查询）。改图目标有歧义时先确认。
-- 静态创作中，用户要求找参考图，或需要还原拿不准的角色服装、物品外形且手头缺图时，加载 web_image_tools 搜图并预览。选好后加载 file_tools，用 fetch_url(url=候选图片直链, read_preview=false) 下载原图，把返回的 file_id 放进 reference_file_ids。只需参考时直接交付成品；用户指定必须用的图拿不到时，说明情况并请对方补图。普通原创按描述直接画。
+- 静态创作中，用户要求找参考图，或需要还原拿不准的角色服装、物品外形且手头缺图时，加载 web_image_tools 搜图并预览。选好后加载 file_tools，用 fetch_url(url=候选图片直链, read_preview=false) 下载原图，把返回的 file_id 放进 reference_file_ids。
+  只需参考时直接交付成品。用户指定必须用的图拿不到时，说明情况并请对方补图。普通原创按描述直接画。
 - 写 prompt 时保留用户指定的主体、风格和画面文字原文；需求简略时只补有用的构图细节。参照创作要写清各图用于人物外形、姿势还是风格；局部改图写清改哪里、保留哪些细节。连续改图复用上次成品，失败不自动重复生成。
 """
 IMAGE_GENERATION_PROMPT = _DRAWING_GUIDE + "生成后用 send_file(as_image=true) 交付，配文放 text。\n"
@@ -47,10 +49,12 @@ def _read_reference_path(root: Path, file_path: str) -> bytes:
 def create_image_generation_tool(db_session, session_id: str, request_id: str | None, *, config: ScopedConfig, workspace: FileWorkspace,
                                  pic_dir: Path, current_message_id: str | None, replied_message_id: str | None,
                                  current_user_id: str | None = None, group_members: list[Any] | None = None, interface: QryItrface | None = None,
-                                 background: bool = False, bot_id: str = "", bot_name: str = "bot", platform: str = "", is_private: bool = False):
+                                 background: bool = False, bot_id: str = "", bot_name: str = "bot", platform: str = "", is_private: bool = False,
+                                 request_text: str = ""):
     config = config.model_copy(deep=True)
     results: dict[str, str] = {}
     attempted: set[str] = set()
+    review_failure: str | None = None
 
     async def active() -> bool:
         return request_id is None or await is_request_active(session_id, request_id)
@@ -73,8 +77,11 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
         GPT Image 2.6 可选 complexity=low/medium/high；动态 GIF 使用 output_format=gif，默认自动尺寸，仅用户明确要求具体像素尺寸时传 size_explicit=true；可选 2-16 帧和每帧 20-2000 毫秒；GIF 不能用参考图修改。
         标注引导修改需原图及单独的透明 PNG 标注层，传 markup_file_id，标注层须与原图尺寸一致。
         """
+        nonlocal review_failure
         if not await active():
             return tool_skipped("request_expired", "这轮请求已结束或取消，没有继续绘图。")
+        if review_failure:
+            return review_failure
         if not config.image_generation_enabled:
             return tool_failure("image_generation_disabled", "GPT 绘图尚未启用。")
         if defer_delivery and not background:
@@ -118,6 +125,7 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
         if fingerprint in attempted or len(attempted) >= 3:
             return tool_failure("image_generation_limit", "本轮已尝试该绘图请求或已达到 3 次生成上限；不要自动重复生成。")
         try:
+            drawing_safety.reject_obvious_request(request_text, prompt)
             _, provider_base = resolve_image_credentials(config)
             references = []
             resources = ImageResources(pic_dir, workspace)
@@ -197,6 +205,9 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                 if markup_file_id:
                     markup_data = await asyncio.to_thread(workspace.read, markup_file_id)
                     markup = await asyncio.to_thread(prepare_markup, markup_data, references[0][0])
+                approval = await drawing_safety.review_request(config, prompt, references, markup, request_text=request_text)
+                if not await active():
+                    return tool_skipped("request_expired", "这轮请求已结束或取消，没有继续绘图。")
                 if background:
                     if not request_id or not current_user_id or not bot_id or not platform:
                         raise ImageGenerationError("drawing_context_missing", "无法确认绘图任务的会话，未开始绘图。")
@@ -220,7 +231,7 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                         reference_file_ids=tuple(reference_ids), size=size,
                         transparent_background=transparent_background, model=config.image_generation_model,
                         quality=config.image_generation_quality, endpoint_hash=endpoint_hash(provider_base), deferred=defer_delivery,
-                        image_options=options or None,
+                        image_options={**options, "review_digest": approval},
                     ))
                     await db_session.commit()
                     if queued.status not in {"held", "queued", "running", "generated", "delivering", "completed"}:
@@ -239,13 +250,18 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                     if markup is not None:
                         request_options["markup"] = markup
                     generated = await asyncio.wait_for(
-                        request_image(config, prompt, references, size=size, transparent_background=transparent_background, **request_options),
+                        request_image(config, drawing_safety.provider_prompt(prompt), references, size=size,
+                                      transparent_background=transparent_background, **request_options),
                         timeout=config.image_generation_timeout_seconds,
                     )
+                await drawing_safety.review_result(config, generated)
             artifact = await asyncio.to_thread(workspace.save, generated.data, f"gpt-image.{generated.output_format}", content_type=f"image/{generated.output_format}")
             result = tool_success("image_generated", "图已经生成并保存，还没发出去；用 send_file(as_image=true) 发给对方，不用重新生成。", data={**artifact.public(), "model": config.image_generation_model, "usage": generated.usage})
             results[fingerprint] = result
             return result
+        except drawing_safety.DrawingReviewError as error:
+            review_failure = tool_failure(error.code, f"{error} 请勿自动重试或换工具绕过。")
+            return review_failure
         except ImageResourceError as error:
             if error.code == "unavailable":
                 return tool_failure("reference_unavailable", "暂时无法确认参考图，请稍后再试。")

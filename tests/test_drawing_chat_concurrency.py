@@ -6,6 +6,8 @@ from typing import Any, cast
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("benign_drawing_reviewer")
+
 
 def reply_request(request_id: str):
     return cast(Any, SimpleNamespace(

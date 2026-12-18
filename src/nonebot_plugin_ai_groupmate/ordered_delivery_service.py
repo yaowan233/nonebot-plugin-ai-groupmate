@@ -2,10 +2,10 @@
 
 import uuid
 import asyncio
-from pathlib import Path
 from typing import cast
+from pathlib import Path
 
-from sqlalchemy import Select, update, CursorResult
+from sqlalchemy import Select, CursorResult, update
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
 from nonebot_plugin_alconna import Target, UniMessage
@@ -46,6 +46,10 @@ async def run_ordered_delivery(batch_id: str, *, root: Path) -> bool:
     try:
         if state == "notifying":
             content = "这组图片暂时没能全部准备好，所以没法按原来的排版一起发出来。"
+            if any(child.error_code in {"drawing_request_blocked", "drawing_result_blocked"} for child in children):
+                content = "这组里有画面可能让人不适，整组就先不发了。"
+            elif any(child.error_code in {"drawing_review_unavailable", "drawing_result_unchecked"} for child in children):
+                content = "这组图片暂时没法全部检查完，先不发了。"
             message = UniMessage.text(content)
             if batch.reply_to_id:
                 message = UniMessage.reply(batch.reply_to_id) + message

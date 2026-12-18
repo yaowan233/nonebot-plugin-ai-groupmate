@@ -40,6 +40,21 @@ from pytest_asyncio import is_async_test
 from nonebot.adapters.onebot.v11 import Adapter as OnebotV11Adapter
 
 
+@pytest.fixture
+def benign_drawing_reviewer(monkeypatch):
+    """Use an offline vision model for drawing transport and queue tests."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from langchain_core.messages import AIMessage
+
+    from nonebot_plugin_ai_groupmate.agent import drawing_safety
+
+    model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content="PASS")))
+    monkeypatch.setattr(drawing_safety, "_reviewer", lambda: model)
+    return model
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]):
     pytest_asyncio_tests = (item for item in items if is_async_test(item))
     session_scope_marker = pytest.mark.asyncio(loop_scope="session")

@@ -1866,6 +1866,7 @@ async def create_chat_graph(
             current_user_id=str(user_id), group_members=member_snapshot, interface=interface if not is_private else None,
             background=background_drawing, bot_id=str(bot_id or ""), bot_name=plugin_config.bot_name,
             platform=resolved_platform, is_private=is_private,
+            request_text=current_request_text,
             current_message_id=tool_current_message_id,
             replied_message_id=reply_to_id,
         )]

@@ -307,7 +307,7 @@ _DIRECT_LABELS = {
     "vertex_api_key": "Vertex API Key",
     "vertex_credentials_path": "服务账号 JSON 路径",
     "serpapi_api_key": "SerpApi API Key",
-    "image_generation_enabled": "启用 GPT 绘图（需要启用文件工具）",
+    "image_generation_enabled": "启用 GPT 绘图（需要文件工具和辅助视觉模型，绘图前后分别审核）",
     "image_generation_model": "绘图模型",
     "image_generation_api_key": "绘图 API Key",
     "image_generation_base_url": "绘图 API 地址",

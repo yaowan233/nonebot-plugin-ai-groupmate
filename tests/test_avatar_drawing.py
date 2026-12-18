@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("benign_drawing_reviewer")
+
 
 async def test_member_avatar_is_passed_as_image_reference_not_just_text(monkeypatch, tmp_path):
     from test_image_generation import png, image_config, tool_fixture

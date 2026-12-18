@@ -8,6 +8,7 @@ from sqlalchemy import Select
 from nonebot_plugin_orm import get_session
 from nonebot_plugin_alconna import Target, UniMessage
 
+from .agent import drawing_safety
 from .model import DrawingJob, ChatHistory
 from .config import ScopedConfig
 from .participation import delivery_context
@@ -54,6 +55,11 @@ async def generate_job(job: DrawingJob, *, root: Path, config: ScopedConfig) -> 
             options["markup"] = await asyncio.to_thread(prepare_markup, markup_data, references[0][0])
     except (OSError, ValueError) as error:
         raise DrawingPreflightFailed("reference_unavailable") from error
+    try:
+        await drawing_safety.review_request(cfg, job.prompt, references, options.get("markup"),
+                                            previous=options.pop("review_digest", None))
+    except drawing_safety.DrawingReviewError as error:
+        raise DrawingPreflightFailed(error.code) from error
     # Synchronous rollout groups share the same provider limit with background jobs.
     from .agent.image_generation_tools import _generation_gate
     async with _generation_gate:
@@ -67,13 +73,18 @@ async def generate_job(job: DrawingJob, *, root: Path, config: ScopedConfig) -> 
             raise RuntimeError("drawing claim no longer valid")
         try:
             generated = await asyncio.wait_for(
-                request_image(cfg, job.prompt, references, size=job.size, transparent_background=job.transparent_background, **options),
+                request_image(cfg, drawing_safety.provider_prompt(job.prompt), references, size=job.size,
+                              transparent_background=job.transparent_background, **options),
                 timeout=cfg.image_generation_timeout_seconds,
             )
         except ImageGenerationError as error:
             if error.code in {"image_request_rejected", "image_auth_failed", "image_access_denied", "image_quota_exhausted"}:
                 raise DrawingGenerationRejected(error.code) from error
             raise
+    try:
+        await drawing_safety.review_result(cfg, generated)
+    except drawing_safety.DrawingReviewError as error:
+        raise DrawingGenerationRejected(error.code) from error
     artifact = await asyncio.to_thread(workspace.save, generated.data, f"gpt-image.{generated.output_format}",
                                        content_type=f"image/{generated.output_format}", source_key=f"drawing-job:{job.job_id}")
     return artifact.file_id
@@ -112,7 +123,9 @@ async def deliver_job(job: DrawingJob, *, root: Path) -> DrawingDelivery:
 async def deliver_failure_notice(job: DrawingJob) -> DrawingDelivery:
     """Tell the requester what happened without repeating the paid request."""
     if job.status == "notifying_failed":
-        if job.error_code == "reference_unavailable":
+        if job.error_code in drawing_safety.MESSAGES:
+            content = drawing_safety.MESSAGES[job.error_code]
+        elif job.error_code == "reference_unavailable":
             content = "参考图现在读不到了，可以重新发一下吗？"
         elif job.error_code == "generated_image_unavailable":
             content = "图已经画好了，但图片文件现在读不到了，要不再试一次？"
