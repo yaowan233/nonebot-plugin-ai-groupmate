@@ -70,6 +70,7 @@ class CalculateArgs(BaseModel):
 class ReplyArgs(BaseModel):
     content: str = Field(description="要发送给当前用户的文本")
     next_step: Literal["end", "continue"] = Field(
+        default="end",
         description="当前请求已处理并交付结果或明确说明阻塞后用 end；还需发送有新增信息的消息时用 continue"
     )
 

@@ -114,6 +114,23 @@ async def test_outbound_text_records_mentions_and_recovers_structured_failure(mo
     assert sender.await_count == 1
 
 
+async def test_reply_user_defaults_to_end_with_content_only(monkeypatch):
+    from nonebot_plugin_orm import get_session
+    from nonebot_plugin_alconna import UniMessage
+
+    from nonebot_plugin_ai_groupmate.message_metadata import parse_message_metadata
+    from nonebot_plugin_ai_groupmate.agent.reply_tools import create_reply_tool
+
+    sender = AsyncMock(return_value=SimpleNamespace(msg_ids=[{"message_id": "sent"}]))
+    monkeypatch.setattr(UniMessage, "send", sender)
+    async with get_session() as db:
+        tool = create_reply_tool(db, f"reply-{uuid4()}", bot_name="miyuki", parse_msg_meta=parse_message_metadata)
+        result = json.loads(await tool.ainvoke({"content": "收到"}))
+    assert tool.args["next_step"]["default"] == "end"
+    assert result["delivery_state"] == "completed"
+    sender.assert_awaited_once()
+
+
 async def test_text_receipt_survives_history_commit_failure_without_resending(monkeypatch, tmp_path):
     from sqlalchemy import Select
     from nonebot_plugin_orm import get_session

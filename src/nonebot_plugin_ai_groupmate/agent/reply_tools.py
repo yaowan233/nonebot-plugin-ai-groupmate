@@ -109,7 +109,7 @@ def create_reply_tool(
     @tool("reply_user")
     async def reply_user(
         content: str,
-        next_step: Literal["end", "continue"],
+        next_step: Literal["end", "continue"] = "end",
         reply_to: str | None = None,
         meme_intent: str = "",
         meme_only: bool = False,
@@ -119,7 +119,7 @@ def create_reply_tool(
         """向当前聊天发一条消息。配图文字可以随发图工具的 text 一起发。
         Args:
             content: 正文。@ 当前发言者用 @current，@ 他人用 @用户ID 加空白或标点；未知 ID 可查 list_members。
-            next_step: 说完用 end；还有新内容要发用 continue。
+            next_step: 默认 end，发送后结束本轮。还有新内容要发时用 continue。
             reply_to: 引用当前消息填 current，引用其他消息填本会话真实平台 ID；默认不引用。
             meme_intent: 闲聊配表情包时写情绪和回应对象。
             meme_only: 只发表情包；content 作未匹配到图时的兜底。

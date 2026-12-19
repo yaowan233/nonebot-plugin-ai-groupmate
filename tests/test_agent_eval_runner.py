@@ -168,7 +168,7 @@ async def test_runner_accepts_any_declared_allowed_outcome():
                 content="",
                 tool_calls=[{
                     "name": "reply_user",
-                    "args": {"content": "确实", "next_step": "end"},
+                    "args": {"content": "确实"},
                     "id": "reply-1",
                 }],
             )
