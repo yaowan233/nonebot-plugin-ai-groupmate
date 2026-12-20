@@ -154,10 +154,17 @@ class _RequestFailure(PlanError):
         details = response.get("incomplete_details") or data.get("incomplete_details")
         self.code = _safe_label(code, _KNOWN_CODES)
         self.reason = _safe_label(details.get("reason") if isinstance(details, dict) else None, _INCOMPLETE_REASONS)
+        # Keep the classification only. Provider messages can contain input text.
+        message = (error.get("message") if isinstance(error, dict) else None) or data.get("message")
+        self.blocked = self.reason == "content_filter" or self.code in {"content_policy_violation", "content_filter"} or (
+            isinstance(message, str) and message.strip().casefold().rstrip(".") == "request blocked"
+        )
         super().__init__(self._message())
 
     @property
     def transient(self) -> bool:
+        if self.blocked:
+            return False
         return (
             self.status in {500, 502, 503, 504}
             or self.event == "connect_error"

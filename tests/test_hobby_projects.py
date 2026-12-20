@@ -329,3 +329,92 @@ async def test_only_new_work_renews_a_project_after_it_stalls(scope):
     assert active.expires_at > first.expires_at
     assert active.wake_at
     assert active.wake_reason == "explore_time"
+
+
+async def test_a_piece_can_be_shared_without_making_the_rest_public(scope):
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, claim_share, pending_shares
+
+    await seed(scope)
+    await note(scope, "倒影", "有点喜欢这个反差", goal="试试不同的开头", basis=["初稿", "第二稿"],
+               work="没想好怎么写的前半段\n水面比天空先亮。\n只想留给自己的结尾")
+    for invalid in ({"excerpt": "并不存在的一句"}, {"excerpt": "先亮", "invite": "改一句"}):
+        await note(scope, "倒影", "想给人看", **invalid)
+        assert not await pending_shares([scope], utcnow())
+    await note(scope, "倒影", "我最喜欢中间那句", excerpt="水面比天空先亮。")
+    now = utcnow()
+    share, = await pending_shares([scope], now)
+    assert "水面比天空先亮。" in share.proposal
+    assert not any(s in share.proposal for s in ("前半段", "结尾", "想邀请大家"))
+    assert await claim_share(share, now)
+    await record_post(scope, "demo", "1087", "水面比天空先亮。", title=share.title, opening=True,
+                      now=now, revision=share.revision)
+    item = await saved(scope, share.title)
+    assert item
+    assert item.project
+    assert "receipt" not in item.project
+    await note(scope, share.title, "重写了", work="雨点先落下来。", excerpt="水面比天空先亮。")
+    assert not await pending_shares([scope], utcnow())
+
+
+async def test_revisit_a_favourite_privately_once_per_edition_before_starting_more(scope):
+    from nonebot_plugin_ai_groupmate.agent.hobbies import queue_reviews
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, claim_wake, pending_shares
+
+    bot, _ = scope
+    other = bot, uuid4().hex
+    for key in [scope, other]:
+        await seed(key)
+        await note(key, "节奏", "先拼一轮", goal="换几种节拍", basis=["初稿", "第二稿"], work="短长短长")
+    await note(scope, "节奏", "改了重音", work="短短长长")
+    before = await saved(scope, "节奏")
+    assert before
+    later = utcnow() + timedelta(hours=7)
+    await queue_reviews(later, [bot])
+    await queue_reviews(later, [bot])
+    wake, = await due_wakes([bot], later)
+    assert wake.key == scope
+    assert wake.reason == "resume"
+    assert wake.discovery
+    assert await claim_wake(wake, later)
+    assert not await claim_wake(wake, later)
+    assert not await pending_shares([scope, other], later)
+    await queue_reviews(later + timedelta(hours=1), [bot])
+    assert not await due_wakes([bot], later + timedelta(hours=1))
+    again = later + timedelta(hours=8)
+    await queue_reviews(again, [bot])
+    next_one, = await due_wakes([bot], again)
+    assert next_one.key == other
+    assert await claim_wake(next_one, again)
+    await queue_reviews(again + timedelta(days=1), [bot])
+    assert not any(w.reason == "resume" for w in await due_wakes([bot], again + timedelta(days=1)))
+    after = await saved(scope, "节奏")
+    assert after
+    assert after.expires_at == before.expires_at
+
+
+async def test_private_revisit_learns_from_real_responses_and_skips_resting_projects(scope):
+    from nonebot_plugin_orm import get_session
+
+    from nonebot_plugin_ai_groupmate.model import InitiativePost
+    from nonebot_plugin_ai_groupmate.agent.hobbies import queue_reviews
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes
+
+    bot, _ = scope
+    await seed(scope)
+    for title in ("风", "光", "声"):
+        await note(scope, title, "记录今天的变化", goal="观察一周", basis=["初稿", "第二稿"], work=f"{title}从东边来")
+    await note(scope, "风", "先放一放", rest=True)
+    await note(scope, "声", "换了一个位置", work="东边的声音变远了")
+    now = utcnow()
+    async with get_session() as db:
+        for title, reaction in [("风", "continued"), ("光", "continued"), ("声", "unwelcome")]:
+            db.add(InitiativePost(platform="demo", bot_id=bot, session_id=scope[1], title=title,
+                                  message_id=uuid4().hex, excerpt="今天的发现", opening=True,
+                                  reaction=reaction, created_at=now, continued_by="826" if reaction == "continued" else None))
+        await db.commit()
+    later = now + timedelta(hours=7)
+    await queue_reviews(later, [bot])
+    wake, = await due_wakes([bot], later)
+    assert wake.reason == "resume"
+    assert wake.title == "光"

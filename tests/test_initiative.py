@@ -346,7 +346,8 @@ def test_autonomy_migrations_upgrade_and_downgrade():
                       for name in ("601cd5bf7d13_initiative", "bf02ab10ec64_friend_invitation")]
         migrations.extend(importlib.import_module("nonebot_plugin_ai_groupmate.migrations." + name)
                           for name in ("4eab83d17c95_agent_event", "9c32a54bcf71_initiative_progress",
-                                       "a81b306952c4_initiative_sharing", "c9c805b6e1d4_hobby_projects"))
+                                       "a81b306952c4_initiative_sharing", "c9c805b6e1d4_hobby_projects",
+                                       "93f27e1764bb_interest_feedback"))
         for step, migration in enumerate(migrations):
             if step:
                 assert migration.down_revision == migrations[step - 1].revision

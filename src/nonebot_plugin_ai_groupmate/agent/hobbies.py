@@ -17,13 +17,14 @@ from sqlalchemy.orm import load_only
 from nonebot_plugin_orm import get_session
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..model import Initiative
+from ..model import Initiative, InitiativePost
 from .file_content import create_document
 from .task_privacy import TaskAudience
 from ..runtime_config import get_runtime_config
 
 LIFETIME = timedelta(days=90)
 SEPARATION = timedelta(hours=1)
+REVISIT_INTERVAL = timedelta(hours=6)
 WorkFormat = Literal["txt", "md", "json", "csv", "tsv"]
 CONTENT_TYPES = {"txt": "text/plain", "md": "text/markdown", "json": "application/json",
                  "csv": "text/csv", "tsv": "text/tab-separated-values"}
@@ -48,6 +49,9 @@ class HobbyInput(BaseModel):
     work: str = Field("", max_length=3600, description="本轮实际写成的完整作品正文。修订时给完整新版，不写计划或文件路径")
     work_format: WorkFormat | None = Field(default=None, description="作品格式，默认沿用上一版或 txt")
     invite: str = Field("", max_length=120, description="愿意公开本版作品时，想请本群自愿参与的具体动作")
+    excerpt: str = Field(default="", max_length=120, description="只愿意晒给本群的本版连续原文，不交出其余私稿")
+    origins: list[int] = Field(default_factory=list, max_length=4, description="当初引起兴趣的本群片段编号，不能填消息 ID")
+    rest: bool = Field(default=False, description="保留作品但不主动再安排私下回看")
 
 
 def _compact(text: str) -> str:
@@ -87,17 +91,72 @@ async def repeats(db: AsyncSession, bot_id: str, local: Sequence[Initiative], no
     return hits
 
 
+async def _revisit_project(db: AsyncSession, bot: str, now: datetime) -> bool:
+    """Spend the account's next reflection on one older edition, never on sending it."""
+    projects = (await db.scalars(select(Initiative).options(load_only(
+        Initiative.project, Initiative.updated_at, Initiative.wake_reason, Initiative.wake_at, Initiative.revision,
+        Initiative.feedback_at, Initiative.share_at, Initiative.signals,
+    )).where(
+        Initiative.bot_id == bot, Initiative.kind == "wish", Initiative.project.is_not(None), Initiative.expires_at > now,
+    ).order_by(Initiative.updated_at.desc()).limit(96))).all()
+    if not projects:
+        return False
+    cutoff = now - REVISIT_INTERVAL
+    if any((r.project or {}).get("reviewed_at", "") > cutoff.isoformat() for r in projects):
+        return True
+    p = InitiativePost
+    feedback = {}
+    for event in await db.execute(select(p.session_id, p.title, p.stopped, p.reaction, p.continued_by).where(
+        p.bot_id == bot, p.title != "", p.created_at > now - timedelta(days=7), p.created_at <= now,
+    ).order_by(p.created_at.desc())):
+        feedback.setdefault((event.session_id, event.title), event)
+
+    def rank(row: Initiative) -> tuple | None:
+        project = row.project or {}
+        if (row.wake_reason != "spent" or row.wake_at or row.feedback_at or row.signals or row.updated_at > cutoff
+                or project.get("rest") or not project.get("editions") or project.get("plans_only", 0) >= 2
+                or (row.share_at and row.share_at > now - timedelta(days=2))):
+            return None
+        editions = project["editions"]
+        version = editions[-1]["number"]
+        if project.get("reviewed") == version:
+            return None
+        event = feedback.get((row.session_id, row.title))
+        if event and (event.stopped or event.reaction == "unwelcome"):
+            return None
+        joined = bool(event and event.continued_by)
+        if not joined and version in (project.get("presented"), project.get("offered")):
+            return None
+        days = len({e["at"][:10] for e in editions})
+        return (days, joined, min(version, 5), row.updated_at)
+
+    eligible = [(priority, r) for r in projects if (priority := rank(r))]
+    if not eligible:
+        return False
+    _, row = max(eligible, key=lambda pair: pair[0])
+    project = dict(row.project or {})
+    project.update(reviewed=project["editions"][-1]["number"], reviewed_at=now.isoformat())
+    await db.execute(update(Initiative).where(
+        Initiative.bot_id == bot, Initiative.session_id == row.session_id, Initiative.title == row.title,
+        Initiative.revision == row.revision, Initiative.wake_reason == "spent", Initiative.wake_at.is_(None),
+        Initiative.feedback_at.is_(None),
+    ).values(wake_at=now, wake_reason="resume", project=project))
+    return True
+
+
 async def queue_reviews(now: datetime, bots: list[str]) -> None:
-    """Give one existing view per account a private look during hourly maintenance."""
+    """Prioritize returning to real work over starting more projects on every review."""
     config = get_runtime_config()
     if not (config.initiative_enabled and config.initiative_discovery_enabled and config.proactive_observation_enabled):
         return
     async with get_session() as db:
         for bot in bots:
             if await db.scalar(select(Initiative.title).where(
-                Initiative.bot_id == bot, Initiative.wake_reason == "reflect", Initiative.expires_at > now,
+                Initiative.bot_id == bot, Initiative.wake_reason.in_(("reflect", "resume")), Initiative.expires_at > now,
                 Initiative.wake_at > now - timedelta(hours=1),
             ).limit(1)):
+                continue
+            if await _revisit_project(db, bot, now):
                 continue
             candidates = (await db.scalars(select(Initiative).where(
                 Initiative.bot_id == bot, Initiative.kind == "view", Initiative.wake_reason.in_(("time", "explore_time")),
@@ -158,8 +217,15 @@ def revise(previous: dict | None, change: HobbyInput, now: datetime) -> dict | N
         editions = [*editions, {"number": version, "at": at, "digest": digest, "body": change.work, "format": fmt}]
         project["editions"] = editions[:1] + editions[1:][-3:]
         project["plans_only"] = 0
-    elif previous and not change.invite:
+    elif previous and not (change.invite or change.excerpt):
         project["plans_only"] = project.get("plans_only", 0) + 1
+    project.pop("excerpt", None)
+    if change.excerpt:
+        if change.invite or not editions or not change.excerpt.strip() or change.excerpt not in editions[-1]["body"]:
+            return None
+        project["excerpt"] = change.excerpt
+    if change.work or change.rest:
+        project["rest"] = change.rest
     if change.invite:
         if not editions or project.get("offered") == editions[-1]["number"]:
             return None
@@ -168,6 +234,8 @@ def revise(previous: dict | None, change: HobbyInput, now: datetime) -> dict | N
 
 
 def preview(project: dict | None, invite: str | None) -> dict:
+    if project and project.get("excerpt"):
+        return {"只同意分享这一段": project["excerpt"]}
     if not project or not project["editions"] or not invite:
         return {}
     edition = project["editions"][-1]
@@ -178,7 +246,7 @@ def proposal(row: Initiative) -> dict:
     progress_only = (row.project or {}).get("progress_only")
     return {"题目": row.title, "自己的想法": row.thought, "想分享": row.share,
             "有这个想法的时间UTC": row.updated_at.isoformat(timespec="minutes"),
-            **({} if progress_only else preview(row.project, row.share))}
+            **preview(row.project, None if progress_only else row.share)}
 
 
 def working_copy(project: dict, *, focused: bool) -> dict:
@@ -201,6 +269,10 @@ def describe(row: Initiative, *, private: bool, focused: bool) -> dict:
     result: dict = {"长期目标": project["goal"], "开始于UTC": project["since"]}
     if private:
         result["起点"] = project["basis"]
+        if project.get("rest"):
+            result["状态"] = "已经决定先搁置"
+        if project.get("presented"):
+            result["上次提过分享的版本"] = project["presented"]
         result.update(working_copy(project, focused=focused))
         if project.get("plans_only"):
             result["连续只改计划的次数"] = project["plans_only"]

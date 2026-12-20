@@ -87,7 +87,8 @@ class Reflection(_Idea):
 
 async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatHistorySchema],
                 revisions: dict[str, str], speaker: str | None, now: datetime, *,
-                discovery: bool = False, change: Interest | None = None, hits: dict[str, int] | None = None) -> tuple[str, bool]:
+                discovery: bool = False, change: Interest | None = None, hits: dict[str, int] | None = None,
+                inspiration: dict | None = None) -> tuple[str, bool]:
     bot_id, group = key
     title = note.title
     where = (Initiative.bot_id == bot_id, Initiative.session_id == group)
@@ -95,13 +96,13 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
         if note.share or (change and change.invite):
             return "conflicting_share", False
         note.share = note.moment.describe()
-    developing = bool(change and (change.goal or change.basis or change.work or change.invite))
+    developing = bool(change and (change.goal or change.basis or change.work or change.invite or change.excerpt))
     if developing and change:
-        if note.kind == "drop" or (change.invite and note.share):
+        if note.kind == "drop" or (change.invite and (note.share or change.excerpt)):
             return "invalid_project", False
         note.kind = "wish"
         note.revisit = "explore"
-        note.share = change.invite or note.share
+        note.share = change.invite or note.share or change.excerpt
     if note.kind != "drop":
         if not note.thought or not set(note.sources) <= sources.keys():
             return "invalid_source", False
@@ -119,7 +120,7 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
             return "invalid_trigger", False
         parts = [title, note.thought, note.next_step, note.share, *note.signals]
         if change:
-            parts.extend((change.theme, change.goal, change.work, *change.basis))
+            parts.extend((change.theme, change.goal, change.work, change.excerpt, *change.basis))
         if await TaskAudience(bot_id, group, False).check(" ".join(parts), group, False):
             return "private", False
 
@@ -146,6 +147,8 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
         active = [r for r in notes if r.expires_at > now]
         project = old.project if old else None
         starting = not project
+        if change and change.rest and (not (project or developing) or note.next_step or note.signals or note.after_minutes):
+            return "invalid_trigger", False
         if project or developing:
             if not change:
                 return "invalid_project", False
@@ -157,9 +160,11 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
                 return "unchanged", False
             # A progress update never authorizes publishing even a previously offered edition.
             project["progress_only"] = not bool(change.invite)
+            if note.share and project["editions"]:
+                project["presented"] = project["editions"][-1]["number"]
             note.kind, note.revisit = "wish", "explore"
         if (discovery and old and note.kind == old.kind and note.thought == old.thought
-                and not (change and (change.work or change.invite or (change.goal and not old.project)))
+                and not (change and (change.work or change.invite or change.excerpt or change.rest or (change.goal and not old.project)))
                 and note.next_step == (old.next_step or "") and note.share == (old.share or "")
                 and old.wake_reason in {"spent", "watch", "explore_watch"} and not note.wait_only):
             return "unchanged", False
@@ -191,6 +196,18 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
             old.first_attempt_at = old.first_attempt_at or old.updated_at
         if change and change.theme:
             old.theme = change.theme
+        if note.kind in {"wish", "view"}:
+            # Only inherit locally verified sources of the items used to start this project.
+            origins = [inspiration, old.inspiration]
+            if change and starting:
+                origins.extend(r.inspiration for r in active if r.title in change.basis)
+            valid = [o for o in origins if o and o.get("messages")]
+            if valid:
+                platform = valid[0]["platform"]
+                ids = dict.fromkeys(mid for o in valid if o["platform"] == platform for mid in o["messages"])
+                old.inspiration = {"platform": platform, "messages": list(ids)[:6]}
+        else:
+            old.inspiration = None
         old.project = project
         if old.kind in {"wish", "view"} and wishes and old.thought != note.thought:
             # Keep the starting point and the two most recent distinct attempts.
@@ -215,7 +232,10 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
         private = note.revisit == "explore" or note.next_step or note.share
         already_reviewed = discovery and old.wake_reason == "spent" and note.kind == "view"
         old.wake_reason = ("explore_" if private else "") + ("watch" if note.wait_only else "time")
-        if project and project.get("plans_only", 0) >= 2:
+        if project and project.get("rest"):
+            old.wake_at = old.feedback_at = old.next_step = None
+            old.wake_reason, old.signals = "spent", []
+        elif project and project.get("plans_only", 0) >= 2:
             old.wake_at = None
             old.wake_reason = "explore_watch" if old.signals else "spent"
         elif already_reviewed or (project and not note.next_step and not old.signals and not wake_at):
@@ -247,7 +267,8 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
 async def prepare_initiative(bot_id: str, group: str, history: list[ChatHistorySchema], *, request_id: str | None,
                              bot_name: str, speaker: str | None = None, platform: str | None = None,
                              focus: str = "", confirmed_replies: list[str] | None = None,
-                             discovery: bool = False) -> tuple[TerminalMetadata, str]:
+                             discovery: bool = False, anchors: dict[int, tuple[str, datetime]] | None = None,
+                             resume: bool = False) -> tuple[TerminalMetadata, str]:
     now = utcnow()
     async with get_session() as db:
         rows = (await db.scalars(select(Initiative).where(
@@ -320,6 +341,13 @@ async def prepare_initiative(bot_id: str, group: str, history: list[ChatHistoryS
         try:
             change = Interest.model_validate(value) if discovery else None
             note = Reflection.model_validate(change.model_dump(exclude=set(hobbies.HobbyInput.model_fields)) if change else value)
+            if resume and change:
+                project = next((r.project for r in rows if r.title == focus), None)
+                if change.title != focus or not project:
+                    return
+                if (not change.work and (change.share or change.moment or change.invite or change.excerpt)
+                        and project["editions"][-1]["number"] in (project.get("presented"), project.get("offered"))):
+                    return
             if (note.revisit == "explore" or note.next_step or note.share or note.moment) and not config.initiative_discovery_enabled:
                 return
         except ValidationError:
@@ -339,8 +367,15 @@ async def prepare_initiative(bot_id: str, group: str, history: list[ChatHistoryS
                 note = Reflection(kind="choice", title=note.title, sources=[row.msg_id],
                                   thought=parse_message_metadata(row.content)[2][:180])
         self_started = bool(focus and speaker is None and not note.sources and note.kind in {"wish", "view"})
+        inspiration = None
+        if change and change.origins and anchors and platform:
+            inspiration = {"platform": platform, "messages": [anchors[i][0] for i in change.origins if i in anchors]}
+        elif platform and note.sources:
+            ids = [parse_message_metadata(sources[i].content)[0] for i in note.sources
+                   if i in sources and sources[i].content_type == "text"]
+            inspiration = {"platform": platform, "messages": [mid for mid in ids if is_reliable_platform_id(mid)]}
         status, archive = await _save((bot_id, group), note, sources, revisions, speaker, utcnow(),
-                                      discovery=discovery or self_started, change=change, hits=hits)
+                                      discovery=discovery or self_started, change=change, hits=hits, inspiration=inspiration)
         if status.startswith("saved") or status == "forgotten":
             await load_signals((bot_id, group))
         logger.info(f"[自主便签] group={group} bot={bot_id} result={status} archive={archive} "
@@ -366,10 +401,12 @@ class Wake:
     proposal: str = ""
     deferred: bool = False
     generation: int | None = field(default=None, compare=False)
+    origin_platform: str = ""
+    origin_ids: tuple[str, ...] = ()
 
     @property
     def discovery(self) -> bool:
-        return self.reason in {"explore_time", "explore_topic", "review", "reflect", "feedback"}
+        return self.reason in {"explore_time", "explore_topic", "review", "reflect", "feedback", "response", "resume"}
 
     @property
     def public_opening(self) -> bool:
@@ -438,11 +475,13 @@ async def due_wakes(bot_ids: list[str], now: datetime) -> list[Wake]:
             Initiative.wake_reason.in_(("time", "explore_time")), Initiative.expires_at > now,
             Initiative.updated_at <= now - PRIVATE_REVIEW_DELAY,
         ).order_by(Initiative.updated_at).limit(100))).all()
-        return [Wake((r.bot_id, r.session_id), r.title, r.revision, r.wake_reason) for r in rows] + [
-            Wake((r.bot_id, r.session_id), r.title, r.revision, "feedback") for r in responses
-        ] + [
-            Wake((r.bot_id, r.session_id), r.title, r.revision, "review") for r in reviews if r.signals
-        ]
+        def wake(r: Initiative, reason: str) -> Wake:
+            return Wake((r.bot_id, r.session_id), r.title, r.revision, reason,
+                        origin_platform=(r.inspiration or {}).get("platform", ""),
+                        origin_ids=tuple((r.inspiration or {}).get("messages", [])))
+
+        return ([wake(r, r.wake_reason) for r in rows] + [wake(r, "feedback") for r in responses]
+                + [wake(r, "review") for r in reviews if r.signals])
 
 
 async def claim_wake(wake: Wake, now: datetime) -> bool:
@@ -483,7 +522,8 @@ async def pending_shares(keys: list[GroupKey], now: datetime) -> list[Wake]:
         ).order_by(Initiative.share_at))
         return [Wake((r.bot_id, r.session_id), r.title, r.revision, "share", json.dumps(
             hobbies.proposal(r), ensure_ascii=False,
-        ), deferred=r.share_retry_at is not None) for r in rows]
+        ), deferred=r.share_retry_at is not None, origin_platform=(r.inspiration or {}).get("platform", ""),
+            origin_ids=tuple((r.inspiration or {}).get("messages", []))) for r in rows]
 
 
 async def claim_share(wake: Wake, now: datetime, *, wait_minutes: int = 0) -> bool:

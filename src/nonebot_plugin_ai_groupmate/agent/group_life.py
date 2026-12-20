@@ -129,12 +129,15 @@ def observe(rows: Sequence[StructuredMessage], posts: Sequence[InitiativePost], 
                   "首条有字时的字数中位数": statistics.median(lengths) if lengths else None,
                   "最近首条和连发形式": shapes, "近期发言顺序": recent}
 
-    accepted = {p.message_id: p for p in posts if not p.stopped}
+    accepted = {p.message_id: p for p in posts if not p.stopped and p.reaction != "unwelcome"
+                and (p.reaction != "unknown" or p.continued_by)}
     continued = {p.continued_by: p for p in accepted.values() if p.continued_by}
     seen = set()
     for row in replies:
         post = accepted.get(row.reply_to_id) if row.reply_to_id else continued.get(row.platform_id)
         if not post or not _local(post.created_at) < row.created_at <= _local(post.created_at + FEEDBACK_WINDOW):
+            continue
+        if post.reaction == "continued" and post.continued_by != row.platform_id:
             continue
         text = _compact(_text(row))
         if not text or not _ordinary(row) or text == _compact(post.excerpt) or (row.sender_id, post.message_id) in seen:

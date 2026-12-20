@@ -549,6 +549,7 @@ class Initiative(NulSafeModel):
     theme: Mapped[str | None] = mapped_column(String(40))
     first_attempt_at: Mapped[datetime | None]
     project: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    inspiration: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     feedback_at: Mapped[datetime | None]
     next_step: Mapped[str | None] = mapped_column(Text)
     share: Mapped[str | None] = mapped_column(Text)
@@ -577,6 +578,7 @@ class InitiativePost(NulSafeModel):
     excerpt: Mapped[str] = mapped_column(Text)
     opening: Mapped[bool] = mapped_column(Boolean)
     continued_by: Mapped[str | None] = mapped_column(String(255))
+    reaction: Mapped[str | None] = mapped_column(String(16))
     stopped: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime]
 

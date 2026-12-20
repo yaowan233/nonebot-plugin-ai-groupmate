@@ -77,7 +77,7 @@ from .message_trace import trace_id
 from .participation import participation, delivery_context, observation_guard, confirmed_turn_delivery
 from .reply_request import ReplyRequest, GroupReplyState, merge_reply_requests, current_transport_message_id
 from .agent.delivery import OutboundIdentity, send_and_finalize
-from .agent.feedback import PostContext, post_context, opening_allowed, recent_feedback, record_response
+from .agent.feedback import PostContext, post_context, opening_allowed, recent_feedback, record_response, interjection_paused
 from .agent.reaction import is_onebot_context, requested_reaction_emoji
 from .group_affinity import note_group_activity, load_group_affinities
 from .onebot_results import guard_onebot_results
@@ -597,6 +597,20 @@ async def _explore_public_interests() -> None:
     from .agent.public_discovery import poll_public_discovery
 
     await poll_public_discovery()
+
+
+@scheduler.scheduled_job("interval", minutes=3, max_instances=1, coalesce=True, id="ai_groupmate_response_reviews")
+@guard_database_poll("主动发言反馈调度失败")
+async def _review_group_responses() -> None:
+    if not (plugin_config.initiative_enabled and plugin_config.proactive_observation_enabled
+            and plugin_config.initiative_discovery_enabled):
+        return
+    from .agent.feedback import pending_responses
+
+    bots = {str(k): adapter_name(v) for k, v in get_bots().items()}
+    for key, message_id in await pending_responses(bots, utcnow()):
+        if _observation_allowed(key) and await _queue_independent_turn(key, Wake(key, "", message_id, "response")):
+            return
 
 
 @scheduler.scheduled_job("interval", minutes=1, max_instances=1, coalesce=True, id="ai_groupmate_observe_groups")
@@ -2146,6 +2160,9 @@ async def handle_reply_request(request: ReplyRequest) -> None:
             resolve_group_reply_probability(session.scene.id) <= 0
             or not participation.can_reply(participation_key, continuation_of=continuation_of)
         ):
+            return
+        if (autonomous and not wake and plugin_config.initiative_enabled and plugin_config.initiative_discovery_enabled
+                and await interjection_paused(participation_key, adapter_name(bot), utcnow())):
             return
         if repeat_text is not None and not is_private:
             # 复读采样已经代表“加入队形”的决定，直接发送，避免模型二次犹豫或点评。

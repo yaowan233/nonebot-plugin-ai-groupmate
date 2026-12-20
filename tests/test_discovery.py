@@ -19,7 +19,10 @@ class Explorer:
 
     async def ainvoke(self, messages, **kwargs):
         self.inputs.append(str(messages))
-        name, args = self.decisions.pop(0)
+        decision = self.decisions.pop(0)
+        if isinstance(decision, Exception):
+            raise decision
+        name, args = decision
         return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": uuid4().hex}])
 
 
@@ -554,6 +557,62 @@ def notebook(explorer, tmp_path, monkeypatch):
     return provider
 
 
+async def test_a_blocked_line_of_inquiry_is_set_aside_without_losing_earlier_work(explorer, notebook):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+    from nonebot_plugin_ai_groupmate.agent.chatgpt_plan import _RequestFailure
+
+    now = datetime.now()
+    explorer.decisions.extend([
+        ("choose_public_query", {"mode": "develop", "query": "几何折纸"}),
+        ("remember_public_interest", {"source": 0, "thought": "折了第一只船", "opening": "哪一边朝上"}),
+        ("choose_public_query", {"mode": "develop", "query": "接着折", "follow": 1}),
+        _RequestFailure(200, "error", {"code": "invalid_request_error", "message": "Request blocked."}),
+        ("choose_public_query", {"mode": "develop", "query": "铅笔速写"}),
+        ("remember_public_interest", {"source": 0, "thought": "画了一扇窗"}),
+    ])
+    for hour in (0, 7, 14):
+        await public.poll_public_discovery(now=now + timedelta(hours=hour))
+    assert "折了第一只船" not in explorer.inputs[4]
+    assert not await public.pending_openings(["bot"], now + timedelta(hours=15))
+    assert {n["thought"] for n in public._recent("bot")} == {"折了第一只船", "画了一扇窗"}
+    notebook.ainvoke.assert_not_awaited()
+
+
+async def test_blocked_first_attempt_is_not_retried_as_a_fresh_project(explorer, notebook):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+    from nonebot_plugin_ai_groupmate.agent.chatgpt_plan import _RequestFailure
+
+    now = datetime.now()
+    explorer.decisions.extend([
+        ("choose_public_query", {"mode": "develop", "query": "写一段序曲"}),
+        _RequestFailure(200, "response.incomplete", {"response": {"incomplete_details": {"reason": "content_filter"}}}),
+        ("choose_public_query", {"mode": "develop", "query": "写一段 序曲。"}),
+        ("choose_public_query", {"mode": "develop", "query": "做一本影集"}),
+        ("remember_public_interest", {"source": 0, "thought": "留了一页空白"}),
+    ])
+    for hour in (0, 7, 14):
+        await public.poll_public_discovery(now=now + timedelta(hours=hour))
+    assert "留了一页空白" in await public.public_interest_context("bot")
+    assert len(explorer.inputs) == 5
+    notebook.ainvoke.assert_not_awaited()
+
+
+async def test_transient_failure_resumes_the_public_result_once_without_repeating_search(explorer, notebook):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    now = datetime.now()
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "雨滴的颜色"}),
+        TimeoutError(),
+        ("remember_public_interest", {"source": 1, "thought": "反射比想象中重要"}),
+    ])
+    await public.poll_public_discovery(now=now)
+    await public.poll_public_discovery(now=now + timedelta(hours=7))
+    assert "参考线索" in explorer.inputs[-1]
+    assert "反射比想象中重要" in await public.public_interest_context("bot")
+    notebook.ainvoke.assert_awaited_once()
+
+
 async def test_pursuit_keeps_its_aim_and_earlier_attempts_across_days_without_having_to_search(explorer, notebook):
     from nonebot_plugin_ai_groupmate.agent.public_discovery import poll_public_discovery, public_interest_context
 
@@ -854,6 +913,82 @@ def room(monkeypatch):
     return SimpleNamespace(plugin=plugin, schedule=schedule, clock=clock, key=key, queue=queue, sent=sent)
 
 
+@pytest.mark.parametrize("outcome", ["continued", "unwelcome", "unknown", "bad_index", "no_sample"])
+async def test_reviews_a_conversation_without_asking_the_bot_to_speak(explorer, room, outcome):
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post, opening_allowed, recent_feedback, interjection_paused
+    from nonebot_plugin_ai_groupmate.scheduled_tasks import utcnow
+    from nonebot_plugin_ai_groupmate.agent.group_life import group_life
+
+    group = room.key[1]
+    now = utcnow()
+    await record_post(room.key, "OneBot V11", "8921237", "装进信封就成了一封信", title="信封",
+                      opening=False, now=now - timedelta(minutes=20))
+    await heard(group, "隔壁的事", sender="else", age=.29, reply_to_id="6191")
+    await heard(group, "另一个账号", age=.29, bot_id="other")
+    await heard(group, "装进信封就成了一封信！", age=.29)
+    await heard(group, "超时了", age=.04)
+    if outcome != "no_sample":
+        await heard(group, "这么说", sender="62053136", age=.28)
+        await heard(group, "那我把邮筒也塞进去" if outcome != "unwelcome" else "不想听你这么讲",
+                    sender="62053136", age=.265)
+        fit = {"outcome": "unwelcome" if outcome == "unwelcome" else "continued", "evidence": 6 if outcome == "bad_index" else 2}
+        explorer.decisions.append(("finish", {"reaction": fit} if outcome != "unknown" else {}))
+    await room.plugin._review_group_responses()
+    room.queue.assert_awaited_once()
+    request = room.queue.await_args.args[1]
+    assert request.discovery
+    await set_latest_request_id(group, request.request_id)
+    await room.plugin.handle_reply_request(request)
+    await room.plugin.handle_reply_request(request)
+    await room.plugin._review_group_responses()
+    room.queue.assert_awaited_once()
+    assert not room.sent
+    if outcome == "no_sample":
+        assert not explorer.inputs
+        return
+    assert explorer.tools == [{"finish"}]
+    assert "这么说" in explorer.inputs[0]
+    for excluded in ("超时了", "隔壁的事", "另一个账号", "62053136"):
+        assert excluded not in explorer.inputs[0]
+    history = await recent_feedback(room.key, "OneBot V11")
+    assert history[0].outcome == (outcome if outcome in {"continued", "unwelcome"} else "echo")
+    assert opening_allowed(history, now=now, title="新题") == (outcome != "unwelcome")
+    assert await interjection_paused(room.key, "OneBot V11", now) == (outcome == "unwelcome")
+    assert not await interjection_paused(room.key, "other", now)
+    assert not await interjection_paused(room.key, "OneBot V11", now + timedelta(hours=1))
+    assert opening_allowed(history, now=now + timedelta(hours=12), title="新题")
+    await heard(group, "又来了", sender="62053136")
+    life = await group_life("bot", group, "OneBot V11")
+    assert life.familiar("信封") == (outcome == "continued")
+
+
+@pytest.mark.parametrize("result", ["continued", "unwelcome", "unclear"])
+async def test_a_quotation_alone_does_not_establish_a_positive_connection(explorer, room, result):
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post, recent_feedback
+    from nonebot_plugin_ai_groupmate.scheduled_tasks import utcnow
+    from nonebot_plugin_ai_groupmate.agent.group_life import group_life
+
+    now = utcnow()
+    key = room.key
+    await record_post(key, "OneBot V11", "8261931", "我更喜欢横过来排", title="排版", opening=True,
+                      now=now - timedelta(minutes=16))
+    await heard(key[1], "我不同意", sender="3819991", age=.25, reply_to_id="8261931")
+    await heard(key[1], "你能不能别插话" if result == "unwelcome" else "竖着会更整齐",
+                sender="4611223", age=.24, reply_to_id="8261931")
+    explorer.decisions.append(("finish", {"reaction": {"outcome": result, "evidence": 2}} if result != "unclear" else {}))
+    await room.plugin._review_group_responses()
+    request = room.queue.await_args.args[1]
+    await set_latest_request_id(key[1], request.request_id)
+    await room.plugin.handle_reply_request(request)
+    history = await recent_feedback(key, "OneBot V11")
+    assert history[0].outcome == ("quoted" if result == "unclear" else result)
+    life = await group_life(key[0], key[1], "OneBot V11")
+    assert len(life.contacts) == (1 if result == "continued" else 0)
+    assert not room.sent
+
+
 async def test_two_proposals_cannot_keep_rechecking_the_same_single_speaker(explorer, room):
     from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
 
@@ -1038,6 +1173,54 @@ async def test_participation_changes_which_idea_comes_first_without_exposing_peo
     room.clock[0] += 120
     assert await room.plugin._queue_own_topic()
     assert room.queue.await_args.args[1].wake.title == "画到一半"
+
+
+async def test_an_old_work_can_find_its_original_conversation_after_unrelated_chatter(explorer, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import hobbies, discovery, initiative
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+    from nonebot_plugin_ai_groupmate.scheduled_tasks import utcnow
+
+    key = bot, group = (uuid4().hex, uuid4().hex)
+    platform = "OneBot V11"
+    now = utcnow()
+    first = await heard(group, "逆着读就会变了", age=25, bot_id=bot)
+    second = await heard(group, "我还想看一版左右互换的", age=26, sender="7456321", bot_id=bot)
+    for age, idea in [
+        (15, {"title": "镜子", "thought": "换顺序后意思就变了", "origins": [1, 2, 63]}),
+        (11, {"title": "窗口", "thought": "想试试看两边的视角"}),
+        (9, {"title": "两扇窗", "thought": "终于有了个开头", "basis": ["镜子", "窗口"],
+             "goal": "写一组变化", "work": "里面看外面。\n外面也在看里面。\n不想给别人看的一行"}),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(initiative, "utcnow", lambda: now - timedelta(hours=age))
+            explorer.decisions.append(("finish", {"initiative": {"kind": "view", **idea}}))
+            await discovery.discover_interests(*key, platform=platform, request_id=None)
+    for i in range(12):
+        await heard(group, f"刚刚在做别的事情{i}", age=24.1 + i / 100, bot_id=bot)
+    await hobbies.queue_reviews(now, [bot])
+    wake, = await initiative.due_wakes([bot], now)
+    assert wake.reason == "resume"
+    assert wake.origin_ids == (first, second)
+    explorer.decisions.append(("finish", {"initiative": {
+        "kind": "wish", "title": wake.title, "thought": "读回来我最喜欢第二句", "excerpt": "外面也在看里面。",
+    }}))
+    await discovery.discover_interests(*key, platform=platform, wake=wake, request_id=None)
+    assert "逆着读" in explorer.inputs[-1]
+    assert "不想给别人看的一行" in explorer.inputs[-1]
+    proposal, = await initiative.pending_shares([key], utcnow())
+    request_id = uuid4().hex
+    await set_latest_request_id(group, request_id)
+    explorer.decisions.append(("finish", {"fit": {
+        "basis": "interaction", "evidence": [9, 10], "anchor": 9, "angle": "给当时一起试着反过来读的人看第二句",
+    }}))
+    choice = await discovery.review_opening(*key, platform=platform, request_id=request_id,
+                                             revision=proposal.revision, share=proposal)
+    assert choice
+    assert choice.anchor == first
+    assert "逆着读" in choice.context
+    assert "外面也在看里面" in explorer.inputs[-1]
+    for hidden in ("不想给别人看的一行", first, second, "7456321"):
+        assert hidden not in explorer.inputs[-1]
 
 
 @pytest.mark.parametrize("next_choice", ["wait", "try", "pass", "stale"])
@@ -1243,6 +1426,36 @@ async def test_unrelated_observation_cannot_pick_an_unreviewed_public_topic(expl
                                              group_members=[], proactive_observation=True)
     assert explorer.tools[-1] == {"reply_user", "finish"}
     assert "秋天关进信箱" not in explorer.inputs[-1]
+
+
+async def test_public_excerpt_is_never_an_invitation_or_carried_into_another_pitch(explorer, notebook):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    now = datetime.now()
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "园林布局"}),
+        ("remember_public_interest", {"source": 1, "goal": "做个平面图", "thought": "小路也能当边界"}),
+        ("choose_public_query", {"mode": "develop", "query": "先做一片角落", "follow": 1}),
+        ("remember_public_interest", {"source": 0, "thought": "喜欢留个拐弯", "work": "私稿\n树 / 小路 / 树",
+                                      "excerpt": "树 / 小路 / 树"}),
+        ("choose_public_query", {"mode": "develop", "query": "重新想一想路径", "follow": 1}),
+        ("remember_public_interest", {"source": 0, "thought": "又觉得太对称", "opening": "有点别扭也挺好"}),
+    ])
+    await public.poll_public_discovery(now=now - timedelta(hours=14))
+    await public.poll_public_discovery(now=now - timedelta(hours=7))
+    first = (await public.pending_openings(["bot"], now))["bot"]
+    initial = await public.reserve_opening_review("bot", first, now)
+    assert "树 / 小路 / 树" in initial
+    assert "私稿" not in initial
+    assert "想邀请大家" not in initial
+    await public.poll_public_discovery(now=now)
+    revision = (await public.pending_openings(["bot"], now))["bot"]
+    assert revision != first
+    assert not await public.claim_opening("bot", first, now)
+    proposal = await public.claim_opening("bot", revision, now)
+    assert "有点别扭" in proposal
+    assert "树 / 小路 / 树" not in proposal
+    assert await public.shared_edition("bot", revision) is None
 
 
 async def test_public_hobby_survives_a_break_and_shares_only_the_selected_edition(explorer, notebook, tmp_path, monkeypatch):

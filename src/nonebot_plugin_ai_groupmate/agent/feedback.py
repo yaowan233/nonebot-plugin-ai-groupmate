@@ -2,6 +2,7 @@
 
 import json
 import unicodedata
+from typing import Any, cast
 from datetime import datetime, timezone, timedelta
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from dataclasses import dataclass
 from nonebot import logger, get_bots
 from sqlalchemy import case, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.engine import CursorResult
 from nonebot_plugin_orm import get_session
 
 from ..model import InitiativePost, StructuredMessage
@@ -18,6 +20,7 @@ from ..message_metadata import is_reliable_platform_id
 
 GroupKey = tuple[str, str]
 FEEDBACK_WINDOW = timedelta(minutes=10)
+UNWELCOME_PAUSE = timedelta(hours=12)
 RETENTION = timedelta(days=7)
 OUTCOMES = {
     "quoted": "有人引用，不代表赞同",
@@ -25,6 +28,7 @@ OUTCOMES = {
     "echo": "只见复读，可能是在玩",
     "unanswered": "聊天仍在继续，未见明确承接",
     "unknown": "反馈不足，不作判断",
+    "unwelcome": "这次插话可能惹人不快，别重来，先让大家聊",
     "stopped": "有人明确要求停止",
 }
 
@@ -125,6 +129,96 @@ def _local(at: datetime) -> datetime:
     return at.replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
 
 
+def _unreviewed(now: datetime):
+    return (InitiativePost.stopped.is_(False), InitiativePost.reaction.is_(None),
+            InitiativePost.created_at > now - timedelta(days=1), InitiativePost.created_at <= now - FEEDBACK_WINDOW)
+
+
+async def pending_responses(bots: dict[str, str], now: datetime) -> list[tuple[GroupKey, str]]:
+    if not bots:
+        return []
+    async with get_session() as db:
+        rows = await db.execute(select(InitiativePost.bot_id, InitiativePost.session_id, InitiativePost.platform,
+                                       InitiativePost.message_id).where(
+            *_unreviewed(now), InitiativePost.bot_id.in_(bots),
+        ).order_by(InitiativePost.created_at.desc()).limit(100))
+        return [((bot, room), message) for bot, room, platform, message in rows if bots[bot] == platform]
+
+
+async def response_samples(key: GroupKey, platform: str, message_id: str, now: datetime) -> tuple[str, list[dict], list[str]]:
+    """Claim one closed window. A real-time reply decision is not needed to learn from it."""
+    empty: tuple[str, list[dict], list[str]] = ("", [], [])
+    post, msg = InitiativePost, StructuredMessage
+    where = (post.bot_id == key[0], post.session_id == key[1], post.platform == platform, post.message_id == message_id)
+    async with get_session() as db:
+        row = await db.scalar(select(post).where(*where, *_unreviewed(now)).with_for_update())
+        if not row:
+            return empty
+        excerpt, at = row.excerpt, _local(row.created_at)
+        scope = (msg.platform == platform, msg.scope == "group", msg.bot_id == key[0], msg.session_id == key[1],
+                 msg.sender_kind == "user", msg.sender_id.not_in({key[0], *get_bots()}))
+        # Don't credit an earlier message with the reaction to a later bot reply.
+        boundary = await db.scalar(select(msg.created_at).where(
+            msg.platform == platform, msg.scope == "group", msg.bot_id == key[0], msg.session_id == key[1],
+            msg.sender_kind == "bot", msg.platform_id != message_id, msg.created_at > at, msg.created_at <= at + FEEDBACK_WINDOW,
+        ).order_by(msg.created_at).limit(1))
+        rows = (await db.scalars(select(msg).where(
+            *scope, msg.created_at > at, msg.created_at <= at + FEEDBACK_WINDOW,
+            (msg.reply_to_id == message_id) | (msg.reply_to_id.is_(None) & (msg.created_at < boundary if boundary else True)),
+        ).order_by(msg.created_at, msg.id).limit(64))).all()
+        aliases, samples, ids = {}, [], []
+        for item in rows:
+            text = "".join(str(p.get("text", "")) for p in item.parts if p.get("type") == "text").strip()
+            if (not is_reliable_platform_id(item.platform_id) or not _compact(text) or _compact(text) == _compact(excerpt)
+                    or text.startswith(("!", "！", "/", "#", "?", "\\"))
+                    or (not item.reply_to_id and any(p.get("type") == "mention" for p in item.parts))):
+                continue
+            ids.append(item.platform_id)
+            samples.append({"编号": len(ids), "发言人": aliases.setdefault(item.sender_id, len(aliases) + 1),
+                            "相隔秒数": int((item.created_at - at).total_seconds()), "引用了我": bool(item.reply_to_id),
+                            "文字": text[:160]})
+            if len(ids) >= 16:
+                break
+        result = await db.execute(update(post).where(*where, *_unreviewed(now)).values(reaction="unknown"))
+        await db.commit()
+        return (excerpt, samples, ids) if cast(CursorResult[Any], result).rowcount == 1 and ids else empty
+
+
+async def save_reaction(key: GroupKey, platform: str, message_id: str, outcome: str, evidence: str) -> None:
+    if outcome not in {"continued", "unwelcome"} or not is_reliable_platform_id(evidence):
+        return
+    p, m = InitiativePost, StructuredMessage
+    async with get_session() as db:
+        row = await db.scalar(select(p).where(
+            p.bot_id == key[0], p.session_id == key[1], p.platform == platform, p.message_id == message_id,
+            p.stopped.is_(False), p.reaction == "unknown",
+        ).with_for_update())
+        if not row:
+            return
+        source = await db.scalar(select(m.id).where(
+            m.bot_id == key[0], m.session_id == key[1], m.platform == platform, m.scope == "group",
+            m.sender_kind == "user", m.sender_id.not_in({key[0], *get_bots()}), m.platform_id == evidence,
+            m.created_at > _local(row.created_at), m.created_at <= _local(row.created_at + FEEDBACK_WINDOW),
+            m.reply_to_id.is_(None) | (m.reply_to_id == message_id),
+        ))
+        if source is None:
+            return
+        row.reaction = outcome
+        if outcome == "continued":
+            row.continued_by = evidence
+        await db.commit()
+
+
+async def interjection_paused(key: GroupKey, platform: str, now: datetime) -> bool:
+    """Leave the room space after unwelcome interjections. Explicit requests remain available."""
+    p = InitiativePost
+    async with get_session() as db:
+        return bool(await db.scalar(select(p.message_id).where(
+            p.bot_id == key[0], p.session_id == key[1], p.platform == platform,
+            p.created_at > now - timedelta(hours=1), p.created_at <= now, p.reaction == "unwelcome",
+        ).limit(1)))
+
+
 async def recent_feedback(key: GroupKey, platform: str, *, now: datetime | None = None) -> list[Feedback]:
     now = now or utcnow()
     results = []
@@ -137,13 +231,16 @@ async def recent_feedback(key: GroupKey, platform: str, *, now: datetime | None 
         # the full cooldown horizon even when only five examples go to the model.
         latest = select(InitiativePost.message_id).where(*scope).order_by(InitiativePost.created_at.desc()).limit(5)
         protected = ((InitiativePost.created_at > now - timedelta(days=1)) &
-                     (InitiativePost.opening.is_(True) | InitiativePost.stopped.is_(True)))
+                     (InitiativePost.opening.is_(True) | InitiativePost.stopped.is_(True) | (InitiativePost.reaction == "unwelcome")))
         posts = await db.scalars(select(InitiativePost).where(
             *scope, InitiativePost.message_id.in_(latest) | protected,
         ).order_by(InitiativePost.created_at.desc()))
         for post in posts:
             if post.stopped:
                 results.append(Feedback(post.created_at, post.title, post.excerpt, post.opening, "stopped", message_id=post.message_id))
+                continue
+            if post.reaction == "unwelcome":
+                results.append(Feedback(post.created_at, post.title, post.excerpt, post.opening, "unwelcome", message_id=post.message_id))
                 continue
             end = post.created_at + FEEDBACK_WINDOW
             rows = await db.scalars(select(StructuredMessage).where(
@@ -164,7 +261,9 @@ async def recent_feedback(key: GroupKey, platform: str, *, now: datetime | None 
                 if not text or text.startswith(("!", "！", "/", "#", "?", "\\")):
                     continue
                 if row.reply_to_id == post.message_id:
-                    if not response:
+                    if post.reaction == "continued" and row.platform_id == post.continued_by:
+                        outcome, response = "continued", text[:60]
+                    elif not response:
                         outcome, response = "quoted", text[:60]
                     if not any(p.get("type") == "mention" for p in row.parts) and text[:160] not in contributions:
                         contributions.append(text[:160])
@@ -174,7 +273,7 @@ async def recent_feedback(key: GroupKey, platform: str, *, now: datetime | None 
                 if any(p.get("type") == "mention" for p in row.parts):
                     continue
                 if row.platform_id == post.continued_by:
-                    if not response:
+                    if not response or post.reaction == "continued":
                         outcome, response = "continued", text[:60]
                     if text[:160] not in contributions:
                         contributions.append(text[:160])
@@ -198,7 +297,8 @@ async def recent_feedback(key: GroupKey, platform: str, *, now: datetime | None 
 
 def opening_allowed(history: list[Feedback], *, now: datetime, title: str) -> bool:
     recent = [item for item in history if now - item.at < timedelta(days=1)]
-    if any(item.outcome == "stopped" or (title and title == item.title) for item in recent):
+    if any(item.outcome == "stopped" or (title and title == item.title)
+           or (item.outcome == "unwelcome" and now - item.at < UNWELCOME_PAUSE) for item in recent):
         return False
     openings = [item for item in recent if item.opening]
     if not openings:
