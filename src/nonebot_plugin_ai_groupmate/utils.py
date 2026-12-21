@@ -32,46 +32,33 @@ def generate_file_hash(file_data: bytes) -> str:
 
 
 def check_and_compress_image_bytes(
-        image_bytes, max_size_mb: float = 2, quality_start=95, image_format="JPEG"
-):
-    """
-    检查bytes格式的图片大小，如果大于指定大小则压缩
-
-    参数:
-    image_bytes (bytes): 图片的bytes数据
-    max_size_mb (float): 最大文件大小（MB）
-    quality_start (int): 初始压缩质量（1-100）
-    image_format (str): 图像格式，如"JPEG", "PNG"等
-
-    返回:
-    bytes: 压缩后的图片bytes数据
-    """
-    # 1. 格式标准化
-    if image_format.upper() in ["JPG", "JPEG"]:
-        image_format = "JPEG"
-    elif image_format.upper() == "PNG":
-        image_format = "PNG"
-
-    # 2. 初始检查
+    image_bytes: bytes, max_size_mb: float = 2, quality_start: int = 95, image_format: str = "JPEG"
+) -> bytes | None:
+    """校验下载的图片，按需压缩静态图。无法解码时返回 None，避免保存无效内容。"""
     max_size_bytes = int(max_size_mb * 1024 * 1024)
-    file_size = len(image_bytes)
-
-    if file_size <= max_size_bytes:
-        return image_bytes
-
     try:
-        img = Image.open(io.BytesIO(image_bytes))
-        # Model previews are prepared separately. Re-saving an animation here
-        # without save_all would permanently discard every frame after the first.
-        if getattr(img, "n_frames", 1) > 1:
-            img.close()
-            return image_bytes
-        # 自动检测真实格式,覆盖传入的 image_format
-        if img.format:
-            image_format = img.format
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            image_format = img.format or image_format.upper()
+            # Image.open only reads the header. Apply the pixel budget before decoding.
+            resized = shrink_oversized_still(img)
+            img.load()
+            # Re-encoding an animation would discard all but the first frame.
+            if len(image_bytes) <= max_size_bytes or getattr(img, "n_frames", 1) > 1:
+                return image_bytes
+            return _compress_still(img, image_bytes, image_format, max_size_bytes, quality_start, resized)
+    except (OSError, ValueError, EOFError, SyntaxError, Image.DecompressionBombError) as error:
+        logger.debug(f"跳过无法解码的图片，类型={type(error).__name__}，大小={len(image_bytes)}")
+        return None
 
-        # 大图先缩放，避免按原始分辨率反复编码。保存时将 EXIF 方向应用到像素。
-        resized = shrink_oversized_still(img)
+
+def _compress_still(
+    img: Image.Image, image_bytes: bytes, image_format: str, max_size_bytes: int, quality_start: int, resized: bool
+) -> bytes:
+    """Only a successfully decoded image can be used as the fallback if encoding fails."""
+    file_size = len(image_bytes)
+    try:
+        if image_format == "JPG":
+            image_format = "JPEG"
         if resized:
             img = ImageOps.exif_transpose(img)
 
@@ -83,7 +70,7 @@ def check_and_compress_image_bytes(
         compressed_image = io.BytesIO()
         compressed_size = file_size  # 初始默认为原大小，或者设为无限大也可以
 
-        # 3. 尝试降低质量压缩 (Quality Loop)
+        # 尝试降低质量压缩
         # 注意：PNG 格式忽略 quality 参数，会直接跳过或无效循环
         if resized and image_format == "PNG":
             img.save(compressed_image, format="PNG", optimize=True)
@@ -110,7 +97,7 @@ def check_and_compress_image_bytes(
                 quality -= 15
 
 
-        # 4. 尝试缩小尺寸 (Resize)
+        # 尝试缩小尺寸
         if compressed_size > max_size_bytes:
             logger.info("降质无法满足要求(或为PNG)，开始缩小尺寸...")
             current_size = compressed_size if compressed_size < file_size else file_size

@@ -120,6 +120,79 @@ async def test_structured_failure_preserves_legacy_message(monkeypatch):
         assert await db.scalar(Select(StructuredMessage.id).where(StructuredMessage.session_id == group)) is None
 
 
+@pytest.mark.parametrize("size", [2 * 1024 * 1024 + 1, 1])
+async def test_invalid_image_download_is_skipped(monkeypatch, tmp_path, size):
+    from unittest.mock import Mock, AsyncMock
+
+    from nonebot_plugin_orm import get_session
+    from nonebot_plugin_uninfo import SceneType
+    from nonebot_plugin_alconna.uniseg import Image
+
+    import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate import utils
+    from nonebot_plugin_ai_groupmate.model import ChatHistory, MediaStorage
+
+    group = f"invalid-image-{uuid4()}"
+    session = SimpleNamespace(scene=SimpleNamespace(id=group, type=SceneType.GROUP), user=SimpleNamespace(id="u"))
+    data = b"x" * size
+    log = Mock()
+    monkeypatch.setattr(utils, "logger", log)
+    monkeypatch.setattr(plugin, "logger", log)
+    monkeypatch.setattr(plugin, "image_fetch", AsyncMock(return_value=data))
+    monkeypatch.setattr(plugin, "pic_dir", tmp_path)
+    async with get_session() as db:
+        await plugin.process_image_message(db, Image(id="image.jpg"), cast(Any, None), cast(Any, None), {}, cast(Any, session),
+                                           "user", "id: message\n", image_index=0, image_count=1)
+        log.error.assert_not_called()
+        log.exception.assert_not_called()
+        assert not list(tmp_path.iterdir())
+        assert await db.scalar(Select(MediaStorage).where(MediaStorage.file_hash == plugin.generate_file_hash(data))) is None
+        assert await db.scalar(Select(ChatHistory).where(ChatHistory.session_id == group)) is None
+
+
+async def test_truncated_image_does_not_displace_valid_sibling_or_text(monkeypatch, tmp_path):
+    from io import BytesIO
+    from unittest.mock import AsyncMock
+
+    from PIL import Image as PillowImage
+    from nonebot_plugin_orm import get_session
+    from nonebot_plugin_uninfo import SceneType
+    from nonebot_plugin_alconna.uniseg import Image
+
+    import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate.model import ChatHistory, StructuredMessage
+    from nonebot_plugin_ai_groupmate.structured_message import record_inbound
+
+    group = f"partial-images-{uuid4()}"
+    session = SimpleNamespace(scene=SimpleNamespace(id=group, type=SceneType.GROUP), user=SimpleNamespace(id="u"))
+    buf = BytesIO()
+    PillowImage.new("RGB", (32, 32), (93, 131, 20)).save(buf, "PNG")
+    original = buf.getvalue()
+    # The first response has a readable PNG header but no complete pixel data.
+    monkeypatch.setattr(plugin, "image_fetch", AsyncMock(side_effect=[original[:44], original]))
+    monkeypatch.setattr(plugin, "pic_dir", tmp_path)
+    monkeypatch.setattr(plugin.plugin_config, "message_refactor_pilot_groups", [group])
+    async with get_session() as db:
+        await record_inbound(db, scope="group", session_id=group, platform_id="message", sender_id="u",
+                             sender_name="user", reply_to_id=None, parts=[
+                                 {"type": "image"}, {"type": "text", "text": "看第二张"}, {"type": "image"},
+                             ])
+        await db.commit()
+        for index in (0, 1):
+            await plugin.process_image_message(db, Image(id=f"image-{index}.jpg"), cast(Any, None), cast(Any, None), {},
+                                               cast(Any, session), "user", "id: message\n", image_index=index, image_count=2)
+    async with get_session() as db:
+        row = await db.scalar(Select(StructuredMessage).where(StructuredMessage.session_id == group))
+        assert row is not None
+        assert not row.parts[0].get("media_id")
+        assert row.parts[1]["text"] == "看第二张"
+        saved = (await db.scalars(Select(ChatHistory.media_id).where(ChatHistory.session_id == group))).all()
+        assert list(saved) == [int(row.parts[2]["media_id"])]
+    path, = tmp_path.iterdir()
+    assert path.suffix == ".png"
+    assert path.read_bytes() == original
+
+
 async def test_structured_image_failure_preserves_legacy_image(monkeypatch, tmp_path):
     from nonebot_plugin_orm import get_session
     from nonebot_plugin_uninfo import SceneType

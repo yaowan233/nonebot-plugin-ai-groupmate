@@ -154,6 +154,7 @@ def test_large_gif_survives_ingest_compression_without_losing_frames():
     original = stream.getvalue()
     assert len(original) > 2 * 1024 * 1024
     compressed = check_and_compress_image_bytes(original)
+    assert compressed is not None
     assert compressed == original
     with Image.open(io.BytesIO(compressed)) as result:
         assert getattr(result, "n_frames", 1) == 3

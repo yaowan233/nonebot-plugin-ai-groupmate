@@ -1811,6 +1811,8 @@ async def process_image_message(
             return
 
         pic = await asyncio.to_thread(check_and_compress_image_bytes, pic, image_format=image_format.upper())
+        if pic is None:
+            return
         image_format = await asyncio.to_thread(image_suffix, pic, image_format)
         file_hash = generate_file_hash(pic)
         preferred_file_name = f"{file_hash}.{image_format}"

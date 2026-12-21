@@ -48,9 +48,25 @@ def test_large_ingest_resizes_before_lossy_recompression(oversized_jpeg):
     from nonebot_plugin_ai_groupmate.utils import check_and_compress_image_bytes
 
     compressed = check_and_compress_image_bytes(oversized_jpeg, max_size_mb=0.01)
+    assert compressed is not None
     assert len(compressed) <= 0.01 * 1024 * 1024
     with Image.open(BytesIO(compressed)) as image:
         assert image.size == (145, 256)
+
+
+def test_ingest_keeps_decoded_original_on_encoder_failure(monkeypatch):
+    from unittest.mock import Mock
+
+    from nonebot_plugin_ai_groupmate import utils
+
+    output = BytesIO()
+    Image.new("RGB", (32, 32), "red").save(output, "JPEG")
+    original = output.getvalue()
+    log = Mock()
+    monkeypatch.setattr(utils, "logger", log)
+    monkeypatch.setattr(Image.Image, "save", Mock(side_effect=OSError("encoder failed")))
+    assert utils.check_and_compress_image_bytes(original, max_size_mb=0.0001) == original
+    log.error.assert_called_once()
 
 
 def test_small_file_with_too_many_pixels_is_resized_for_lens(oversized_jpeg):
