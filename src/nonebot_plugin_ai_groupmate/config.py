@@ -22,6 +22,7 @@ class ScopedConfig(BaseModel):
     initiative_enabled: bool = True
     initiative_discovery_enabled: bool = True
     initiative_discovery_web_enabled: bool = False
+    initiative_bot_ids: list[str] = Field(default_factory=list, description="不计入群友反馈和共同兴趣的已知自动账号")
     agent_event_decisions_enabled: bool = True
     # Explicit group lists define which groups may share observation summaries.
     cross_group_spaces: dict[str, list[str]] = Field(default_factory=dict)
@@ -239,7 +240,8 @@ class ScopedConfig(BaseModel):
             return None
         return value
 
-    @field_validator("chat_responses_builtin_tools", "image_generation_background_groups", "message_refactor_pilot_groups", mode="before")
+    @field_validator("chat_responses_builtin_tools", "image_generation_background_groups", "message_refactor_pilot_groups",
+                     "initiative_bot_ids", mode="before")
     @classmethod
     def _parse_chat_responses_builtin_tools(cls, value: Any) -> Any:
         """Accept JSON arrays from env vars and comma-separated WebUI input."""
@@ -256,7 +258,8 @@ class ScopedConfig(BaseModel):
             if item.strip()
         ]
 
-    @field_validator("chat_responses_builtin_tools", "image_generation_background_groups", "message_refactor_pilot_groups")
+    @field_validator("chat_responses_builtin_tools", "image_generation_background_groups", "message_refactor_pilot_groups",
+                     "initiative_bot_ids")
     @classmethod
     def _deduplicate_chat_responses_builtin_tools(cls, value: list[str]) -> list[str]:
         return list(dict.fromkeys(item.strip() for item in value if item.strip()))

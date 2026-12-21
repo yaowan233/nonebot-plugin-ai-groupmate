@@ -20,6 +20,7 @@ SETTING_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             "initiative_enabled",
             "initiative_discovery_enabled",
             "initiative_discovery_web_enabled",
+            "initiative_bot_ids",
             "agent_event_decisions_enabled",
             "cross_group_proactive_enabled",
             "global_model_daily_group_limit_enabled",
@@ -250,6 +251,7 @@ _DIRECT_LABELS = {
     "initiative_enabled": "记住自己的想法和想做的事",
     "initiative_discovery_enabled": "偶尔独自回看本群片段，发现和调整自己的兴趣",
     "initiative_discovery_web_enabled": "允许自主联网探索、持续推进兴趣，并在群聊空档考虑开启自己的话题",
+    "initiative_bot_ids": "不计入共同兴趣和接话反馈的自动账号",
     "agent_event_decisions_enabled": "允许 Agent 自主处理外部事件（含未邀约的好友申请）",
     "cross_group_proactive_enabled": "旧版跨群话题主动推送（已停用）",
     "global_model_daily_group_limit_enabled": "启用每群每日公共模型额度",
@@ -481,9 +483,10 @@ def _render_field(
             f'<textarea data-setting="{key}" rows="5">'
             f'{escape(str(value))}</textarea>'
         )
-    elif field_name in {"image_generation_background_groups", "message_refactor_pilot_groups"}:
+    elif field_name in {"image_generation_background_groups", "message_refactor_pilot_groups", "initiative_bot_ids"}:
+        hint = "账号" if field_name == "initiative_bot_ids" else "群号"
         control = (f'<input type="text" data-setting="{key}" '
-                   f'value="{escape(",".join(value))}" placeholder="群号，多个用逗号分隔" />')
+                   f'value="{escape(",".join(value))}" placeholder="{hint}，多个用逗号分隔" />')
     elif field_name == "chat_responses_builtin_tools":
         tool_options = (
             ("code_interpreter", "代码解释器（限时免工具费）"),

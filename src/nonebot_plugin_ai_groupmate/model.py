@@ -555,6 +555,7 @@ class Initiative(NulSafeModel):
     share: Mapped[str | None] = mapped_column(Text)
     share_at: Mapped[datetime | None]
     share_retry_at: Mapped[datetime | None]
+    share_review: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     sources: Mapped[list[int]] = mapped_column(JSON)
     signals: Mapped[list[str]] = mapped_column(JSON)
     peer: Mapped[str | None] = mapped_column(String(255))
@@ -579,6 +580,7 @@ class InitiativePost(NulSafeModel):
     opening: Mapped[bool] = mapped_column(Boolean)
     continued_by: Mapped[str | None] = mapped_column(String(255))
     reaction: Mapped[str | None] = mapped_column(String(16))
+    engagement: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     stopped: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime]
 

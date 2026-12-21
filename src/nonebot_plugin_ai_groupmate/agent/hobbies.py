@@ -23,8 +23,10 @@ from .task_privacy import TaskAudience
 from ..runtime_config import get_runtime_config
 
 LIFETIME = timedelta(days=90)
+WORK_SHARE_WINDOW = timedelta(days=7)
 SEPARATION = timedelta(hours=1)
 REVISIT_INTERVAL = timedelta(hours=6)
+NEW_PROJECTS_PER_DAY = 3
 WorkFormat = Literal["txt", "md", "json", "csv", "tsv"]
 CONTENT_TYPES = {"txt": "text/plain", "md": "text/markdown", "json": "application/json",
                  "csv": "text/csv", "tsv": "text/tab-separated-values"}
@@ -44,6 +46,7 @@ class Moment(BaseModel):
 
 class HobbyInput(BaseModel):
     theme: str = Field("", max_length=40, description="吸引我的一般问题或做法。可沿用，不要放群名、人名、原话")
+    drive: str = Field(default="", max_length=100, description="一个作品结束后，没人看也还愿意反复尝试的部分。只记自己的偏好")
     basis: list[Title] = Field(default_factory=list, max_length=4, description="新立项时引用自己已有的本群便签标题")
     goal: str = Field("", max_length=120, description="想长期做成什么，新立项必填")
     work: str = Field("", max_length=3600, description="本轮实际写成的完整作品正文。修订时给完整新版，不写计划或文件路径")
@@ -51,7 +54,7 @@ class HobbyInput(BaseModel):
     invite: str = Field("", max_length=120, description="愿意公开本版作品时，想请本群自愿参与的具体动作")
     excerpt: str = Field(default="", max_length=120, description="只愿意晒给本群的本版连续原文，不交出其余私稿")
     origins: list[int] = Field(default_factory=list, max_length=4, description="当初引起兴趣的本群片段编号，不能填消息 ID")
-    rest: bool = Field(default=False, description="保留作品但不主动再安排私下回看")
+    rest: bool = Field(default=False, description="自己对整个方向失去兴趣才暂停。做完一版、想分享或无人回应都不需要设它")
 
 
 def _compact(text: str) -> str:
@@ -91,11 +94,20 @@ async def repeats(db: AsyncSession, bot_id: str, local: Sequence[Initiative], no
     return hits
 
 
+async def settling_in(db: AsyncSession, bot: str, now: datetime) -> bool:
+    """Account-wide pace for spontaneous starts, without importing another room's ideas."""
+    starts = await db.scalars(select(Initiative.updated_at).where(
+        Initiative.bot_id == bot, Initiative.kind == "wish", Initiative.expires_at > now,
+        Initiative.project["since"].as_string() > (now - timedelta(days=1)).isoformat(timespec="seconds"),
+    ).limit(NEW_PROJECTS_PER_DAY))
+    return len(starts.all()) >= NEW_PROJECTS_PER_DAY
+
+
 async def _revisit_project(db: AsyncSession, bot: str, now: datetime) -> bool:
     """Spend the account's next reflection on one older edition, never on sending it."""
     projects = (await db.scalars(select(Initiative).options(load_only(
         Initiative.project, Initiative.updated_at, Initiative.wake_reason, Initiative.wake_at, Initiative.revision,
-        Initiative.feedback_at, Initiative.share_at, Initiative.signals,
+        Initiative.feedback_at, Initiative.signals,
     )).where(
         Initiative.bot_id == bot, Initiative.kind == "wish", Initiative.project.is_not(None), Initiative.expires_at > now,
     ).order_by(Initiative.updated_at.desc()).limit(96))).all()
@@ -114,27 +126,30 @@ async def _revisit_project(db: AsyncSession, bot: str, now: datetime) -> bool:
     def rank(row: Initiative) -> tuple | None:
         project = row.project or {}
         if (row.wake_reason != "spent" or row.wake_at or row.feedback_at or row.signals or row.updated_at > cutoff
-                or project.get("rest") or not project.get("editions") or project.get("plans_only", 0) >= 2
-                or (row.share_at and row.share_at > now - timedelta(days=2))):
+                or project.get("rest") or not project.get("editions") or project.get("plans_only", 0) >= 2):
             return None
         editions = project["editions"]
         version = editions[-1]["number"]
+        days = project.get("days", len({e["at"][:10] for e in editions}))
         if project.get("reviewed") == version:
-            return None
+            # One extra, delayed look at a multi-day pursuit with its own motivation.
+            if (not project.get("drive") or days < 2 or project.get("returned") == version
+                    or project.get("reviewed_at", "") > (now - timedelta(days=7)).isoformat()):
+                return None
         event = feedback.get((row.session_id, row.title))
-        if event and (event.stopped or event.reaction == "unwelcome"):
+        if event and event.stopped:
             return None
-        joined = bool(event and event.continued_by)
-        if not joined and version in (project.get("presented"), project.get("offered")):
-            return None
-        days = len({e["at"][:10] for e in editions})
-        return (days, joined, min(version, 5), row.updated_at)
+        # A response can inspire another attempt, but an audience is optional.
+        joined = bool(event and event.continued_by and event.reaction not in {"answer", "unwelcome"})
+        return (min(days, 7), bool(project.get("drive")), joined, min(version, 5), row.updated_at)
 
     eligible = [(priority, r) for r in projects if (priority := rank(r))]
     if not eligible:
         return False
     _, row = max(eligible, key=lambda pair: pair[0])
     project = dict(row.project or {})
+    if project.get("reviewed") == project["editions"][-1]["number"]:
+        project["returned"] = project["reviewed"]
     project.update(reviewed=project["editions"][-1]["number"], reviewed_at=now.isoformat())
     await db.execute(update(Initiative).where(
         Initiative.bot_id == bot, Initiative.session_id == row.session_id, Initiative.title == row.title,
@@ -156,7 +171,7 @@ async def queue_reviews(now: datetime, bots: list[str]) -> None:
                 Initiative.wake_at > now - timedelta(hours=1),
             ).limit(1)):
                 continue
-            if await _revisit_project(db, bot, now):
+            if await _revisit_project(db, bot, now) or await settling_in(db, bot, now):
                 continue
             candidates = (await db.scalars(select(Initiative).where(
                 Initiative.bot_id == bot, Initiative.kind == "view", Initiative.wake_reason.in_(("time", "explore_time")),
@@ -195,12 +210,14 @@ def can_start(change: HobbyInput, rows: Sequence[Initiative], revisions: dict[st
     return max(times) - min(times) >= SEPARATION and len({s.thought for s in sources}) > 1
 
 
-def revise(previous: dict | None, change: HobbyInput, now: datetime) -> dict | None:
+def revise(previous: dict | None, change: HobbyInput, now: datetime, *, planning: bool = False) -> dict | None:
     """Append a real edition, retaining the starting point and three recent versions."""
     at = now.isoformat(timespec="seconds")
     project: dict[str, Any] = dict(previous or {"since": at, "basis": change.basis, "editions": []})
     if change.goal:
         project["goal"] = change.goal
+    if change.drive:
+        project["drive"] = change.drive
     editions = project["editions"]
     if change.work:
         if "\x00" in change.work or not change.work.strip():
@@ -214,10 +231,12 @@ def revise(previous: dict | None, change: HobbyInput, now: datetime) -> dict | N
         if any(e["digest"] == digest for e in editions):
             return None
         version = editions[-1]["number"] + 1 if editions else 1
+        days = project.get("days", len({e["at"][:10] for e in editions}))
+        project["days"] = days + int(not editions or editions[-1]["at"][:10] != at[:10])
         editions = [*editions, {"number": version, "at": at, "digest": digest, "body": change.work, "format": fmt}]
         project["editions"] = editions[:1] + editions[1:][-3:]
         project["plans_only"] = 0
-    elif previous and not (change.invite or change.excerpt):
+    elif previous and planning:
         project["plans_only"] = project.get("plans_only", 0) + 1
     project.pop("excerpt", None)
     if change.excerpt:
@@ -269,6 +288,9 @@ def describe(row: Initiative, *, private: bool, focused: bool) -> dict:
     result: dict = {"长期目标": project["goal"], "开始于UTC": project["since"]}
     if private:
         result["起点"] = project["basis"]
+        result["真正动手的天数"] = project.get("days", len({e["at"][:10] for e in project["editions"]}))
+        if project.get("drive"):
+            result["没人看也愿意做的事"] = project["drive"]
         if project.get("rest"):
             result["状态"] = "已经决定先搁置"
         if project.get("presented"):

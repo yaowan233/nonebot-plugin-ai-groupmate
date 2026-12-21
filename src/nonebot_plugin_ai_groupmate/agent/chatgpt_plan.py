@@ -24,6 +24,7 @@ from langchain_core.messages import (
 from langchain_core.runnables import RunnableLambda
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
+from . import public_diagnostics
 from ..config import ScopedConfig
 from ..chatgpt_auth import RESOURCE, PlanError, plan_home, access_token
 from ..group_model_config import uses_chatgpt_plan
@@ -274,15 +275,22 @@ class ChatGPTPlan:
             async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
                 for attempt in range(2):
                     token = await asyncio.to_thread(access_token, self.home, rejected)
+                    headers = {"Authorization": "Bearer " + token}
+                    diagnostic = public_diagnostics.begin_attempt()
+                    if diagnostic is not None:
+                        headers["X-Client-Request-Id"] = diagnostic["client_id"]
                     try:
                         async with aconnect_sse(
                             client,
                             "POST",
                             RESOURCE + "/responses",
                             json=body,
-                            headers={"Authorization": "Bearer " + token},
+                            headers=headers,
                         ) as source:
                             status = source.response.status_code
+                            if diagnostic is not None:
+                                diagnostic.update(status=status, request_id=public_diagnostics.request_id(
+                                    source.response.headers.get("x-request-id")))
                             if status != 200:
                                 raise _RequestFailure(status, "http")
                             # The plan endpoint sometimes omits Content-Type.
@@ -295,6 +303,8 @@ class ChatGPTPlan:
                                 if kind in ("response.failed", "response.incomplete", "error"):
                                     raise _RequestFailure(status, kind, data)
                                 if kind == "response.completed":
+                                    if diagnostic is not None:
+                                        diagnostic["event"] = kind
                                     result = _result(data["response"], {tool["name"] for tool in self.tools})
                                     break
                                 # Only heartbeats escape before completion, never partial text or calls.
@@ -311,6 +321,9 @@ class ChatGPTPlan:
 
                     # Retry just this model request, never the graph or a completed tool.
                     retry = attempt == 0 and (failure.status == 401 or failure.transient)
+                    if diagnostic is not None:
+                        diagnostic.update(event=failure.event, code=failure.code, reason=failure.reason,
+                                          blocked=failure.blocked, retry=retry)
                     logger.warning(
                         f"[ChatGPTPlan] event={failure.event} status={failure.status} code={failure.code} "
                         f"reason={failure.reason} attempt={attempt + 1} retry={retry}"

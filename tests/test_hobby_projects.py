@@ -418,3 +418,115 @@ async def test_private_revisit_learns_from_real_responses_and_skips_resting_proj
     wake, = await due_wakes([bot], later)
     assert wake.reason == "resume"
     assert wake.title == "光"
+
+
+async def test_showing_an_edition_without_an_answer_does_not_kill_private_interest(scope):
+    from nonebot_plugin_ai_groupmate.agent.hobbies import queue_reviews
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, claim_wake, claim_share, pending_shares
+
+    await seed(scope)
+    await note(scope, "风的地图", "这格好像在转", goal="找找会动的图形", basis=["初稿", "第二稿"],
+               work="↖↗↘↙", excerpt="↖↗↘↙")
+    now = utcnow()
+    offered, = await pending_shares([scope], now)
+    assert await claim_share(offered, now)
+    await record_post(scope, "demo", "8642", "↖↗↘↙", title=offered.title, opening=True, now=now, revision=offered.revision)
+    later = now + timedelta(days=1)
+    await queue_reviews(later, [scope[0]])
+    wake, = await due_wakes([scope[0]], later)
+    assert wake.reason == "resume"
+    assert wake.title == "风的地图"
+    assert await claim_wake(wake, later)
+    assert not await pending_shares([scope], later)
+
+
+async def test_favourite_can_return_while_still_waiting_to_share_then_once_after_a_week(scope, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import hobbies, initiative
+
+    await seed(scope)
+    start = initiative.utcnow()
+    monkeypatch.setattr(initiative, "utcnow", lambda: start)
+    await note(scope, "逆序", "两头都能读", goal="从两头写东西", basis=["初稿", "第二稿"],
+               work="从左到右", drive="我喜欢前后交换之后意思忽然变掉")
+    now = start + timedelta(days=2)
+    monkeypatch.setattr(initiative, "utcnow", lambda: now)
+    await note(scope, "逆序", "再试一种变化", work="从右到左", excerpt="从右到左")
+    assert "我喜欢前后交换" in (await prepare(scope))[1]
+    later = now + timedelta(hours=7)
+    bot = scope[0]
+    await hobbies.queue_reviews(later, [bot])
+    wake, = await initiative.due_wakes([bot], later)
+    assert wake.reason == "resume"
+    assert await initiative.claim_wake(wake, later)
+    assert await initiative.pending_shares([scope], now + timedelta(days=6))
+    assert not await initiative.pending_shares([scope], now + timedelta(days=7))
+    for days, count in ((1, 0), (8, 1), (17, 0)):
+        at = later + timedelta(days=days)
+        await hobbies.queue_reviews(at, [bot])
+        ready = await initiative.due_wakes([bot], at)
+        assert sum(w.reason == "resume" for w in ready) == count
+        for due in ready:
+            assert await initiative.claim_wake(due, at)
+
+
+async def test_private_updates_do_not_replace_a_waiting_excerpt_or_extend_its_deadline(scope, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import initiative
+
+    await seed(scope)
+    await note(scope, "逆序", "初版出来了", goal="从两头写东西", basis=["初稿", "第二稿"],
+               work="没打算晒的开头\n末尾", excerpt="末尾")
+    now = initiative.utcnow()
+    first, = await initiative.pending_shares([scope], now)
+    assert await initiative.claim_share(first, now, wait_minutes=60, latest="123", platform="demo", evidence=("1", "2"))
+    monkeypatch.setattr(initiative, "utcnow", lambda: now + timedelta(minutes=30))
+    await note(scope, "逆序", "留给自己的想法", next_step="下一版加一句")
+    assert not await initiative.pending_shares([scope], now + timedelta(minutes=45))
+    waiting, = await initiative.pending_shares([scope], now + timedelta(hours=2))
+    assert waiting.proposal == first.proposal
+    assert "没打算晒" not in waiting.proposal
+    assert waiting.support == ("1", "2")
+    assert not await initiative.pending_shares([scope], now + timedelta(days=7))
+    await note(scope, "逆序", "没那么想说了", withdraw=True)
+    assert not await initiative.pending_shares([scope], now + timedelta(hours=2))
+
+
+async def test_full_notebook_keeps_waiting_idea_but_stops_after_three_misses(scope, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import initiative
+
+    now = initiative.utcnow()
+    await note(scope, "想分享的事", "做了一半", share="有个意外的发现")
+    for i in range(6):
+        monkeypatch.setattr(initiative, "utcnow", lambda i=i: now + timedelta(minutes=1 + i))
+        await note(scope, f"随手记{i}", "路过")
+    assert not await saved(scope, "随手记0")
+    for attempt in range(3):
+        at = now + timedelta(hours=1 + attempt * 4)
+        wake, = await initiative.pending_shares([scope], at)
+        assert wake.attempts == attempt
+        assert await initiative.claim_share(wake, at, wait_minutes=30, latest=str(100 + attempt))
+        assert not await initiative.claim_share(wake, at + timedelta(hours=4))
+    assert not await initiative.pending_shares([scope], now + timedelta(hours=18))
+    retained = await saved(scope, "想分享的事")
+    assert retained is not None
+    assert retained.thought == "做了一半"
+
+
+async def test_new_projects_across_rooms_slow_idle_starts_without_leaking_material(scope):
+    from nonebot_plugin_ai_groupmate.agent import hobbies, initiative
+
+    bot = scope[0]
+    for i in range(3):
+        key = (bot, uuid4().hex)
+        await seed(key)
+        await note(key, f"别处的私稿{i}", "试好了", goal="试试换个顺序", basis=["初稿", "第二稿"], work=f"底稿{i}")
+    await seed(scope)
+    _, prompt = await prepare(scope)
+    assert "先做自己还惦记的旧作" in prompt
+    assert "别处的私稿" not in prompt
+    now = initiative.utcnow()
+    await hobbies.queue_reviews(now, [bot])
+    assert not await initiative.due_wakes([bot], now)
+    await hobbies.queue_reviews(now + timedelta(hours=8), [bot])
+    wake, = await initiative.due_wakes([bot], now + timedelta(hours=8))
+    assert wake.reason == "resume"

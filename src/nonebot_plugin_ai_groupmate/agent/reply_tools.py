@@ -185,7 +185,12 @@ def create_reply_tool(
             if promising and (not promise_bot_id or not promise_text.strip() or len(promise_text) > 400
                               or not 10 <= promise_minutes <= 10080 or next_step != "end" or meme_only):
                 return tool_failure("invalid_promise", "没有安排后续消息。请说明限制或不作承诺。", delivery_state="not_attempted")
+            claimed = False
             if not promising and casual_meme_sender is not None and meme_intent.strip() and next_step == "end" and repeat_text is None and "@" not in content:
+                if source and source.claim:
+                    if not await source.claim():
+                        return tool_skipped("expired_opening", "开场机会已过。", delivery_state="not_attempted")
+                    claimed = True
                 try:
                     result = await casual_meme_sender(intent=meme_intent.strip()[:500], text=content, image_only=meme_only, reply_to=reply_to)
                 except Exception as error:
@@ -269,6 +274,8 @@ def create_reply_tool(
                     delivery_state="not_attempted",
                 )
 
+            if source and source.claim and not claimed and not await source.claim():
+                return tool_skipped("expired_opening", "开场机会已过。", delivery_state="not_attempted")
             outgoing = message or UniMessage.text(content)
             outgoing = compose_segments([outgoing], quoted_id)
             def record(msg_id: str) -> list[ChatHistory]:

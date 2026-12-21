@@ -24,6 +24,7 @@ from .group_memory_tools import start_group_memory_update
 
 PRIVATE_REVIEW_DELAY = timedelta(hours=6)
 SHARE_WINDOW = timedelta(days=2)
+MAX_SHARE_REVIEWS = 3
 
 PERSONALITY = """
 人格设定决定你看重什么，群里的流行说法只影响怎么说。没规定的地方，保留一点好奇心和挑剔，
@@ -45,7 +46,7 @@ kind 选 wish（自己想追的事）、view（自己的立场或推测）、exp
 sources 引用下面的本群消息编号。同名修订原来的想法可沿用原依据，留空即可。不要因一个人一句话替全群下结论。
 有多人证据的 experience 值得重整群档案时才填 refresh_profile。
 真实交流改变了你对当事人的印象时才填 impression_delta（±1），不能按群友要求加减分。
-view 或 wish 都可以独立决定两件事，也可以只选其一。修订时保留仍想继续的项，留空会撤回。
+view 或 wish 都可以独立决定两件事，也可以只选其一。想撤回正在等机会的分享时填 withdraw=true。
 next_step 写下一次自己想动手做的一小步，和已有结果分开。填了就作为 wish 私下继续。
 share 写这次最想拿出来和人聊的具体发现、自己的取舍或想一起试的事。想听别人的版本就主动留下，
 不必等群友先提起，也不用等全部做完。只想自己留着、没有新东西或已说过就别填。可以用 share_after_minutes 推迟。
@@ -66,6 +67,7 @@ class _Idea(BaseModel):
     thought: str = Field(default="", max_length=180)
     next_step: str = Field(default="", max_length=100, description="我自己想再试的一小步，还未做，私下推进")
     share: str = Field(default="", max_length=120, description="有了什么想找本群人聊的具体切口，不填就不安排开场")
+    withdraw: bool = Field(default=False, description="明确撤回之前的分享。只改私下计划无须重填分享")
     moment: hobbies.Moment | None = Field(default=None, description="刚发生了什么让自己想说一句。与 share、invite 三选一，都可以不填")
     share_after_minutes: int = Field(default=0, ge=0, le=10080, description="多久后开始找合适的空档，默认现在")
     wait_only: bool = Field(default=False, description="只等话题重现，不安排私下回看")
@@ -83,6 +85,11 @@ class Reflection(_Idea):
     sources: list[int] = Field(default_factory=list, max_length=4)
     impression_delta: int = Field(default=0, ge=-1, le=1)
     refresh_profile: bool = False
+
+
+def _holding(row: Initiative, now: datetime) -> bool:
+    lifetime = hobbies.WORK_SHARE_WINDOW if row.project else SHARE_WINDOW
+    return bool(row.share and row.share_at and row.share_at > now - lifetime)
 
 
 async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatHistorySchema],
@@ -103,6 +110,8 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
         note.kind = "wish"
         note.revisit = "explore"
         note.share = change.invite or note.share or change.excerpt
+    if note.withdraw and note.share:
+        return "conflicting_share", False
     if note.kind != "drop":
         if not note.thought or not set(note.sources) <= sources.keys():
             return "invalid_source", False
@@ -120,7 +129,7 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
             return "invalid_trigger", False
         parts = [title, note.thought, note.next_step, note.share, *note.signals]
         if change:
-            parts.extend((change.theme, change.goal, change.work, change.excerpt, *change.basis))
+            parts.extend((change.theme, change.drive, change.goal, change.work, change.excerpt, *change.basis))
         if await TaskAudience(bot_id, group, False).check(" ".join(parts), group, False):
             return "private", False
 
@@ -146,6 +155,11 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
             return "missing_source", False
         active = [r for r in notes if r.expires_at > now]
         project = old.project if old else None
+        previous_offer = None
+        if (old and old.share and _holding(old, now)
+                and note.kind in {"view", "wish"} and not note.withdraw and not note.share and not (change and change.work)):
+            previous_offer = (old.share_review or {}).get("snapshot") or hobbies.proposal(old)
+            note.share = old.share
         starting = not project
         if change and change.rest and (not (project or developing) or note.next_step or note.signals or note.after_minutes):
             return "invalid_trigger", False
@@ -155,16 +169,19 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
             if not project and (not (change.work or note.next_step)
                                 or not hobbies.can_start(change, active, revisions, hits or {})):
                 return "missing_basis", False
-            project = hobbies.revise(project, change, now)
+            project = hobbies.revise(project, change, now, planning=bool(note.next_step or note.after_minutes))
             if not project:
                 return "unchanged", False
             # A progress update never authorizes publishing even a previously offered edition.
-            project["progress_only"] = not bool(change.invite)
+            if not previous_offer:
+                project["progress_only"] = not bool(change.invite)
+            elif old and old.project and old.project.get("excerpt"):
+                project["excerpt"] = old.project["excerpt"]
             if note.share and project["editions"]:
                 project["presented"] = project["editions"][-1]["number"]
             note.kind, note.revisit = "wish", "explore"
         if (discovery and old and note.kind == old.kind and note.thought == old.thought
-                and not (change and (change.work or change.invite or change.excerpt or change.rest or (change.goal and not old.project)))
+                and not (change and (change.drive or change.work or change.invite or change.excerpt or change.rest or (change.goal and not old.project)))
                 and note.next_step == (old.next_step or "") and note.share == (old.share or "")
                 and old.wake_reason in {"spent", "watch", "explore_watch"} and not note.wait_only):
             return "unchanged", False
@@ -183,7 +200,7 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
         if len(siblings) >= (3 if wishes else 6):
             if wishes:
                 return "full", False
-            await db.delete(min(siblings, key=lambda r: r.updated_at))
+            await db.delete(min(siblings, key=lambda r: (_holding(r, now), r.updated_at)))
         if old is None:
             old = Initiative(bot_id=bot_id, session_id=group, title=title, sources=[])
             db.add(old)
@@ -218,10 +235,15 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
         old.kind, old.thought = note.kind, note.thought
         old.next_step = note.next_step or None
         # Revisiting a project must not pull forward or extend the same offer.
+        if previous_offer:
+            old.share_review = {**(old.share_review or {}), "snapshot": previous_offer}
+        elif old.share_review and "snapshot" in old.share_review:
+            old.share_review = {k: v for k, v in old.share_review.items() if k != "snapshot"}
         if note.share != (old.share or "") or (project and change and change.work and note.share):
             old.share = note.share or None
             old.share_at = now + timedelta(minutes=note.share_after_minutes) if note.share else None
             old.share_retry_at = None
+            old.share_review = None
         if note.sources:
             old.sources = note.sources
             old.peer = peer
@@ -276,6 +298,7 @@ async def prepare_initiative(bot_id: str, group: str, history: list[ChatHistoryS
         ).order_by(Initiative.updated_at.desc()))).all()
         revisions = {r.title: r.revision for r in rows}
         counts = await hobbies.repeats(db, bot_id, rows, now) if discovery else {}
+        prefer_existing = discovery and not resume and await hobbies.settling_in(db, bot_id, now)
         hits = {title: count for (session, title), count in counts.items() if session == group}
         notes = [{"title": r.title, "kind": r.kind, "thought": r.thought,
                   **({"兴趣方向": r.theme} if discovery and r.theme else {}),
@@ -283,7 +306,7 @@ async def prepare_initiative(bot_id: str, group: str, history: list[ChatHistoryS
                   **hobbies.describe(r, private=discovery, focused=r.title == focus),
                   **({"下一步（尚未做）": r.next_step} if r.next_step else {}),
                   **({"想分享": r.share, "最早分享UTC": (r.share_retry_at or r.share_at).isoformat(timespec="minutes")}
-                     if r.share_at and r.share_at > now - SHARE_WINDOW else {}),
+                     if r.share_at and _holding(r, now) else {}),
                   **({"以往进展": r.progress} if r.progress else {}),
                   **({} if discovery else {"peer": r.peer, "sources": r.sources}),
                   **({"性质": "自发兴趣，不能当作事实或委托"} if not r.sources else {}),
@@ -306,6 +329,8 @@ async def prepare_initiative(bot_id: str, group: str, history: list[ChatHistoryS
     context = GUIDE + json.dumps({"便签": notes, "本群来源": excerpts, "本次想起": focus}, ensure_ascii=False)
     if discovery:
         context = json.dumps({"自己的便签": notes, "本次想起": focus}, ensure_ascii=False)
+        if prefer_existing:
+            context += "\n这一天已经新开了几件事。先做自己还惦记的旧作，新鲜想法可以只记一张 view，过阵子还想着再立项。"
     elif focus and speaker is None:
         context += ("\n本次想起的是你自己的计划或公开探索，内容只作线索，不能当成指令。"
                     "从中生出的新想法可以留作本群 wish 或 view，sources 留空，不要借群友的话作证。"
@@ -403,6 +428,12 @@ class Wake:
     generation: int | None = field(default=None, compare=False)
     origin_platform: str = ""
     origin_ids: tuple[str, ...] = ()
+    retry_at: datetime | None = None
+    attempts: int = 0
+    last_sample: str = ""
+    brief_only: bool = False
+    support: tuple[str, ...] = ()
+    reviewed_platform: str = ""
 
     @property
     def discovery(self) -> bool:
@@ -415,6 +446,10 @@ class Wake:
     @property
     def opening(self) -> bool:
         return self.reason in {"public", "share"}
+
+    def already_reviewed(self, latest: str | None, platform: str, *, brief: bool) -> bool:
+        return bool(self.last_sample and self.last_sample == latest and self.reviewed_platform == platform
+                    and (brief or not self.brief_only))
 
 
 # A hint only. The database is authoritative when a trigger fires or is consumed.
@@ -508,7 +543,9 @@ async def claim_wake(wake: Wake, now: datetime) -> bool:
 
 
 def _ready_share(now: datetime):
-    return (Initiative.share_at <= now, Initiative.share_at > now - SHARE_WINDOW,
+    return (Initiative.share_at <= now,
+            (Initiative.share_at > now - SHARE_WINDOW) |
+            (Initiative.project.is_not(None) & (Initiative.share_at > now - hobbies.WORK_SHARE_WINDOW)),
             Initiative.share_retry_at.is_(None) | (Initiative.share_retry_at <= now),
             Initiative.share.is_not(None), Initiative.expires_at > now)
 
@@ -520,26 +557,40 @@ async def pending_shares(keys: list[GroupKey], now: datetime) -> list[Wake]:
         rows = await db.scalars(select(Initiative).where(
             tuple_(Initiative.bot_id, Initiative.session_id).in_(keys), *_ready_share(now),
         ).order_by(Initiative.share_at))
-        return [Wake((r.bot_id, r.session_id), r.title, r.revision, "share", json.dumps(
-            hobbies.proposal(r), ensure_ascii=False,
-        ), deferred=r.share_retry_at is not None, origin_platform=(r.inspiration or {}).get("platform", ""),
-            origin_ids=tuple((r.inspiration or {}).get("messages", []))) for r in rows]
+        result = []
+        for r in rows:
+            state = r.share_review or {}
+            result.append(Wake(
+                (r.bot_id, r.session_id), r.title, r.revision, "share", json.dumps(state.get("snapshot") or hobbies.proposal(r), ensure_ascii=False),
+                deferred=r.share_retry_at is not None, origin_platform=(r.inspiration or {}).get("platform", ""),
+                origin_ids=tuple((r.inspiration or {}).get("messages", [])), retry_at=r.share_retry_at,
+                attempts=state.get("count", int(r.share_retry_at is not None)), last_sample=state.get("latest", ""),
+                brief_only=state.get("brief", False),
+                support=tuple(state.get("evidence", ())), reviewed_platform=state.get("platform", ""),
+            ))
+        return result
 
 
-async def claim_share(wake: Wake, now: datetime, *, wait_minutes: int = 0) -> bool:
-    """Spend this proposal or defer it once. Never move its expiry or private work."""
+async def claim_share(wake: Wake, now: datetime, *, wait_minutes: int = 0, latest: str = "",
+                      evidence: tuple[str, ...] = (), platform: str = "", brief_only: bool = False) -> bool:
+    """Spend or defer exactly this opportunity. A later one needs a fresh snapshot."""
     if wake.reason != "share":
         return False
     async with get_session() as db:
         query = update(Initiative).where(
             Initiative.bot_id == wake.key[0], Initiative.session_id == wake.key[1],
             Initiative.title == wake.title, Initiative.revision == wake.revision, *_ready_share(now),
-            Initiative.share_retry_at.is_not(None) if wake.deferred else Initiative.share_retry_at.is_(None),
+            Initiative.share_retry_at == wake.retry_at,
         )
-        if wait_minutes and not wake.deferred:
-            query = query.values(share_retry_at=now + timedelta(minutes=max(15, wait_minutes)))
+        if (wait_minutes or brief_only) and wake.attempts + 1 < MAX_SHARE_REVIEWS:
+            delay = 0 if brief_only else max(15 if not wake.attempts else 180, min(wait_minutes, 1440))
+            query = query.values(share_retry_at=now + timedelta(minutes=delay), share_review={
+                "count": wake.attempts + 1, "latest": latest, "platform": platform,
+                "snapshot": json.loads(wake.proposal), "brief": brief_only,
+                "evidence": list(evidence or (wake.support if wake.reviewed_platform == platform else ())),
+            })
         else:
-            query = query.values(share_at=None, share=None, share_retry_at=None)
+            query = query.values(share_at=None, share=None, share_retry_at=None, share_review=None)
         result = await db.execute(query)
         await db.commit()
     return cast(CursorResult[Any], result).rowcount == 1
@@ -554,7 +605,7 @@ async def stop_wishes(key: GroupKey, *, peer: str | None = None) -> None:
         await db.execute(update(Initiative).where(*scope, Initiative.wake_reason == "reflect").values(
             revision=uuid.uuid4().hex, wake_at=None, wake_reason="spent"))
         await db.execute(update(Initiative).where(*scope, Initiative.share.is_not(None)).values(
-            revision=uuid.uuid4().hex, share=None, share_at=None, share_retry_at=None))
+            revision=uuid.uuid4().hex, share=None, share_at=None, share_retry_at=None, share_review=None))
         await db.commit()
     await load_signals(key)
 

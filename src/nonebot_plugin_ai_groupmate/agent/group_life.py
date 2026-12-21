@@ -9,12 +9,12 @@ from datetime import datetime, timedelta
 from dataclasses import field, dataclass
 from collections.abc import Sequence
 
-from nonebot import get_bots
 from sqlalchemy import or_, select, union_all
 from nonebot_plugin_orm import get_session
 
 from ..model import InitiativePost, StructuredMessage
-from .feedback import RETENTION, FEEDBACK_WINDOW, _local, _compact
+from .audience import known_accounts, likely_automated
+from .feedback import RETENTION, FEEDBACK_WINDOW, _local, _compact, engagement_depth
 from ..observation import OPENING_PAUSE, MIN_OPENING_PAUSE, RECENT_ACTIVITY_SECONDS
 from ..scheduled_tasks import utcnow
 
@@ -33,9 +33,20 @@ class GroupLife:
     quick_turns: int = 0
     latest_id: str | None = None
     pauses: dict[str, int] = field(default_factory=dict)
+    vocabulary: dict[str, set[str]] = field(default_factory=dict, repr=False)
+
+    def relevance(self, topic: str) -> int:
+        """Local tie-break only. A text match can never authorize a post."""
+        terms = _fragments(topic)
+        matches = sum(bool(terms & words) for words in self.vocabulary.values())
+        return min(matches, 2)
+
+    def interest(self, title: str) -> int:
+        here = [c for c in self.contacts if c["话题"] == title and c["发言人"] in self.present]
+        return max((2 if c.get("展开") else 1 for c in here), default=0) if title else 0
 
     def familiar(self, title: str) -> bool:
-        return bool(title) and any(c["话题"] == title and c["发言人"] in self.present for c in self.contacts)
+        return bool(self.interest(title))
 
     def suitable(self, seconds: float) -> bool:
         if seconds > RECENT_ACTIVITY_SECONDS:
@@ -55,6 +66,11 @@ class GroupLife:
 
 def _text(row: StructuredMessage) -> str:
     return "".join(str(part.get("text", "")) for part in row.parts if part.get("type") == "text").strip()
+
+
+def _fragments(text: str) -> set[str]:
+    value = _compact(text[:300])
+    return {value[i:i + 3] for i in range(len(value) - 2) if not value[i:i + 3].isdigit()}
 
 
 def _ordinary(row: StructuredMessage) -> bool:
@@ -100,6 +116,8 @@ def observe(rows: Sequence[StructuredMessage], posts: Sequence[InitiativePost], 
     count_quotes = 0
     for i, row in enumerate(rows):
         at = row.created_at
+        if i >= len(rows) - 80 and not _directed(row):
+            life.vocabulary.setdefault(person(row), set()).update(_fragments(_text(row)))
         if at >= now - LONG_PAUSE:
             life.present.add(person(row))
         count_quotes += int(bool(row.reply_to_id))
@@ -129,21 +147,30 @@ def observe(rows: Sequence[StructuredMessage], posts: Sequence[InitiativePost], 
                   "首条有字时的字数中位数": statistics.median(lengths) if lengths else None,
                   "最近首条和连发形式": shapes, "近期发言顺序": recent}
 
-    accepted = {p.message_id: p for p in posts if not p.stopped and p.reaction != "unwelcome"
+    accepted = {p.message_id: p for p in posts if not p.stopped and p.reaction not in {"unwelcome", "answer"}
                 and (p.reaction != "unknown" or p.continued_by)}
     continued = {p.continued_by: p for p in accepted.values() if p.continued_by}
+    for p in accepted.values():
+        if p.reaction == "continued":
+            continued.update(dict.fromkeys((p.engagement or {}).get("messages", []), p))
+    by_post: dict[str, list[StructuredMessage]] = {}
+    for row in replies:
+        if match := continued.get(row.platform_id):
+            by_post.setdefault(match.message_id, []).append(row)
+    discussed = {key for key, items in by_post.items() if engagement_depth(items)[1] > 1}
     seen = set()
     for row in replies:
         post = accepted.get(row.reply_to_id) if row.reply_to_id else continued.get(row.platform_id)
         if not post or not _local(post.created_at) < row.created_at <= _local(post.created_at + FEEDBACK_WINDOW):
             continue
-        if post.reaction == "continued" and post.continued_by != row.platform_id:
+        if post.reaction == "continued" and continued.get(row.platform_id) is not post:
             continue
         text = _compact(_text(row))
         if not text or not _ordinary(row) or text == _compact(post.excerpt) or (row.sender_id, post.message_id) in seen:
             continue
         seen.add((row.sender_id, post.message_id))
         life.contacts.append({"发言人": person(row), "话题": post.title or post.excerpt[:40],
+                              "展开": post.message_id in discussed,
                               "时间": row.created_at.isoformat(timespec="minutes"),
                               "行为": "引用" if row.reply_to_id else "接话"})
         if len(life.contacts) >= 12:
@@ -157,7 +184,7 @@ async def group_life(bot_id: str, group: str, platform: str, aliases: dict[str, 
     local_now = _local(now)
     m = StructuredMessage
     scope = (m.platform == platform, m.bot_id == bot_id, m.scope == "group", m.session_id == group,
-             m.sender_kind == "user", m.sender_id.not_in({bot_id, *get_bots()}),
+             m.sender_kind == "user", m.sender_id.not_in(known_accounts(bot_id)),
              m.created_at > _local(now - RETENTION), m.created_at <= local_now)
     prior_hours = None
     async with get_session() as db:
@@ -166,6 +193,7 @@ async def group_life(bot_id: str, group: str, platform: str, aliases: dict[str, 
             InitiativePost.created_at > now - RETENTION, InitiativePost.created_at <= now,
         ).order_by(InitiativePost.created_at.desc()).limit(40))).all()
         rows = (await db.scalars(select(m).where(*scope).order_by(m.created_at.desc(), m.id.desc()).limit(RECENT_LIMIT))).all()
+        excluded = likely_automated(list(reversed(rows)))
         if len(rows) == RECENT_LIMIT and silence_seconds and silence_seconds > RECENT_ACTIVITY_SECONDS:
             # Busy groups can fill the entire sample in one morning. Take the
             # start of each earlier window, including a lead-in to detect gaps.
@@ -175,9 +203,13 @@ async def group_life(bot_id: str, group: str, platform: str, aliases: dict[str, 
                 batch = select(m.id).where(*scope, m.created_at.between(at - HOUR - LONG_PAUSE, at + HOUR))
                 windows.append(select(batch.order_by(m.created_at, m.id).limit(64).subquery().c.id))
             history = await db.scalars(select(m).where(m.id.in_(union_all(*windows))).order_by(m.created_at, m.id))
-            prior_hours = [r for r in history if _ordinary(r)]
+            prior_hours = [r for r in history if r.sender_id not in excluded and _ordinary(r)]
+        selected = {p.continued_by for p in posts if p.continued_by}
+        for p in posts:
+            selected.update((p.engagement or {}).get("messages", []))
         replies = (await db.scalars(select(m).where(*scope, or_(
-            m.reply_to_id.in_([p.message_id for p in posts]), m.platform_id.in_([p.continued_by for p in posts if p.continued_by]),
+            m.reply_to_id.in_([p.message_id for p in posts]), m.platform_id.in_(selected),
         )).order_by(m.created_at.desc()).limit(64))).all() if posts else []
-    ordinary = [r for r in reversed(rows) if _ordinary(r)]
-    return observe(ordinary, posts, replies, local_now, aliases if aliases is not None else {}, prior_hours)
+    ordinary = [r for r in reversed(rows) if r.sender_id not in excluded and _ordinary(r)]
+    return observe(ordinary, posts, [r for r in replies if r.sender_id not in excluded], local_now,
+                   aliases if aliases is not None else {}, prior_hours)

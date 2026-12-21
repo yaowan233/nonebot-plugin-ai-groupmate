@@ -93,6 +93,7 @@ class TerminalMetadata:
     argument_name: str
     schema: dict[str, Any]
     on_complete: Callable[[object], Awaitable[None]]
+    review_instruction: str = ""
 
 
 @dataclass(frozen=True)
@@ -709,6 +710,10 @@ def _bind_model_tools(
             if function.get("name") in {"reply_user", "finish"}:
                 properties = function.setdefault("parameters", {}).setdefault("properties", {})
                 properties.update({item.argument_name: item.schema for item in terminal_metadata})
+                for item in terminal_metadata:
+                    if item.review_instruction and function["name"] == "finish":
+                        function["description"] = item.review_instruction
+                        function["parameters"].setdefault("required", []).append(item.argument_name)
     if not builtin_tools:
         return model.bind_tools(formatted_local_tools)
     return model.bind(tools=[*formatted_local_tools, *builtin_tools])

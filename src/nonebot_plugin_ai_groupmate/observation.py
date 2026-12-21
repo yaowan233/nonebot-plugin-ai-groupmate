@@ -29,6 +29,7 @@ class OpeningWindow:
     generation: int
     messages: int = 0
     reviewed_opening: str = ""
+    reviewed_until: float = 0
     reviewed_shares: set[tuple[str, bool, bool]] = field(default_factory=set)
     reconsider_at: float = 0
 
@@ -100,7 +101,8 @@ class ObservationSchedule(Generic[T]):
         count = previous.messages if previous and now - previous.last_activity <= RECENT_ACTIVITY_SECONDS else 0
         self.windows[key] = OpeningWindow(
             now, self._generation, min(3, count + 1),
-            reviewed_opening=previous.reviewed_opening if previous else "",
+            reviewed_opening=previous.reviewed_opening if previous and now < previous.reviewed_until else "",
+            reviewed_until=previous.reviewed_until if previous else 0,
         )
         if len(self.windows) > 256:
             self.windows.popitem(last=False)

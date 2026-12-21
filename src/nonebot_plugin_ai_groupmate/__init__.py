@@ -551,12 +551,13 @@ async def _queue_own_topic() -> bool:
     if not candidates:
         return False
     proposals = await pending_shares(candidates, utcnow())
+    hints: dict[str, str] = {}
     if plugin_config.initiative_discovery_web_enabled:
-        ready = await pending_openings(list(dict.fromkeys(bot for bot, _ in candidates)), datetime.datetime.now())
+        ready = await pending_openings(list(dict.fromkeys(bot for bot, _ in candidates)), datetime.datetime.now(), hints=hints)
         proposals.extend(Wake(key, "", ready[key[0]], "public") for key in candidates if key[0] in ready)
     histories = {}
     profiles = {}
-    ready_turns: list[tuple[int, Wake]] = []
+    ready_turns: list[tuple[tuple[int, bool, bool], Wake]] = []
     for wake in proposals:
         watch = _observation_schedule.windows.get(wake.key)
         if not watch or not _opening_allowed(wake.key, wake) or not _observation_allowed(wake.key):
@@ -571,9 +572,11 @@ async def _queue_own_topic() -> bool:
         platform = adapter_name(get_bots().get(wake.key[0]))
         # A short pause can use the usual review. Earlier or much later needs
         # evidence of that rhythm in this very room before spending a model call.
-        if not OPENING_PAUSE <= gap <= RECENT_ACTIVITY_SECONDS or len(proposals) > 1:
+        if wake.last_sample or not OPENING_PAUSE <= gap <= RECENT_ACTIVITY_SECONDS or len(proposals) > 1:
             if wake.key not in profiles:
                 profiles[wake.key] = await group_life(*wake.key, platform, silence_seconds=gap)
+            if wake.already_reviewed(profiles[wake.key].latest_id, platform, brief=gap < OPENING_PAUSE):
+                continue
             if not profiles[wake.key].suitable(gap):
                 watch.reconsider_at = watch.last_activity + OPENING_PAUSE if gap < OPENING_PAUSE else _observation_schedule.clock() + 1800
                 continue
@@ -581,8 +584,12 @@ async def _queue_own_topic() -> bool:
             histories[wake.key] = await recent_feedback(wake.key, platform)
         if not opening_allowed(histories[wake.key], now=utcnow(), title=wake.title):
             continue
-        familiar = wake.key in profiles and profiles[wake.key].familiar(wake.title)
-        ready_turns.append((int(familiar), wake))
+        # This only orders private reviews. The same two-person check applies to every candidate.
+        life = profiles.get(wake.key)
+        interest = life.interest(wake.title) if life else 0
+        supported = wake.reviewed_platform == platform and len(wake.support) >= 2
+        overlap = bool(life and life.relevance(hints.get(wake.revision, wake.title)) >= 2)
+        ready_turns.append(((interest, supported, overlap), wake))
     for _, wake in sorted(ready_turns, key=lambda pair: pair[0], reverse=True):
         if not _opening_allowed(wake.key, wake) or not _observation_allowed(wake.key):
             continue
@@ -2089,6 +2096,8 @@ async def handle_reply_request(request: ReplyRequest) -> None:
     repeat_text, proactive_observation = request.repeat_text, request.proactive_observation
     wake = request.wake if proactive_observation else None
     opening = wake is not None and wake.opening
+    awaiting_send = None
+    claimed = False
     discovery = request.discovery
     is_private = session.scene.type == SceneType.PRIVATE
     participation_key = (str(session.self_id), session.scene.id)
@@ -2493,6 +2502,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
             if not _observation_allowed(participation_key):
                 return
             if wake and wake.opening:
+                from .reply_guard import is_request_active
                 from .agent.discovery import review_opening
                 from .agent.public_discovery import claim_opening
 
@@ -2504,6 +2514,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                     if watch.reviewed_opening == wake.revision:
                         return
                     watch.reviewed_opening = wake.revision
+                    watch.reviewed_until = _observation_schedule.clock() + 1800
                 else:
                     review_key = watch.review_key(wake.revision, wake.deferred, gap)
                     if review_key in watch.reviewed_shares:
@@ -2513,20 +2524,32 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                 angle = await asyncio.wait_for(
                     review_opening(*participation_key, platform=adapter_name(bot), revision=wake.revision,
                                    share=None if wake.public_opening else wake,
-                                   silence_seconds=gap,
+                                   silence_seconds=gap, window=watch,
                                    request_id=request_id, plan=plan, quota_limit=group_quota_limit if charge else 0),
                     timeout=plugin_config.agent_timeout_seconds,
                 )
                 if not angle or not _opening_allowed(participation_key, wake) or not _observation_allowed(participation_key):
                     return
-                if wake.public_opening:
-                    focus = await claim_opening(participation_key[0], wake.revision, datetime.datetime.now())
-                elif await claim_share(wake, utcnow()):
-                    focus = wake.proposal
-                if not focus or not _opening_allowed(participation_key, wake):
+                if not (source := post_context.get()):
                     return
-                if source := post_context.get():
-                    post_context.set(replace(source, anchor=angle.anchor))
+                awaiting_send = angle
+
+                async def claim_before_send() -> bool:
+                    nonlocal claimed
+                    if (not wake or claimed or not _opening_allowed(participation_key, wake)
+                            or not await is_request_active(participation_key[1], request_id)):
+                        return False
+                    if wake.public_opening:
+                        taken = bool(await claim_opening(participation_key[0], wake.revision, datetime.datetime.now()))
+                    else:
+                        taken = await claim_share(wake, utcnow())
+                    if not taken:
+                        return False
+                    claimed = True
+                    return await is_request_active(participation_key[1], request_id)
+
+                post_context.set(replace(source, anchor=angle.anchor, claim=claim_before_send))
+                focus = angle.proposal
                 focus += "\n本群的前情和此刻节奏（仅供参考，勿照念）\n" + angle.context
             elif wake:
                 if not plugin_config.initiative_enabled or not await claim_wake(wake, utcnow()):
@@ -2616,6 +2639,14 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                 participation.engaged(participation_key)
         observation_guard.reset(observation_token)
         delivery_context.reset(delivery_token)
+        # No transport attempt was made. A cancelled draft must not eat a waiting idea.
+        # After a claim even an ambiguous adapter result is final, to prevent duplicate posts.
+        if wake and wake.reason == "share" and awaiting_send and not claimed and not delivered[0]:
+            try:
+                await claim_share(wake, utcnow(), wait_minutes=45, latest=awaiting_send.latest,
+                                  evidence=awaiting_send.evidence, platform=adapter_name(bot))
+            except Exception:
+                logger.exception("推迟尚未发送的主动话题失败")
 
 
 def _build_wordcloud_image(words: str) -> BytesIO:

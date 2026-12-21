@@ -252,6 +252,7 @@ def test_settings_page_groups_all_fields_and_never_renders_secrets():
         llm_api_key="sk-do-not-render",
         qdrant_api_key="qdrant-do-not-render",
         deepseek_search_api_key="deepseek-do-not-render",
+        initiative_bot_ids=["101", "102"],
         embedding_model="Qwen/Qwen3-Embedding-0.6B",
         embedding_dimension=1536,
     )
@@ -270,6 +271,7 @@ def test_settings_page_groups_all_fields_and_never_renders_secrets():
         for field_name in fields
     }
     assert grouped_fields == CONFIGURABLE_FIELDS
+    assert 'data-setting="initiative_bot_ids" value="101,102"' in html
     assert "sk-do-not-render" not in html
     assert "qdrant-do-not-render" not in html
     assert "deepseek-do-not-render" not in html
@@ -655,6 +657,14 @@ def test_group_model_admin_routes_are_authenticated_and_never_return_api_key(
         assert removed.status_code == 200
         assert removed.json()["deleted"] is True
         assert cleared_groups == ["10001", "10001", "10001"]
+
+
+def test_feedback_bot_exclusions_accept_settings_text_and_can_be_cleared():
+    from nonebot_plugin_ai_groupmate.runtime_config import preview_runtime_config_update
+
+    for text, expected in [('["101","102"]', ["101", "102"]), ("101，102, 101", ["101", "102"]), ("", [])]:
+        config, *_ = preview_runtime_config_update({"initiative_bot_ids": text})
+        assert config.initiative_bot_ids == expected
 
 
 @pytest.mark.parametrize("field", ["chat_reasoning_effort", "chat_max_tokens"])
