@@ -14,7 +14,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from ..config import ScopedConfig
 from .web_image_search import WebDetectionError, _safe_web_url, _clean_page_title
-from ..image_preparation import shrink_oversized_still
+from ..image_preparation import raster_bytes, shrink_oversized_still
 
 IMAGE_UPLOAD_URL = "https://serpapi.com/image"
 LENS_SEARCH_URL = "https://serpapi.com/search.json"
@@ -37,6 +37,7 @@ logging.getLogger("httpx").addFilter(_RedactSerpApiKey())
 def prepare_serpapi_image(image_bytes: bytes) -> tuple[bytes, str, str]:
     """Preserve small supported originals; compress other images below 500 KB."""
     try:
+        image_bytes = raster_bytes(image_bytes)
         with Image.open(BytesIO(image_bytes)) as image:
             resized = shrink_oversized_still(image)
             image.seek(0)

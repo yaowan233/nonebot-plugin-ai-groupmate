@@ -38,6 +38,7 @@ dependencies = [
     "pypdf>=6,<8",
     "python-docx>=1.2,<2",
     "qdrant-client>=1.17.0",
+    "rawpy>=0.27.1,<0.29",
     "simpleeval>=1.0.3",
     "wordcloud>=1.9.4",
 ]

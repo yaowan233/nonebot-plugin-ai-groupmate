@@ -9,6 +9,8 @@ from dataclasses import dataclass
 
 from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageStat, ImageChops
 
+from .dng import is_dng, render_dng
+
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_STILL_PIXELS = 80_000_000
 MAX_MODEL_SIDE = 2048
@@ -27,6 +29,13 @@ ANIMATION_NOTE = "灰色细缝隔开、左上角黑底白字编号的多格画�
 
 class ImagePreparationError(ValueError):
     """Invalid image content or a permanent preview resource limit."""
+
+
+def raster_bytes(data: bytes) -> bytes:
+    """QQ may label a DNG as JPEG. Use the same conversion for new and historical media."""
+    if is_dng(data):
+        return render_dng(data, max_side=MAX_MODEL_SIDE, max_pixels=MAX_STILL_PIXELS)
+    return data
 
 
 def shrink_oversized_still(image: Image.Image) -> bool:
@@ -49,6 +58,8 @@ def shrink_oversized_still(image: Image.Image) -> bool:
 
 def is_animated(data: bytes) -> bool:
     """Inspect playback metadata without decoding and encoding a static preview."""
+    if is_dng(data):
+        return False
     try:
         with Image.open(io.BytesIO(data)) as image:
             return getattr(image, "n_frames", 1) > 1
@@ -192,7 +203,7 @@ def prepare_image(data: bytes, *, max_frames: int = MAX_ANIMATION_FRAMES) -> Pre
     if not 2 <= max_frames <= MAX_ANIMATION_FRAMES:
         raise ImagePreparationError(f"max_frames must be between 2 and {MAX_ANIMATION_FRAMES}")
     try:
-        return _prepare_image(data, max_frames)
+        return _prepare_image(raster_bytes(data), max_frames)
     except (OSError, ValueError, EOFError, SyntaxError, Image.DecompressionBombError) as error:
         raise ImagePreparationError(str(error)) from error
 

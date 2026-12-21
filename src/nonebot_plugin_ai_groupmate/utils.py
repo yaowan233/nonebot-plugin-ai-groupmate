@@ -22,7 +22,7 @@ from .memory import (
     EmbeddingProviderUnavailableError,
     CollectionEmbeddingConfigMismatchError,
 )
-from .image_preparation import shrink_oversized_still
+from .image_preparation import raster_bytes, shrink_oversized_still
 
 
 def generate_file_hash(file_data: bytes) -> str:
@@ -37,6 +37,7 @@ def check_and_compress_image_bytes(
     """校验下载的图片，按需压缩静态图。无法解码时返回 None，避免保存无效内容。"""
     max_size_bytes = int(max_size_mb * 1024 * 1024)
     try:
+        image_bytes = raster_bytes(image_bytes)
         with Image.open(io.BytesIO(image_bytes)) as img:
             image_format = img.format or image_format.upper()
             # Image.open only reads the header. Apply the pixel budget before decoding.

@@ -228,7 +228,7 @@ def create_file_tools(
 
     @tool("read_file")
     async def read_file(file_id: str, offset: int = 0, limit: int = 3000, sheet: str = "", mode: Literal["text", "source", "image"] = "text", frame: int = 0) -> str | list[dict[str, Any]]:
-        """读取文件。text 提取文档正文；source 分段读取代码；image 查看 PNG/JPEG/GIF/WebP，frame 为从 0 开始的帧号。未下载的聊天附件按需下载；使用返回的 file_id 继续操作。"""
+        """读取文件。text 提取文档正文，source 分段读取代码，image 查看 PNG/JPEG/GIF/WebP/DNG，frame 为从 0 开始的帧号。未下载的聊天附件按需下载，使用返回的 file_id 继续操作。"""
         if mode != "text":
             if not await active():
                 return tool_skipped("request_expired", "这轮请求已结束或取消，没有继续文件操作。")

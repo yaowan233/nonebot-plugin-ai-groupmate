@@ -27,10 +27,12 @@ def image_preview(data: bytes, frame: int = 0) -> tuple[dict, str]:
     """Decode a bounded raster frame for model vision; never execute SVG/HTML."""
     from PIL import Image, UnidentifiedImageError
 
+    from ..image_preparation import raster_bytes
+
     if not 0 <= frame <= 120:
         raise FileTaskError("invalid_frame", "frame 范围为 0～120，静态图片使用 0。")
     try:
-        with Image.open(io.BytesIO(data)) as picture:
+        with Image.open(io.BytesIO(raster_bytes(data))) as picture:
             if picture.width * picture.height > 16_000_000:
                 raise FileTaskError("image_too_large", "图片不能超过 1600 万像素。")
             picture.seek(frame)
@@ -48,7 +50,7 @@ def image_preview(data: bytes, frame: int = 0) -> tuple[dict, str]:
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as error:
         if isinstance(error, FileTaskError):
             raise
-        raise FileTaskError("unsupported_image", "无法读取图片；支持 PNG/JPEG/GIF/WebP 等位图，HTML/SVG 需先在执行环境中渲染。") from None
+        raise FileTaskError("unsupported_image", "无法读取图片。支持 PNG/JPEG/GIF/WebP 和 DNG 等格式，HTML/SVG 需先在执行环境中渲染。") from None
 
 
 def decode_text(data: bytes, content_type: str = "") -> str:
