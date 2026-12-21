@@ -41,7 +41,7 @@ def explorer(monkeypatch):
     return model
 
 
-async def heard(group, text, *, age: float = 0, sender="2840123", parts=None, **overrides):
+async def heard(group, text, *, age: float = 0, sender="2840123", sender_name="过客", parts=None, **overrides):
     from nonebot_plugin_orm import get_session
 
     from nonebot_plugin_ai_groupmate.structured_message import record_inbound
@@ -51,7 +51,7 @@ async def heard(group, text, *, age: float = 0, sender="2840123", parts=None, **
     message_id = str(uuid4().int)[:12]
     async with get_session() as db:
         assert await record_inbound(db, **scope, platform_id=message_id, sender_id=sender,
-                                    sender_name="过客", parts=parts or [{"type": "text", "text": text}],
+                                    sender_name=sender_name, parts=parts or [{"type": "text", "text": text}],
                                     created_at=datetime.now() - timedelta(hours=age))
         await db.commit()
     return message_id
@@ -557,6 +557,215 @@ def notebook(explorer, tmp_path, monkeypatch):
     })
     monkeypatch.setattr(agent, "search_web", provider)
     return provider
+
+
+async def test_public_choices_can_start_with_real_pages_without_preselecting_a_subject(explorer, notebook):
+    from nonebot_plugin_ai_groupmate import scheduler
+    from nonebot_plugin_ai_groupmate.agent import inspiration, public_discovery as public
+    from nonebot_plugin_ai_groupmate.agent.tool_results import tool_success
+
+    assert scheduler.get_job("ai_groupmate_public_browse")
+    now = datetime.now()
+    notebook.ainvoke.return_value = tool_success("found", "公开查询", data={"results": [
+        {"title": "今天的新发现", "content": "两组观察结果不同", "url": "https://example.org/today?token=secret"},
+        {"title": "今天的 新发现！", "content": "两组观察结果不同", "url": "https://example.org/other-url"},
+        {"title": "坏链接", "content": "错误来源", "url": "file:///private"},
+    ]})
+    await public.browse_public_pages(now=now)
+    await public.browse_public_pages(now=now + timedelta(hours=1))
+    pages, preferences = inspiration.load(public._path(), "bot", now.timestamp(), [])
+    assert len(pages) == 1
+    assert not preferences
+    request = notebook.ainvoke.await_args.args[0]
+    assert (request["topic"], request["time_range"]) == ("news", "day")
+    assert request["runtime"].context.session_id == "__public__"
+    explorer.decisions.extend([
+        ("choose_public_query", {"page": 1, "query": "观察为什么有差异"}),
+        ("remember_public_interest", {"source": 1, "thought": "对第二组的数据有点好奇"}),
+    ])
+    await public.poll_public_discovery(now=now)
+    assert "今天的新发现" in explorer.inputs[0]
+    assert "两组观察结果不同" in explorer.inputs[1]
+    assert "坏链接" not in explorer.inputs[0]
+    assert "secret" not in explorer.inputs[0]
+    assert "https://example.org/today" in await public.public_interest_context("bot")
+    notebook.ainvoke.assert_awaited_once()
+    notebook.ainvoke.return_value = tool_success("found", "公开查询", data={"results": [
+        {"title": "这周有人做了一件小玩意", "content": "一种新做法", "url": "https://example.org/other"},
+    ]})
+    await public.browse_public_pages(now=now + timedelta(hours=12))
+    request = notebook.ainvoke.await_args.args[0]
+    assert (request["topic"], request["time_range"]) == ("general", "week")
+    explorer.decisions.append(("choose_public_query", {"query": ""}))
+    await public.poll_public_discovery(now=now + timedelta(hours=13))
+    assert "这周有人做了一件小玩意" in explorer.inputs[-1]
+    assert notebook.ainvoke.await_count == 2
+
+
+async def test_public_browsing_cannot_spend_a_disabled_or_stale_search(explorer, notebook, monkeypatch):
+    from nonebot_plugin_ai_groupmate import plugin_config
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    now = datetime.now()
+    monkeypatch.setattr(plugin_config, "initiative_discovery_web_enabled", False)
+    await public.browse_public_pages(now=now)
+    notebook.ainvoke.assert_not_awaited()
+    monkeypatch.setattr(plugin_config, "initiative_discovery_web_enabled", True)
+    await public.browse_public_pages(now=now)
+    explorer.decisions.append(("choose_public_query", {"query": "无效来源", "page": 1}))
+    await public.poll_public_discovery(now=now + timedelta(days=3))
+    assert len(explorer.inputs) == 1
+    assert "先前的材料" not in explorer.inputs[0]
+    notebook.ainvoke.assert_awaited_once()
+    assert not await public.public_interest_context("bot")
+
+
+async def test_a_failed_browse_does_not_block_an_independent_question_or_repeat_the_digest(explorer, notebook):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    now = datetime.now()
+    notebook.ainvoke.side_effect = [TimeoutError(), notebook.ainvoke.return_value]
+    await public.browse_public_pages(now=now)
+    await public.browse_public_pages(now=now + timedelta(minutes=30))
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "望远镜怎么追踪星星"}),
+        ("remember_public_interest", {"source": 1, "thought": "刚发现观测时也要跟着动"}),
+    ])
+    await public.poll_public_discovery(now=now)
+    assert notebook.ainvoke.await_count == 2
+    assert notebook.ainvoke.await_args.args[0]["query"] == "望远镜怎么追踪星星"
+    assert "跟着动" in await public.public_interest_context("bot")
+
+
+async def test_a_repeated_preference_survives_expiry_of_private_work_without_leaking_it(explorer, notebook, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    now = datetime.now()
+    explorer.decisions.extend([
+        ("choose_public_query", {"mode": "develop", "query": "试着倒过来写",
+                                 "draft": {"source": 0, "thought": "第一版私稿", "theme": "逆向叙事",
+                                           "drive": "喜欢从结局倒推最小的变化"}}),
+        ("choose_public_query", {"mode": "develop", "query": "换个起点", "follow": 1,
+                                 "draft": {"source": 0, "thought": "第二版私稿"}}),
+        ("choose_public_query", {"query": ""}),
+        ("choose_public_query", {"query": ""}),
+    ])
+    for days in (0, 1, 20):
+        await public.poll_public_discovery(now=now + timedelta(days=days))
+    assert "逆向叙事" in explorer.inputs[-1]
+    assert "从结局倒推" in explorer.inputs[-1]
+    assert "私稿" not in explorer.inputs[-1]
+    other = object()
+    monkeypatch.setattr(public, "get_bots", lambda: {"other": other})
+    await public.poll_public_discovery(now=now + timedelta(days=21))
+    assert "逆向叙事" not in explorer.inputs[-1]
+    assert len(explorer.inputs) == 4
+    notebook.ainvoke.assert_not_awaited()
+
+
+async def test_a_dropped_pursuit_does_not_return_as_a_long_term_preference(explorer, notebook):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    now = datetime.now()
+    explorer.decisions.extend([
+        ("choose_public_query", {"mode": "develop", "query": "排一张", "draft": {
+            "source": 0, "thought": "同心圆", "theme": "奇特布局"}}),
+        ("choose_public_query", {"mode": "develop", "query": "再排一张", "follow": 1,
+                                 "draft": {"source": 0, "thought": "疏密交替"}}),
+        ("choose_public_query", {"mode": "drop", "follow": 1}),
+        ("choose_public_query", {"query": ""}),
+    ])
+    for days in range(4):
+        await public.poll_public_discovery(now=now + timedelta(days=days))
+    assert "反复投入" in explorer.inputs[-2]
+    assert "奇特布局" not in explorer.inputs[-1]
+
+
+async def test_one_off_topics_cannot_crowd_out_a_preference_that_acquired_a_name_later(explorer, notebook):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    start = datetime.now() - timedelta(days=25)
+    explorer.decisions.extend([
+        ("choose_public_query", {"mode": "develop", "query": "用点画一条线",
+                                 "draft": {"source": 0, "thought": "相距三格"}}),
+        ("choose_public_query", {"mode": "develop", "query": "缩短间距", "follow": 1,
+                                 "draft": {"source": 0, "thought": "更像虚线了", "theme": "点阵小画"}}),
+    ])
+    for i in range(13):
+        explorer.decisions.extend([
+            ("choose_public_query", {"query": f"临时翻看的第{i}个问题"}),
+            ("remember_public_interest", {"source": 1, "thought": "看到一处新细节"}),
+        ])
+    explorer.decisions.append(("choose_public_query", {"query": ""}))
+    for day in range(16):
+        await public.poll_public_discovery(now=start + timedelta(days=day))
+    assert "点阵小画" in explorer.inputs[-1]
+    assert "相距三格" not in explorer.inputs[-1]
+    assert not explorer.decisions
+
+
+async def test_public_read_records_only_a_sourced_note_without_chat_or_project_instructions(explorer, notebook):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    now = datetime.now()
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "风与水面"}),
+        ("remember_public_interest", {"source": 1, "thought": "水纹间距会变", "next_question": "能不能画下来",
+                                      "moment": {"change": "刚发现纹路分了叉", "reaction": "好像一张地图"}}),
+    ])
+    await public.poll_public_discovery(now=now)
+    assert "偏爱有奇妙节奏" in explorer.inputs[0]
+    record = explorer.inputs[1]
+    assert all(term in record for term in ("风与水面", "参考线索", "source", "thought", "next_step", "opening"))
+    assert all(term not in record for term in ("偏爱有奇妙节奏", "群友", "work", "invite", "after_hours"))
+    fields = explorer.schemas[1]["remember_public_interest"]["properties"]
+    assert {"source", "thought", "goal", "moment", "opening", "next_question"} <= fields.keys()
+    assert "不出题" in fields["opening"]["description"]
+    assert {"work", "work_format", "invite", "excerpt"}.isdisjoint(fields)
+    saved = await public.public_interest_context("bot")
+    assert all(term in saved for term in ("水纹间距会变", "https://example.org/notes", "能不能画下来"))
+    assert "bot" in await public.pending_openings(["bot"], now)
+
+
+@pytest.mark.parametrize("source", [0, 2])
+async def test_public_note_without_an_actual_source_cannot_be_saved_or_offered(explorer, notebook, source):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "纹路"}),
+        ("remember_public_interest", {"source": source, "thought": "没有对应来源", "opening": "不能用作分享"}),
+    ])
+    await public.poll_public_discovery()
+    assert not await public.public_interest_context("bot")
+    assert not await public.pending_openings(["bot"], datetime.now())
+    notebook.ainvoke.assert_awaited_once()
+
+
+async def test_public_development_only_offers_work_fields_when_continuing_a_goal(explorer, notebook, monkeypatch):
+    from nonebot_plugin_ai_groupmate import plugin_config
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    monkeypatch.setattr(plugin_config, "personality_setting", "入群说明，搜索 QQ 群 123456789")
+    now = datetime.now()
+    explorer.decisions.extend([
+        ("choose_public_query", {"mode": "develop", "query": "给雨声取个名字"}),
+        ("remember_public_interest", {"source": 0, "thought": "窗沿的鼓点", "goal": "写一页声音词典"}),
+        ("choose_public_query", {"mode": "develop", "query": "写第一个词条", "follow": 1}),
+        ("remember_public_interest", {"source": 0, "thought": "加了一句释义", "work": "窗沿的鼓点，雨点打在窗台上。"}),
+    ])
+    await public.poll_public_discovery(now=now - timedelta(hours=7))
+    await public.poll_public_discovery(now=now)
+    assert len(explorer.inputs) == 4
+    assert all("入群说明" not in msg and "123456789" not in msg for msg in explorer.inputs)
+    assert "work" not in explorer.schemas[0]["choose_public_query"]["$defs"]["Note"]["properties"]
+    assert "work" in explorer.schemas[2]["choose_public_query"]["$defs"]["Finding"]["properties"]
+    assert "work" not in explorer.schemas[1]["remember_public_interest"]["properties"]
+    assert "不可信搜索摘要" not in explorer.inputs[1]
+    assert all(term in explorer.inputs[i] for i in (1, 3) for term in ("next_step", "opening"))
+    assert "窗沿的鼓点" in explorer.inputs[3]
+    assert {"work", "invite", "excerpt"} <= explorer.schemas[3]["remember_public_interest"]["properties"].keys()
+    assert "加了一句释义" in await public.public_interest_context("bot")
+    notebook.ainvoke.assert_not_awaited()
 
 
 async def test_public_trace_links_blocked_stream_to_topic_without_private_payloads(explorer, notebook, monkeypatch):
@@ -1088,6 +1297,279 @@ def room(monkeypatch):
 
     monkeypatch.setattr(UniMessage, "send", intercept)
     return SimpleNamespace(plugin=plugin, schedule=schedule, clock=clock, key=key, queue=queue, sent=sent)
+
+
+async def test_public_choice_uses_only_shared_dictionary_concepts_from_active_rooms(explorer, room, notebook, monkeypatch):
+    from nonebot_plugin_ai_groupmate import plugin_config
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    monkeypatch.setattr(public, "get_bots", room.plugin.get_bots)
+    monkeypatch.setattr(plugin_config, "initiative_bot_ids", ["901002"])
+    room.schedule.note(room.key, None)
+    group = room.key[1]
+    await heard(group, "我的胶片拍得太暗了", sender="123222", sender_name="砖红小屋")
+    await heard(group, "洗完胶片带来看看", sender="345444")
+    await heard(group, "只有我在听唱片", sender="123222")
+    await heard(group, "喜欢唱片", sender="901002")
+    for sender in ("123222", "345444"):
+        await heard(group, "密钥 sk-private 望远镜", sender=sender)
+        await heard(group, "钢琴", sender=sender, scope="private")
+        await heard(group, "珊瑚很漂亮", sender=sender, bot_id="other")
+        await heard(group, "刚看到灯塔", sender=sender, age=50)
+        await heard(group, "耳机不能用", sender=sender, sender_name="耳机")
+        await heard(group, "/搜索吉他", sender=sender)
+        await heard("other", "想尝试陶瓷", sender=sender)
+    now = datetime.now()
+    explorer.decisions.extend([("choose_public_query", {"query": ""})] * 2)
+    await public.poll_public_discovery(now=now)
+    prompt = explorer.inputs[0]
+    assert "胶片" in prompt
+    assert all(s not in prompt for s in (group, "唱片", "陶瓷", "123222", "望远镜", "耳机", "钢琴", "珊瑚", "灯塔",
+                                         "砖红小屋", "sk-private", "拍得太暗", "带来看看", "吉他"))
+    monkeypatch.setattr(plugin_config, "initiative_discovery_community_enabled", False)
+    await public.poll_public_discovery(now=now + timedelta(hours=7))
+    assert "胶片" not in explorer.inputs[-1]
+    notebook.ainvoke.assert_not_awaited()
+
+
+async def test_revoking_community_hints_during_choice_cancels_the_search(explorer, room, notebook, monkeypatch):
+    from nonebot_plugin_ai_groupmate import plugin_config
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    monkeypatch.setattr(public, "get_bots", room.plugin.get_bots)
+    room.schedule.note(room.key, None)
+    await heard(room.key[1], "我喜欢听唱片", sender="123222")
+    await heard(room.key[1], "唱片刚收到了", sender="345444")
+    original = explorer.ainvoke
+
+    async def revoke(messages, **kwargs):
+        monkeypatch.setattr(plugin_config, "initiative_discovery_community_enabled", False)
+        return await original(messages, **kwargs)
+
+    monkeypatch.setattr(explorer, "ainvoke", revoke)
+    explorer.decisions.append(("choose_public_query", {"query": "唱片刻录原理"}))
+    await public.poll_public_discovery()
+    assert "唱片" in explorer.inputs[0]
+    notebook.ainvoke.assert_not_awaited()
+
+
+@pytest.fixture
+async def conversation(room, notebook, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    monkeypatch.setattr(public, "get_bots", room.plugin.get_bots)
+    room.schedule.note(room.key, None)
+    group = room.key[1]
+    await heard(group, "这个感觉有点不一样", sender="60711")
+    await heard(group, "感觉有点好笑", sender="60712")
+    await heard(group, "为什么换了键盘以后手感差那么多？", sender="60713")
+    await heard(group, "这把键盘的手感让我想起打字机", sender="60714")
+    return public
+
+
+async def test_topic_choice_keeps_a_shared_question_and_only_related_pages(explorer, conversation, notebook):
+    from nonebot_plugin_ai_groupmate.agent.tool_results import tool_success
+
+    now = datetime.now()
+    notebook.ainvoke.return_value = tool_success("found", "公开查询", data={"results": [
+        {"title": "河面结冰的新闻", "content": "冬季游船", "url": "https://example.org/ice"},
+        {"title": "键盘的触发行程", "content": "轴的阻力和手感", "url": "https://example.org/keys"},
+    ]})
+    await conversation.browse_public_pages(now=now)
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "键盘行程对手感有什么影响", "page": 1}),
+        ("remember_public_interest", {"source": 1, "thought": "我想试试键盘行程缩短后的手感"}),
+    ])
+    await conversation.poll_public_discovery(now=now)
+    first = explorer.inputs[0]
+    assert all(s in first for s in ("键盘", "手感", "有人提问", '"提问方向": "原因"', "键盘的触发行程"))
+    assert all(s not in first for s in ("河面结冰", "冬季游船", "打字机", "60713", "差那么多", "有点好笑"))
+    assert "https://example.org/keys" in await conversation.public_interest_context("bot")
+    notebook.ainvoke.assert_awaited_once()
+
+
+@pytest.mark.parametrize("query", ["写一篇雪天故事", "用两句对白写出手感", "比较两把键盘的手感"])
+async def test_a_detached_draft_cannot_be_a_new_topic_or_share(explorer, conversation, notebook, query):
+    # A prior project allows the writing tool, but it cannot be used to skip a new subject's checks.
+    now = datetime.now()
+    explorer.decisions.append(("choose_public_query", {"mode": "develop", "query": "对照两段录音", "draft": {
+        "source": 0, "thought": "响声间隔变了"}}))
+    await conversation.poll_public_discovery(now=now - timedelta(hours=7))
+    before = await conversation.public_interest_context("bot")
+    assert "响声间隔变了" in before
+    explorer.decisions.append(("choose_public_query", {"mode": "develop", "query": query, "draft": {
+        "source": 0, "thought": "一颗石子从山顶滚下去。", "opening": "石子的故事"}}))
+    await conversation.poll_public_discovery(now=now)
+    assert "draft" in explorer.schemas[-1]["choose_public_query"]["properties"]
+    assert "键盘" in explorer.inputs[-1]
+    assert await conversation.public_interest_context("bot") == before
+    assert not await conversation.pending_openings(["bot"], datetime.now())
+    notebook.ainvoke.assert_not_awaited()
+
+
+async def test_a_public_question_can_take_a_relevant_alternative_without_combining_rooms(explorer, conversation, notebook):
+    from nonebot_plugin_ai_groupmate.agent.tool_results import tool_success
+
+    notebook.ainvoke.return_value = tool_success("found", "公开查询", data={"results": [
+        {"title": "键盘材料对比", "content": "手感也受结构影响", "url": "https://example.org/materials"},
+    ]})
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "近期体育新闻", "alternatives": ["哪个颜色更好看", "键盘外壳材料影响手感吗"]}),
+        ("remember_public_interest", {"source": 1, "thought": "键盘的支撑结构也能改变手感"}),
+    ])
+    await conversation.poll_public_discovery()
+    notebook.ainvoke.assert_awaited_once()
+    assert notebook.ainvoke.await_args.args[0]["query"] == "键盘外壳材料影响手感吗"
+    assert "支撑结构" in await conversation.public_interest_context("bot")
+
+
+async def test_related_terms_can_span_turns_but_category_aliases_are_not_extra_evidence(explorer, room, notebook, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+    from nonebot_plugin_ai_groupmate.agent.tool_results import tool_success
+
+    monkeypatch.setattr(public, "get_bots", room.plugin.get_bots)
+    room.schedule.note(room.key, None)
+    group = room.key[1]
+    await heard(group, "这批漫画到了吗", sender="123222", age=.08)
+    await heard(group, "漫画还在路上", sender="345444", age=.06)
+    await heard(group, "那运费会很贵吗", sender="123222", age=.04)
+    await heard(group, "运费可以合在一起", sender="345444", age=.02)
+    notebook.ainvoke.return_value = tool_success("found", "公开查询", data={"results": [
+        {"title": "寄送漫画的运费", "content": "首重单独计算", "url": "https://example.org/rate"},
+    ]})
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "比较漫画分批发货的运费"}),
+        ("remember_public_interest", {"source": 1, "thought": "漫画合箱后可以少付一次起步运费"}),
+    ])
+    await public.poll_public_discovery()
+    assert all(term in explorer.inputs[0] for term in ("漫画", "运费", "有人提问"))
+    assert "动漫" not in explorer.inputs[0]
+    assert "少付一次" in await public.public_interest_context("bot")
+    notebook.ainvoke.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("equivalent", "saved"), [("宿舍", True), ("公寓", False), ("食堂", False), ("", False)])
+async def test_synonym_must_appear_in_the_selected_source(explorer, room, notebook, monkeypatch, equivalent, saved):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+    from nonebot_plugin_ai_groupmate.agent.tool_results import tool_success
+
+    monkeypatch.setattr(public, "get_bots", room.plugin.get_bots)
+    room.schedule.note(room.key, None)
+    await heard(room.key[1], "从寝室到食堂要走多久？", sender="51515")
+    await heard(room.key[1], "食堂就在寝室边上", sender="51616")
+    notebook.ainvoke.return_value = tool_success("found", "公开查询", data={"results": [
+        {"title": "宿舍布局", "content": "食堂在步行范围内", "url": "https://example.org/site"},
+        {"title": "公寓出租", "content": "近食堂", "url": "https://example.org/rent"},
+    ]})
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "寝室到食堂的步行时间"}),
+        ("remember_public_interest", {"source": 1, "equivalent": equivalent, "thought": "布局考虑了步行距离"}),
+    ])
+    await public.poll_public_discovery()
+    assert len(explorer.inputs) == 2
+    assert "equivalent" in explorer.schemas[1]["remember_public_interest"]["properties"]
+    assert ("步行距离" in await public.public_interest_context("bot")) == saved
+    notebook.ainvoke.assert_awaited_once()
+
+
+async def test_another_discussion_by_the_same_two_people_does_not_merge_subjects(explorer, room, notebook, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    monkeypatch.setattr(public, "get_bots", room.plugin.get_bots)
+    room.schedule.note(room.key, None)
+    group = room.key[1]
+    await heard(group, "最近在学钢琴", sender="51212")
+    await heard(group, "我也在练钢琴", sender="51213")
+    for i in range(8):
+        await heard(group, f"我还想试第{i}个", sender="51214")
+    await heard(group, "为什么换了胶片？", sender="51212")
+    await heard(group, "新胶片刚到", sender="51213")
+    explorer.decisions.append(("choose_public_query", {"query": ""}))
+    await public.poll_public_discovery()
+    assert "胶片" in explorer.inputs[0]
+    assert "钢琴" not in explorer.inputs[0]
+    notebook.ainvoke.assert_not_awaited()
+
+
+async def test_group_subject_starts_from_evidence_and_can_then_continue_as_a_personal_experiment(explorer, conversation, notebook):
+    from nonebot_plugin_ai_groupmate.agent.tool_results import tool_success
+
+    now = datetime.now()
+    notebook.ainvoke.return_value = tool_success("found", "公开查询", data={"results": [
+        {"title": "不相干的冬日随笔", "content": "雪球的手感", "url": "https://example.org/winter"},
+        {"title": "键盘弹簧与手感", "content": "触底前的阻力", "url": "https://example.org/force"},
+    ]})
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "键盘弹簧如何改变按压手感"}),
+        ("remember_public_interest", {"source": 1, "thought": "按下去时阻力在变", "next_step": "画出两条力的变化曲线"}),
+        ("choose_public_query", {"mode": "develop", "query": "用字符画出阻力变化", "follow": 1,
+                                 "draft": {"source": 0, "thought": "用相同高度的两排方块对照"}}),
+    ])
+    await conversation.poll_public_discovery(now=now)
+    await conversation.poll_public_discovery(now=now + timedelta(hours=7))
+    assert "draft" not in explorer.schemas[0]["choose_public_query"]["properties"]
+    assert "不相干的冬日随笔" not in explorer.inputs[1]
+    assert "触底前的阻力" in explorer.inputs[1]
+    assert "两排方块" in await conversation.public_interest_context("bot")
+    notebook.ainvoke.assert_awaited_once()
+
+
+async def test_a_query_cannot_join_independent_room_clues_or_publish_a_private_string(explorer, room, notebook, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    monkeypatch.setattr(public, "get_bots", room.plugin.get_bots)
+    monkeypatch.setattr(room.plugin, "resolve_group_reply_probability", lambda _: .01)
+    for group, term in ((room.key[1], "胶片"), (uuid4().hex, "钢琴")):
+        room.schedule.note(("bot", group), None)
+        await heard(group, f"那台设备旁边的{term}", sender="55122")
+        await heard(group, f"我也喜欢{term}", sender="77844")
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "胶片与钢琴", "alternatives": ["密码与验证码", "胶片成像的原理"]}),
+        ("remember_public_interest", {"source": 1, "thought": "新问题"}),
+    ])
+    await public.poll_public_discovery()
+    assert all(t in explorer.inputs[0] for t in ("胶片", "钢琴"))
+    notebook.ainvoke.assert_awaited_once()
+    assert notebook.ainvoke.await_args.args[0]["query"] == "胶片成像的原理"
+
+
+@pytest.mark.parametrize(("outcome", "expected"), [
+    ("continued", "有人接着聊"), ("unwelcome", "这次不受欢迎"), ("stopped", "被明确叫停"), ("unknown", ""),
+])
+async def test_public_choice_only_hears_verified_feedback_for_its_own_edition(explorer, room, notebook, monkeypatch, outcome, expected):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post, save_reaction, record_response, response_samples
+    from nonebot_plugin_ai_groupmate.scheduled_tasks import utcnow
+
+    monkeypatch.setattr(public, "get_bots", room.plugin.get_bots)
+    now = datetime.now()
+    explorer.decisions.extend([
+        ("choose_public_query", {"mode": "develop", "query": "改一行", "draft": {
+            "source": 0, "thought": "只剩一句", "opening": "改成了倒叙"}}),
+        ("choose_public_query", {"query": ""}),
+    ])
+    await public.poll_public_discovery(now=now - timedelta(hours=7))
+    when = now - timedelta(minutes=20)
+    revision = (await public.pending_openings(["bot"], when))["bot"]
+    assert await public.claim_opening("bot", revision, when)
+    platform = "OneBot V11"
+    await record_post(room.key, platform, "891221", "在本群才说过的话", title="", opening=True, revision=revision,
+                      now=utcnow() - timedelta(minutes=1 if outcome == "stopped" else 20))
+    if outcome == "stopped":
+        await record_response(room.key, platform, reply_to="891221", stopped=True)
+    elif outcome != "unknown":
+        msg = await heard(room.key[1], "密封的回信", age=.28)
+        await response_samples(room.key, platform, "891221", utcnow())
+        await save_reaction(room.key, platform, "891221", outcome, msg)
+    await public.poll_public_discovery(now=now)
+    choice = explorer.inputs[-1]
+    assert len(explorer.inputs) == 2
+    assert "只剩一句" in choice
+    assert all(s not in choice for s in ("891221", revision, "在本群才说过的话", "密封的回信", room.key[1]))
+    if expected:
+        assert expected in choice
+    else:
+        assert "分享后的反应" not in choice
 
 
 @pytest.mark.parametrize("outcome", ["continued", "unwelcome", "unknown", "bad_index", "no_sample"])

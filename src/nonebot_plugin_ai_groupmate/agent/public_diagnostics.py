@@ -27,13 +27,17 @@ _PRIVATE = re.compile(
 )
 
 
+def contains_private_details(value: str) -> bool:
+    return bool(_PRIVATE.search(unicodedata.normalize("NFKC", value)))
+
+
 def safe_topic(query: str) -> str:
     """Only retain a short public question, hiding the whole value on any suspicion."""
     text = unicodedata.normalize("NFKC", query)
     if not text:
         return ""
     if (not re.fullmatch(r"[\u3400-\u9fff\u3040-\u30ffA-Za-z0-9 ,?!、。()《》「」-]{1,48}", text)
-            or _PRIVATE.search(text)):
+            or contains_private_details(text)):
         return "[已隐藏]"
     return text
 

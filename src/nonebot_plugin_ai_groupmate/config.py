@@ -22,6 +22,7 @@ class ScopedConfig(BaseModel):
     initiative_enabled: bool = True
     initiative_discovery_enabled: bool = True
     initiative_discovery_web_enabled: bool = False
+    initiative_discovery_community_enabled: bool = True
     initiative_bot_ids: list[str] = Field(default_factory=list, description="不计入群友反馈和共同兴趣的已知自动账号")
     agent_event_decisions_enabled: bool = True
     # Explicit group lists define which groups may share observation summaries.

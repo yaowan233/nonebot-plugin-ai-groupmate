@@ -606,6 +606,13 @@ async def _explore_public_interests() -> None:
     await poll_public_discovery()
 
 
+@scheduler.scheduled_job("interval", minutes=15, max_instances=1, coalesce=True, id="ai_groupmate_public_browse")
+async def _browse_public_pages() -> None:
+    from .agent.public_discovery import browse_public_pages
+
+    await browse_public_pages()
+
+
 @scheduler.scheduled_job("interval", minutes=3, max_instances=1, coalesce=True, id="ai_groupmate_response_reviews")
 @guard_database_poll("主动发言反馈调度失败")
 async def _review_group_responses() -> None:

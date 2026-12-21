@@ -69,7 +69,8 @@ async def record_post(key: GroupKey, platform: str, message_id: str, text: str, 
         return
     sent = participation.state(key).last_sent
     shared = None
-    if opening and revision and not title:
+    public_revision = revision if opening and not title else ""
+    if public_revision:
         from .public_discovery import shared_edition
 
         shared = await shared_edition(key[0], revision)
@@ -77,7 +78,8 @@ async def record_post(key: GroupKey, platform: str, message_id: str, text: str, 
             title = shared.title
     async with get_session() as db:
         db.add(InitiativePost(platform=platform, bot_id=key[0], session_id=key[1], message_id=message_id,
-                              title=title[:40], excerpt=text.strip()[:180], opening=opening, created_at=now))
+                              title=title[:40], excerpt=text.strip()[:180], opening=opening, created_at=now,
+                              engagement={"public_revision": public_revision} if public_revision else None))
         try:
             await db.commit()
         except IntegrityError:
@@ -226,7 +228,7 @@ async def save_reaction(key: GroupKey, platform: str, message_id: str, outcome: 
         if {s.platform_id for s in sources} != ids:
             return
         people, turns = engagement_depth(sources)
-        row.engagement = {"messages": [s.platform_id for s in sources], "people": people, "turns": turns}
+        row.engagement = {**(row.engagement or {}), "messages": [s.platform_id for s in sources], "people": people, "turns": turns}
         row.reaction = outcome
         row.continued_by = evidence if outcome == "continued" else None
         await db.commit()
