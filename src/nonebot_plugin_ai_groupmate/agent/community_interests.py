@@ -16,7 +16,7 @@ from nonebot_plugin_orm import get_session
 
 from ..model import InitiativePost, StructuredMessage
 from .audience import known_accounts, likely_automated
-from .feedback import RETENTION
+from .feedback import MEDIA, RETENTION, PARTICIPATION, recent_feedback
 from ..runtime_config import get_runtime_config
 from .public_diagnostics import contains_private_details
 from ..structured_message import adapter_name
@@ -203,12 +203,12 @@ async def _reactions(bot_id: str, platform: str, now: datetime, notes: list[dict
     utc = datetime.fromtimestamp(now.timestamp(), timezone.utc).replace(tzinfo=None)
     p = InitiativePost
     async with get_session() as db:
-        rows = (await db.execute(select(p.session_id, p.stopped, p.reaction, p.engagement).where(
+        rows = (await db.execute(select(p.session_id, p.message_id, p.stopped, p.reaction, p.engagement).where(
             p.bot_id == bot_id, p.platform == platform, p.opening.is_(True),
             p.created_at > utc - RETENTION, p.created_at <= utc, p.engagement.is_not(None),
         ).order_by(p.created_at.desc()).limit(48))).all()
     result = []
-    for room, stopped, reaction, engagement in rows:
+    for room, message_id, stopped, reaction, engagement in rows:
         info = engagement or {}
         index = offered.get(info.get("public_revision"))
         if not index or not _observation_enabled((bot_id, room)):
@@ -216,8 +216,14 @@ async def _reactions(bot_id: str, platform: str, now: datetime, notes: list[dict
         if stopped or reaction == "unwelcome":
             result.append({"进展编号": index, "反应": "被明确叫停" if stopped else "这次不受欢迎"})
         elif reaction == "continued" and info.get("messages"):
-            result.append({"进展编号": index, "反应": "有人接着聊", "多人参与": info.get("people", 0) >= 2,
-                           "有来回": info.get("turns", 0) >= 2})
+            # Recheck the evidence locally. Only categorical signals may enter the account notebook.
+            events = await recent_feedback((bot_id, room), platform, now=utc, message_id=message_id)
+            if not events or events[0].outcome != "continued" or not events[0].participants:
+                continue
+            event = events[0]
+            result.append({"进展编号": index, "反应": PARTICIPATION.get(event.participation, "有人接着聊"),
+                           "多人参与": event.participants >= 2, "有来回": event.turns >= 2,
+                           **({"作品形式": MEDIA[event.medium]} if event.medium in MEDIA else {})})
     return result
 
 

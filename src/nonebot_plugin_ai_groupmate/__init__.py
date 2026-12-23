@@ -575,7 +575,8 @@ async def _queue_own_topic() -> bool:
         if wake.last_sample or not OPENING_PAUSE <= gap <= RECENT_ACTIVITY_SECONDS or len(proposals) > 1:
             if wake.key not in profiles:
                 profiles[wake.key] = await group_life(*wake.key, platform, silence_seconds=gap)
-            if wake.already_reviewed(profiles[wake.key].latest_id, platform, brief=gap < OPENING_PAUSE):
+            if wake.already_reviewed(profiles[wake.key].latest_id, platform, brief=gap < OPENING_PAUSE,
+                                     independent=gap > RECENT_ACTIVITY_SECONDS):
                 continue
             if not profiles[wake.key].suitable(gap):
                 watch.reconsider_at = watch.last_activity + OPENING_PAUSE if gap < OPENING_PAUSE else _observation_schedule.clock() + 1800
@@ -2557,7 +2558,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                     claimed = True
                     return await is_request_active(participation_key[1], request_id)
 
-                post_context.set(replace(source, anchor=angle.anchor, claim=claim_before_send))
+                post_context.set(replace(source, anchor=angle.anchor, claim=claim_before_send, display=angle.display))
                 focus = angle.proposal
                 focus += "\n本群的前情和此刻节奏（仅供参考，勿照念）\n" + angle.context
             elif wake:
@@ -2653,7 +2654,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
         if wake and wake.reason == "share" and awaiting_send and not claimed and not delivered[0]:
             try:
                 await claim_share(wake, utcnow(), wait_minutes=45, latest=awaiting_send.latest,
-                                  evidence=awaiting_send.evidence, platform=adapter_name(bot))
+                                  evidence=awaiting_send.evidence, platform=adapter_name(bot), basis=awaiting_send.basis)
             except Exception:
                 logger.exception("推迟尚未发送的主动话题失败")
 

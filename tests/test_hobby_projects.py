@@ -156,6 +156,42 @@ async def test_a_personal_reaction_is_not_an_offer_to_publish_the_work(scope):
     assert "不公开的第二稿" in offer.proposal
 
 
+async def test_wanting_to_show_something_is_separate_from_inviting_people_or_sharing_private_notes(scope):
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, claim_share, pending_shares
+
+    await seed(scope)
+    await note(scope, "风铃", "两个音碰在一起", basis=["初稿", "第二稿"], goal="找不同的音色",
+               work="不能公开的旧稿", next_step="想换一个结尾")
+    await note(scope, "风铃", "这一版有点像风吹过", show="最喜欢末尾两声叠在一起的地方",
+               work="[[0,440,300],[160,660,330]]", work_format="sound", next_step="还想做一整首")
+    item, = await pending_shares([scope], utcnow())
+    assert "最喜欢末尾两声" in item.proposal
+    assert "同意展示成品" in item.proposal
+    assert all(s not in item.proposal for s in ("不能公开", "想邀请大家", "还想做一整首", "440"))
+    await note(scope, "风铃", "这次先放着", withdraw=True, next_step="再等等")
+    assert not await pending_shares([scope], utcnow())
+    assert not await claim_share(item, utcnow())
+
+
+@pytest.mark.parametrize(("fmt", "work"), [
+    ("sound", "[[0,220,100000]]"),
+    ("sound", "[[true,400,300]]"),
+    ("svg", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3 3"><use href="file:///external"/></svg>'),
+    ("svg", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3 3"><use id="loop" href="#loop"/></svg>'),
+    ("svg", '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 2"/></svg>'),
+    ("html", '<a href="https://example.org">外部页面</a>'),
+    ("html", "<html><head><script>void 0</script></head><body>不可执行</body></html>"),
+    ("html", '<details onclick="void 0">内容</details>'),
+])
+async def test_unsafe_or_unrenderable_work_never_queues_an_exhibit(scope, fmt, work):
+    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, pending_shares
+
+    await seed(scope)
+    await note(scope, "展览", "这一版的尝试", basis=["初稿", "第二稿"], goal="尝试新材料",
+               work=work, work_format=fmt, show="看看最新的效果")
+    assert not await pending_shares([scope], utcnow())
+
+
 async def test_only_a_claimed_current_edition_with_a_receipt_reaches_the_workspace(scope, tmp_path, monkeypatch):
     from nonebot_plugin_ai_groupmate import agent, plugin_config
     from nonebot_plugin_ai_groupmate.agent.feedback import record_post

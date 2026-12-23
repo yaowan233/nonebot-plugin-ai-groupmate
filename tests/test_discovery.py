@@ -1290,13 +1290,15 @@ def room(monkeypatch):
     monkeypatch.setattr(plugin.plugin_config, "global_model_daily_group_limit_enabled", False)
     monkeypatch.setattr(plugin.plugin_config, "initiative_discovery_web_enabled", False)
     sent = []
+    receipts = []
 
     async def intercept(message, **kwargs):
         sent.append(message)
-        return SimpleNamespace(msg_ids=[{"message_id": str(uuid4().int)[:12]}])
+        receipts.append(str(uuid4().int)[:12])
+        return SimpleNamespace(msg_ids=[{"message_id": receipts[-1]}])
 
     monkeypatch.setattr(UniMessage, "send", intercept)
-    return SimpleNamespace(plugin=plugin, schedule=schedule, clock=clock, key=key, queue=queue, sent=sent)
+    return SimpleNamespace(plugin=plugin, schedule=schedule, clock=clock, key=key, queue=queue, sent=sent, receipts=receipts)
 
 
 async def test_public_choice_uses_only_shared_dictionary_concepts_from_active_rooms(explorer, room, notebook, monkeypatch):
@@ -1535,6 +1537,7 @@ async def test_a_query_cannot_join_independent_room_clues_or_publish_a_private_s
 
 @pytest.mark.parametrize(("outcome", "expected"), [
     ("continued", "有人接着聊"), ("unwelcome", "这次不受欢迎"), ("stopped", "被明确叫停"), ("unknown", ""),
+    ("tried", "实际尝试作品并反馈结果"), ("play", "顺着原话接梗或共同创作"), ("invalidated", ""),
 ])
 async def test_public_choice_only_hears_verified_feedback_for_its_own_edition(explorer, room, notebook, monkeypatch, outcome, expected):
     from nonebot_plugin_ai_groupmate.agent import public_discovery as public
@@ -1560,7 +1563,9 @@ async def test_public_choice_only_hears_verified_feedback_for_its_own_edition(ex
     elif outcome != "unknown":
         msg = await heard(room.key[1], "密封的回信", age=.28)
         await response_samples(room.key, platform, "891221", utcnow())
-        await save_reaction(room.key, platform, "891221", outcome, msg)
+        await save_reaction(room.key, platform, "891221", "play" if outcome == "invalidated" else outcome, msg)
+        if outcome == "invalidated":
+            monkeypatch.setattr(room.plugin.plugin_config, "initiative_bot_ids", ["2840123"])
     await public.poll_public_discovery(now=now)
     choice = explorer.inputs[-1]
     assert len(explorer.inputs) == 2
@@ -1705,6 +1710,219 @@ async def test_a_quotation_alone_does_not_establish_a_positive_connection(explor
     assert history[0].outcome == ("quoted" if result == "unclear" else result)
     life = await group_life(key[0], key[1], "OneBot V11")
     assert len(life.contacts) == (1 if result == "continued" else 0)
+    assert not room.sent
+
+
+@pytest.mark.parametrize("keep_private", [False, True])
+async def test_local_creator_can_choose_one_detail_after_a_revision_without_interfering_with_the_next_step(
+    explorer, monkeypatch, keep_private,
+):
+    from nonebot_plugin_ai_groupmate.agent import initiative
+
+    key = "bot", uuid4().hex
+    await heard(key[1], "刚刚刮了一阵风")
+    now = initiative.utcnow()
+    for age, item in [(5, {"title": "暖", "thought": "窗沿有叶子"}),
+                      (3, {"title": "凉", "thought": "窗下也有叶子"}),
+                      (2, {"title": "猜季节", "thought": "试试数叶子", "goal": "换个角度写天气",
+                           "basis": ["暖", "凉"], "work": "今天三片。", "drive": "喜欢用数量写时间"}),
+                      (0, {"title": "猜季节", "thought": "换个次序", "work": "昨日一片。今天三片。",
+                           "next_step": "等风停了再数", "keep_private": keep_private})]:
+        with monkeypatch.context() as patch:
+            patch.setattr(initiative, "utcnow", lambda: now - timedelta(hours=age))
+            explorer.decisions.append(("finish", {"initiative": {"kind": "view", **item}}))
+            if not age and not keep_private:
+                explorer.decisions.append(("finish", {"impulse": {"excerpt": "昨日一片。"}}))
+            await discover(key[1])
+    assert "等风停了再数" in await thoughts(key[1])
+    offers = await initiative.pending_shares([key], now + timedelta(minutes=1))
+    if keep_private:
+        assert not offers
+        assert len(explorer.inputs) == 4
+    else:
+        assert explorer.tools[-1] == {"finish"}
+        assert "偏爱有奇妙节奏的东西" in explorer.inputs[-1]
+        assert "喜欢用数量写时间" in explorer.inputs[-1]
+        assert len(offers) == 1
+        assert "昨日一片。" in offers[0].proposal
+        assert "今天三片" not in offers[0].proposal
+        assert "喜欢用数量写时间" not in offers[0].proposal
+
+
+async def make_group_exhibit(explorer, room, monkeypatch, fmt, work):
+    from nonebot_plugin_ai_groupmate.agent import initiative
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+
+    key = room.key
+    await heard(key[1], "我把门口的响动做出来了", age=2)
+    await heard(key[1], "让我也改个版本玩", age=1, sender="992803")
+    now = initiative.utcnow()
+    for age, item in [(4, {"title": "早晨", "thought": "反复改这段"}),
+                      (2, {"title": "晚上", "thought": "又有一个新玩法"}),
+                      (0, {"title": "门口", "thought": "这次多了个回声", "goal": "留住身边的声音",
+                           "basis": ["早晨", "晚上"], "work_format": fmt, "work": work,
+                           "show": "想让人也试试我的回声"})]:
+        with monkeypatch.context() as patch:
+            patch.setattr(initiative, "utcnow", lambda: now - timedelta(hours=age))
+            explorer.decisions.append(("finish", {"initiative": {"kind": "view", **item}}))
+            await discover(key[1])
+    for _ in range(3):
+        room.schedule.note(key, object())
+    room.clock[0] += 125
+    explorer.decisions.extend([
+        ("finish", {"fit": {"decision": "now", "basis": "interaction", "evidence": [1, 2], "angle": "又多了一声"}}),
+        ("reply_user", {"content": "这回门口多了个回声", "next_step": "end"}),
+    ])
+    assert await room.plugin._queue_own_topic()
+    request = room.queue.await_args.args[1]
+    await set_latest_request_id(key[1], request.request_id)
+    await room.plugin.handle_reply_request(request)
+    assert not await room.plugin._queue_own_topic()
+
+
+async def test_group_opening_plays_the_creators_short_score_only_after_a_confirmed_caption(
+    explorer, room, monkeypatch, tmp_path,
+):
+    import wave
+    from io import BytesIO
+
+    from nonebot_plugin_ai_groupmate import agent
+    from nonebot_plugin_ai_groupmate.agent.feedback import recent_feedback
+
+    monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
+    await make_group_exhibit(explorer, room, monkeypatch, "sound", "[[0,440,100],[350,660,150]]")
+    assert len(room.sent) == 2
+    assert str(room.sent[0]) == "这回门口多了个回声"
+    voice = room.sent[1][0]
+    assert voice.type == "voice"
+    with wave.open(BytesIO(voice.raw), "rb") as sound:
+        assert sound.getnframes() == sound.getframerate() // 2
+        assert any(sound.readframes(200))
+    event, = await recent_feedback(room.key, "OneBot V11")
+    assert event.title == "门口"
+    assert event.opening
+    assert "440" not in explorer.inputs[-1]
+
+
+@pytest.mark.parametrize("uncertain", ["caption", "file", "cancel"])
+async def test_ambiguous_or_interrupted_display_never_retries_or_publishes_a_file(
+    explorer, room, monkeypatch, tmp_path, uncertain,
+):
+    from nonebot_plugin_alconna import UniMessage
+
+    from nonebot_plugin_ai_groupmate import agent
+    from nonebot_plugin_ai_groupmate.agent.file_workspace import FileWorkspace
+
+    monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
+
+    async def interrupted(message, **kwargs):
+        room.sent.append(message)
+        if uncertain == "cancel":
+            room.schedule.interrupted(room.key)
+        if len(room.sent) == 2:
+            raise TimeoutError
+        return SimpleNamespace(msg_ids=[] if uncertain == "caption" else [{"message_id": "473845"}])
+
+    monkeypatch.setattr(UniMessage, "send", interrupted)
+    await make_group_exhibit(explorer, room, monkeypatch, "txt", "单独一份")
+    assert len(room.sent) == (2 if uncertain == "file" else 1)
+    ws = FileWorkspace(tmp_path / "agent_files", session_id=room.key[1], user_id=room.key[0],
+                       bot_id=room.key[0], is_private=False)
+    assert not ws.list()
+
+
+async def test_quoting_the_actual_attachment_counts_for_its_opening_only_in_the_same_group(
+    explorer, room, monkeypatch, tmp_path,
+):
+    from sqlalchemy import delete
+    from nonebot_plugin_orm import get_session
+
+    from nonebot_plugin_ai_groupmate import agent
+    from nonebot_plugin_ai_groupmate.agent import feedback
+    from nonebot_plugin_ai_groupmate.model import StructuredMessage
+    from nonebot_plugin_ai_groupmate.agent.group_life import group_life
+
+    monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
+    await make_group_exhibit(explorer, room, monkeypatch, "sound", "[[0,220,160]]")
+    caption, attachment = room.receipts
+    await heard(uuid4().hex, "外群回应", reply_to_id=attachment)
+    direct = await heard(room.key[1], "跟着哼了一次，开头刚好低了八度", reply_to_id=attachment)
+    later = feedback.utcnow() + timedelta(minutes=12)
+    _, samples, ids = await feedback.response_samples(room.key, "OneBot V11", caption, later)
+    assert ids == [direct]
+    assert samples[0]["引用了作品"]
+    await feedback.save_reaction(room.key, "OneBot V11", caption, "tried", direct)
+    event, = await feedback.recent_feedback(room.key, "OneBot V11", now=later)
+    assert event.outcome == "continued"
+    assert event.participation == "tried"
+    assert "低了八度" in event.response
+    assert (await group_life("bot", room.key[1], "OneBot V11")).interest("门口") == 2
+    assert "语音" in feedback.feedback_context([event])
+    async with get_session() as db:
+        await db.execute(delete(StructuredMessage).where(StructuredMessage.session_id == room.key[1],
+                                                       StructuredMessage.platform_id == direct))
+        await db.commit()
+    withdrawn, = await feedback.recent_feedback(room.key, "OneBot V11", now=later)
+    assert not withdrawn.participation
+    assert (await group_life("bot", room.key[1], "OneBot V11")).interest("门口") == 0
+
+
+@pytest.mark.parametrize("fmt", ["svg", "html", "txt"])
+async def test_group_exhibit_uses_a_native_image_or_a_real_group_file(
+    explorer, room, monkeypatch, tmp_path, benign_drawing_reviewer, fmt,
+):
+    from nonebot_plugin_ai_groupmate import agent
+    from nonebot_plugin_ai_groupmate.agent import drawing_safety
+    from nonebot_plugin_ai_groupmate.agent.file_workspace import FileWorkspace
+
+    monkeypatch.setattr(agent, "get_chat_model", lambda: explorer)
+    monkeypatch.setattr(drawing_safety, "session_reviewer",
+                        lambda config, *a, **kw: drawing_safety.ReviewModel(config, benign_drawing_reviewer))
+    monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
+    work = {"svg": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><circle cx="10" cy="10" r="8"/></svg>',
+            "html": "<details><summary>风</summary>树叶的回声</details>", "txt": "有风，树叶才有回声。"}[fmt]
+    await make_group_exhibit(explorer, room, monkeypatch, fmt, work)
+    ws = FileWorkspace(tmp_path / "agent_files", session_id=room.key[1], user_id=room.key[0],
+                       bot_id=room.key[0], is_private=False)
+    item, = ws.list()
+    data = ws.read(item.file_id)
+    if fmt == "svg":
+        assert len(room.sent) == 1
+        assert room.sent[0][-1].type == "image"
+        assert room.sent[0][-1].raw == data
+        assert data.startswith(b"\x89PNG")
+    else:
+        assert len(room.sent) == 2
+        assert room.sent[1][0].name.endswith("." + fmt)
+        assert "树叶" in data.decode()
+        if fmt == "html":
+            assert b"<details>" in data
+            assert b"Content-Security-Policy" in data
+    assert work not in explorer.inputs[-1]
+
+
+async def test_a_late_quoted_attempt_survives_a_busy_room_and_informs_the_next_opening(explorer, room):
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post, recent_feedback, feedback_context
+    from nonebot_plugin_ai_groupmate.scheduled_tasks import utcnow
+
+    now = utcnow()
+    key = room.key
+    await record_post(key, "OneBot V11", "9126731", "把那节倒过来拼了", title="桥", opening=True,
+                      now=now - timedelta(minutes=15))
+    for i in range(21):
+        await heard(key[1], f"散步看到第{i}棵树", age=.24 - i * .002, sender=str(8000 + i))
+    await heard(key[1], "我照着搭了，中间正好能过一条船", age=.16, reply_to_id="9126731")
+    explorer.decisions.append(("finish", {"reaction": {"outcome": "tried", "evidence": 1}}))
+    await room.plugin._review_group_responses()
+    request = room.queue.await_args.args[1]
+    await set_latest_request_id(key[1], request.request_id)
+    await room.plugin.handle_reply_request(request)
+    history = await recent_feedback(key, "OneBot V11")
+    assert "正好能过一条船" in explorer.inputs[-1]
+    assert history[0].outcome == "continued"
+    assert history[0].participants == 1
+    assert "实际尝试" in feedback_context(history)
     assert not room.sent
 
 
@@ -1996,6 +2214,72 @@ async def test_a_missed_moment_needs_new_activity_and_can_reopen_in_the_same_roo
     assert not await initiative.claim_share(retry, later)
 
 
+async def test_a_creators_origin_recovers_the_other_participants_reply_without_borrowing_another_room(explorer):
+    from nonebot_plugin_ai_groupmate.agent import discovery, initiative
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+
+    key = "bot", uuid4().hex
+    request = uuid4().hex
+    await set_latest_request_id(key[1], request)
+    origin = await heard(key[1], "想把昨天的风记下来", age=4)
+    explorer.decisions.append(("finish", {"initiative": {"kind": "view", "title": "风向",
+                              "thought": "捡到一片羽毛", "origins": [1], "share": "把它挂窗边画了一天的轨迹"}}))
+    await discover(key[1])
+    await heard(key[1], "我画了一串箭头", sender="30691", reply_to_id=origin, age=3.9)
+    await heard(uuid4().hex, "无关的私事", sender="51392", reply_to_id=origin, age=3.9)
+    await heard(key[1], "无关的引用", sender="33525", reply_to_id="789123", age=3.8)
+    task, = await initiative.pending_shares([key], initiative.utcnow())
+    explorer.decisions.append(("finish", {"fit": {"decision": "now", "basis": "interaction",
+                              "evidence": [1, 2], "angle": "风向在纸上转了一个圈"}}))
+    assert await discovery.review_opening(*key, request_id=request, platform="OneBot V11",
+                                           revision=task.revision, share=task, silence_seconds=170)
+    assert "我画了一串箭头" in explorer.inputs[-1]
+    assert "无关的" not in explorer.inputs[-1]
+
+
+@pytest.mark.parametrize("excluded", [False, True])
+async def test_a_verified_common_activity_can_open_on_its_own_after_a_pause(explorer, monkeypatch, excluded):
+    from nonebot_plugin_ai_groupmate import plugin_config
+    from nonebot_plugin_ai_groupmate.agent import discovery, initiative
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+
+    key = "bot", uuid4().hex
+    request = uuid4().hex
+    await set_latest_request_id(key[1], request)
+    await heard(key[1], "来啦", age=48)
+    await heard(key[1], "大家早", age=24)
+    await heard(key[1], "想把手边的物件排成渐变", age=2, sender="43210")
+    await heard(key[1], "我排了一桌，从蓝到黄", age=1, sender="54321")
+    explorer.decisions.append(("finish", {"initiative": {"kind": "view", "title": "颜色",
+                              "thought": "发现了一个意外的过渡", "share": "最搭的居然是两片落叶"}}))
+    await discover(key[1])
+
+    async def review(when, gap):
+        task, = await initiative.pending_shares([key], when)
+        return await discovery.review_opening(*key, request_id=request, platform="OneBot V11",
+                                               revision=task.revision, share=task, silence_seconds=gap)
+
+    now = initiative.utcnow()
+    explorer.decisions.append(("finish", {"fit": {"decision": "later", "basis": "interaction",
+                                                   "evidence": [1, 2], "wait_minutes": 15}}))
+    assert not await review(now, 100)
+    later = now + timedelta(minutes=16)
+    monkeypatch.setattr(discovery, "utcnow", lambda: later)
+    if excluded:
+        monkeypatch.setattr(plugin_config, "initiative_bot_ids", ["54321"])
+        await heard(key[1], "在下雨", sender="65432")
+    explorer.decisions.append(("finish", {"fit": {"decision": "now", "angle": "这两片叶子放一起竟然这么搭"}}))
+    choice = await review(later, 1060)
+    if excluded:
+        assert not choice
+    else:
+        assert choice
+        assert not choice.anchor
+        assert len(choice.evidence) == 2
+        assert "已核实的本群关联" in explorer.inputs[-1]
+        assert not await review(later, 40)
+
+
 @pytest.mark.parametrize("next_choice", ["wait", "try", "pass", "stale"])
 async def test_local_pitch_can_wait_for_one_better_moment_without_extending_its_life(explorer, monkeypatch, next_choice):
     from nonebot_plugin_ai_groupmate.agent import discovery
@@ -2242,6 +2526,91 @@ async def test_unrelated_observation_cannot_pick_an_unreviewed_public_topic(expl
                                              group_members=[], proactive_observation=True)
     assert explorer.tools[-1] == {"reply_user", "finish"}
     assert "秋天关进信箱" not in explorer.inputs[-1]
+
+
+@pytest.mark.parametrize("choice", ["show", "private", "failed"])
+async def test_public_creator_can_choose_to_show_the_new_edition_without_requesting_help(explorer, notebook, choice):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+
+    now = datetime.now() - timedelta(days=2)
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "风吹过不同材料的声音"}),
+        ("remember_public_interest", {"source": 1, "thought": "想试着记录", "goal": "给天气留张名片"}),
+        ("choose_public_query", {"mode": "develop", "query": "记下第一种", "follow": 1,
+                                 "draft": {"source": 0, "thought": "隔着窗没有风", "drive": "想一直试下去", "work": "旧版私稿"}}),
+        ("choose_public_query", {"mode": "develop", "query": "把窗打开", "follow": 1,
+                                 "draft": {"source": 0, "thought": "有了两种响动", "work": "窗前是树叶，窗后是书页。"}}),
+        RuntimeError("offline") if choice == "failed" else
+        ("consider_sharing", {"show": "想给人看看窗里窗外的一对声音"} if choice == "show" else {}),
+    ])
+    for i in (0, 1, 2):
+        await public.poll_public_discovery(now=now + timedelta(days=i))
+    assert "consider_sharing" in explorer.tools[-1]
+    assert "偏爱有奇妙节奏的东西" in explorer.inputs[-1]
+    assert "想一直试下去" in explorer.inputs[-1]
+    assert "有了两种响动" in await public.public_interest_context("bot")
+    ready = await public.pending_openings(["bot"], datetime.now())
+    if choice != "show":
+        assert not ready
+        return
+    proposal = await public.claim_opening("bot", ready["bot"], datetime.now())
+    assert "同意展示成品" in proposal
+    assert "想邀请大家" not in proposal
+    assert "旧版私稿" not in proposal
+    offer = await public.shared_edition("bot", ready["bot"])
+    assert offer
+    assert offer.edition["body"] == "窗前是树叶，窗后是书页。"
+
+
+async def test_public_work_comes_back_to_one_room_with_an_actual_copy_and_no_private_drafts(
+    explorer, room, notebook, monkeypatch, tmp_path,
+):
+    from nonebot_plugin_ai_groupmate.agent import public_discovery as public
+    from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
+    from nonebot_plugin_ai_groupmate.agent.file_workspace import FileWorkspace
+
+    monkeypatch.setattr(room.plugin.plugin_config, "initiative_discovery_web_enabled", True)
+    monkeypatch.setattr(room.plugin.plugin_config, "agent_file_tools_enabled", True)
+    group = room.key[1]
+    now = datetime.now()
+    explorer.decisions.extend([
+        ("choose_public_query", {"query": "为什么有些路标很难看懂"}),
+        ("remember_public_interest", {"source": 1, "thought": "留白和方向", "theme": "一眼认出的箭头", "goal": "试几种排法"}),
+        ("choose_public_query", {"mode": "develop", "query": "先做一张", "follow": 1,
+                                 "draft": {"source": 0, "thought": "太挤了", "work": "没打算给人看的底稿"}}),
+        ("choose_public_query", {"mode": "develop", "query": "再做一张", "follow": 1, "draft": {
+            "source": 0, "thought": "居然空着就行", "work_format": "html", "work": "<details><summary>↑</summary>出口</details>"}}),
+        ("consider_sharing", {"show": "我把边框全去掉了"}),
+    ])
+    for day in (2, 1, 0):
+        await public.poll_public_discovery(now=now - timedelta(days=day))
+    with monkeypatch.context() as patch:
+        patch.setattr(room.plugin.plugin_config, "agent_file_tools_enabled", False)
+        assert not await public.pending_openings(["bot"], now)
+    revision = (await public.pending_openings(["bot"], now))["bot"]
+    assert not room.sent
+    await heard(group, "箭头重叠的时候看不出来", age=4)
+    await heard(group, "我也迷路了，路标太挤了", age=3, sender="451230")
+    await heard(group, "我先去吃饭了")
+    for _ in range(3):
+        room.schedule.note(room.key, object())
+    room.clock[0] += 125
+    explorer.decisions.extend([
+        ("finish", {"fit": {"decision": "now", "basis": "interest", "evidence": [2, 3], "angle": "留白比边框管用"}}),
+        ("reply_user", {"content": "把边框去了我反倒认得路了", "next_step": "end"}),
+    ])
+    assert await room.plugin._queue_own_topic()
+    request = room.queue.await_args.args[1]
+    await set_latest_request_id(group, request.request_id)
+    await room.plugin.handle_reply_request(request)
+    assert len(room.sent) == 2
+    assert "一眼认出的箭头" in explorer.inputs[-2]
+    assert "没打算给人看的底稿" not in "".join(explorer.inputs[-2:])
+    files = FileWorkspace(tmp_path / "agent_files", session_id=group, user_id="reader", bot_id="bot", is_private=False)
+    item, = files.list()
+    assert "<summary>↑</summary>" in files.read(item.file_id).decode()
+    assert not await public.pending_display("bot", revision)
+    assert not await public.pending_openings(["bot"], datetime.now())
 
 
 async def test_public_excerpt_is_never_an_invitation_or_carried_into_another_pitch(explorer, notebook):

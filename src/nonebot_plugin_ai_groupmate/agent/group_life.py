@@ -14,7 +14,7 @@ from nonebot_plugin_orm import get_session
 
 from ..model import InitiativePost, StructuredMessage
 from .audience import known_accounts, likely_automated
-from .feedback import RETENTION, FEEDBACK_WINDOW, _local, _compact, engagement_depth
+from .feedback import RETENTION, PARTICIPATION, FEEDBACK_WINDOW, _local, _compact, post_targets, engagement_depth
 from ..observation import OPENING_PAUSE, MIN_OPENING_PAUSE, RECENT_ACTIVITY_SECONDS
 from ..scheduled_tasks import utcnow
 
@@ -43,7 +43,7 @@ class GroupLife:
 
     def interest(self, title: str) -> int:
         here = [c for c in self.contacts if c["话题"] == title and c["发言人"] in self.present]
-        return max((2 if c.get("展开") else 1 for c in here), default=0) if title else 0
+        return max((2 if c.get("展开") or c.get("参与") else 1 for c in here), default=0) if title else 0
 
     def familiar(self, title: str) -> bool:
         return bool(self.interest(title))
@@ -153,14 +153,21 @@ def observe(rows: Sequence[StructuredMessage], posts: Sequence[InitiativePost], 
     for p in accepted.values():
         if p.reaction == "continued":
             continued.update(dict.fromkeys((p.engagement or {}).get("messages", []), p))
+    quoted = {target: p for p in accepted.values() for target in post_targets(p)}
     by_post: dict[str, list[StructuredMessage]] = {}
+    active = {}
     for row in replies:
         if match := continued.get(row.platform_id):
             by_post.setdefault(match.message_id, []).append(row)
+            kind = (match.engagement or {}).get("participation", "")
+            if (match.reaction == "continued" and row.platform_id == match.continued_by and kind in PARTICIPATION
+                    and _local(match.created_at) < row.created_at <= _local(match.created_at + FEEDBACK_WINDOW)
+                    and _ordinary(row) and _text(row)):
+                active[match.message_id, row.sender_id] = PARTICIPATION[kind]
     discussed = {key for key, items in by_post.items() if engagement_depth(items)[1] > 1}
     seen = set()
     for row in replies:
-        post = accepted.get(row.reply_to_id) if row.reply_to_id else continued.get(row.platform_id)
+        post = quoted.get(row.reply_to_id) if row.reply_to_id else continued.get(row.platform_id)
         if not post or not _local(post.created_at) < row.created_at <= _local(post.created_at + FEEDBACK_WINDOW):
             continue
         if post.reaction == "continued" and continued.get(row.platform_id) is not post:
@@ -169,7 +176,9 @@ def observe(rows: Sequence[StructuredMessage], posts: Sequence[InitiativePost], 
         if not text or not _ordinary(row) or text == _compact(post.excerpt) or (row.sender_id, post.message_id) in seen:
             continue
         seen.add((row.sender_id, post.message_id))
+        activity = active.get((post.message_id, row.sender_id))
         life.contacts.append({"发言人": person(row), "话题": post.title or post.excerpt[:40],
+                              **({"参与": activity} if activity else {}),
                               "展开": post.message_id in discussed,
                               "时间": row.created_at.isoformat(timespec="minutes"),
                               "行为": "引用" if row.reply_to_id else "接话"})
@@ -208,7 +217,7 @@ async def group_life(bot_id: str, group: str, platform: str, aliases: dict[str, 
         for p in posts:
             selected.update((p.engagement or {}).get("messages", []))
         replies = (await db.scalars(select(m).where(*scope, or_(
-            m.reply_to_id.in_([p.message_id for p in posts]), m.platform_id.in_(selected),
+            m.reply_to_id.in_([target for p in posts for target in post_targets(p)]), m.platform_id.in_(selected),
         )).order_by(m.created_at.desc()).limit(64))).all() if posts else []
     ordinary = [r for r in reversed(rows) if r.sender_id not in excluded and _ordinary(r)]
     return observe(ordinary, posts, [r for r in replies if r.sender_id not in excluded], local_now,
