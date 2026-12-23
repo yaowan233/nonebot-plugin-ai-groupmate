@@ -18,6 +18,7 @@ from ..concurrency import suspend_reply_for_image
 from ..reply_guard import is_request_active
 from .tool_results import tool_failure, tool_skipped, tool_success
 from ..message_trace import trace_id
+from .drawing_styles import ImagePurpose, default_image_size, compose_image_prompt
 from .file_workspace import FileTaskError, FileWorkspace
 from .history_format import is_image_history, fallback_qq_avatar_url, published_image_file_id, load_replied_message_histories
 from .image_resources import ImageResources, ImageResourceError
@@ -27,13 +28,17 @@ from .structured_image_resources import read_scoped_message_images
 
 _DRAWING_GUIDE = drawing_safety.GUIDE + """
 【GPT 绘图】
-- 用 generate_image 创作或改图。用户指定的图优先：当前图或引用图用 current/replied，历史图用真实消息 ID，已有文件用 file_id，群成员头像用 reference_user_ids（未知 ID 先查询）。改图目标有歧义时先确认。
+- 只有要成图时才用 generate_image。只要提示词或画法建议时直接回答。找现成图走检索。指定的底图或必须照抄的文案不明确时先确认，不必追问可自由发挥的细节。
+- prompt 只写相关要求，复杂画面可分行。核对主体、数量、动作、相互位置和排除项。区分画内文字和发图配文。画内原文用引号逐字写出，保留语言、标点和换行，交代位置，不添无关文字。
+- 用户指定画风、要求同系列或描述详细时按要求画。要求提示词原样传入或不润色时，保留原文并省略 purpose。要求 GPT 原生画风时不另加风格词。
+- 只有新作或换画风需要你选画法时，先读 load_agent_skill(skill_name="imagegen")。结合氛围选一种媒介和一两处视觉细节，独立作品尽量有变化。图解、标志、排版或局部修改直接按用途处理。
+- 单张多格与多张独立成图区分开，只有明确要多张才分别生成，每轮最多 3 次。同系列保持特征一致，连续改图用上次成品，失败不自动重画。
+- 参考图按实际输入顺序逐张说明用途，分清修改底图、人物外形、姿势和画风。局部修改写清改什么、保留什么。当前图或引用图用 current/replied，历史图用真实消息 ID，已有文件用 file_id，群成员头像用 reference_user_ids（未知 ID 先查询）。
 - 静态创作中，用户要求找参考图，或需要还原拿不准的角色服装、物品外形且手头缺图时，加载 web_image_tools 搜图并预览。选好后加载 file_tools，用 fetch_url(url=候选图片直链, read_preview=false) 下载原图，把返回的 file_id 放进 reference_file_ids。
-  只需参考时直接交付成品。用户指定必须用的图拿不到时，说明情况并请对方补图。普通原创按描述直接画。
-- 写 prompt 时保留用户指定的主体、风格和画面文字原文；需求简略时只补有用的构图细节。参照创作要写清各图用于人物外形、姿势还是风格；局部改图写清改哪里、保留哪些细节。连续改图复用上次成品，失败不自动重复生成。
+  只需参考时直接交付成品。用户指定必须用的图拿不到时，说明情况并请对方补图。普通原创无需搜图。
 """
-IMAGE_GENERATION_PROMPT = _DRAWING_GUIDE + "生成后用 send_file(as_image=true) 交付，配文放 text。\n"
-BACKGROUND_IMAGE_PROMPT = _DRAWING_GUIDE + "普通任务完成后自动发图；图文穿插任务先 defer_delivery=true，再把 drawing:<job_id> 放入 send_ordered_message。\n"
+IMAGE_GENERATION_PROMPT = _DRAWING_GUIDE + "生成后用 send_file(as_image=true) 交付，配文放 text。若要图文穿插且有 send_ordered_message，则用 file:<file_id> 组合发送，不另发。\n"
+BACKGROUND_IMAGE_PROMPT = _DRAWING_GUIDE + "普通任务完成后自动发图。仅在有 send_ordered_message 且需要图文穿插时传 defer_delivery=true，再用 drawing:<job_id> 组合发送。\n"
 _generation_gate = asyncio.Semaphore(1)
 
 
@@ -61,21 +66,18 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
 
     @tool("generate_image")
     async def generate_image(prompt: str, reference_message_ids: list[str] | None = None, reference_file_ids: list[str] | None = None,
-                             size: str = "1024x1024", transparent_background: bool = False, reference_user_ids: list[str] | None = None,
+                             size: str | None = None, transparent_background: bool = False, reference_user_ids: list[str] | None = None,
                              defer_delivery: bool = False, reference_image_index: int | None = None,
                              complexity: str | None = None, output_format: str = "png",
                              frame_count: int | None = None, frame_duration_ms: int | None = None,
-                             markup_file_id: str | None = None, size_explicit: bool = False) -> str:
-        """用 GPT 创作或修改一张图片。普通后台任务完成会自动发图，defer_delivery=true 时等待组合；返回 file_id 时用 send_file(as_image=true) 交付。
+                             markup_file_id: str | None = None, size_explicit: bool = False, purpose: ImagePurpose | None = None) -> str:
+        """用 GPT 创作或修改一张图片。prompt 是独立完整的画面描述，只写绘图需要的信息。
 
-        prompt 保留用户的内容和风格要求；改图须传参考图。reference_message_ids 是本会话图片的真实消息ID，
-        current=当前消息，replied=当前用户引用的消息；reference_file_ids 可传已生成或下载的图片 file_id。
-        reference_user_ids 取当前群已知成员头像作为真实参考图，current=当前用户；不确定 ID 先用 query_platform 的 list_members 查询，不猜昵称或ID。
-        合计最多4张参考图。多图在 prompt 里按实际输入顺序逐张标用途：先文件图，再消息图，最后成员头像。size 支持 1024x1024、1536x1024、1024x1536、auto。可用透明背景。
-        图文穿插需要等多张绘图一起发送时设置 defer_delivery=true，返回待组合的 job_id，不会单独发送。
-        需要引用消息中的某一张图时，传单个 reference_message_ids 和从 1 开始的 reference_image_index。
-        GPT Image 2.6 可选 complexity=low/medium/high；动态 GIF 使用 output_format=gif，默认自动尺寸，仅用户明确要求具体像素尺寸时传 size_explicit=true；可选 2-16 帧和每帧 20-2000 毫秒；GIF 不能用参考图修改。
-        标注引导修改需原图及单独的透明 PNG 标注层，传 markup_file_id，标注层须与原图尺寸一致。
+        做头像、贴纸、手机或桌面壁纸、海报、图解、分格漫画、标志、商品图时，按成品用途传 purpose，补充构图建议。别按画内道具或文案选用途。普通创作、完整提示词或不润色时省略。
+        局部改图 local_edit、迁移画风 style_transfer、合成 composite 必须传参考图。多图按实际顺序在 prompt 里编号，合计最多 4 张。
+        依次是 reference_file_ids（生成或下载的 file_id）、reference_message_ids（本会话消息 ID 或 current/replied）、reference_user_ids（已知群成员头像，current 指本人，未知 ID 先查 list_members）。
+        只用某条消息中的一张图时传单个 reference_message_ids 和从 1 开始的 reference_image_index。
+        size 可选方形 1024x1024、横向 1536x1024、竖向 1024x1536、auto。省略时按用途选择，改图默认 auto。其他比例不要承诺精确尺寸。
         """
         nonlocal review_failure
         if not await active():
@@ -93,14 +95,19 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
         message_ids = list(dict.fromkeys(message_aliases.get(value) or value for value in (reference_message_ids or [])))
         file_ids = list(dict.fromkeys(reference_file_ids or []))
         avatar_ids = list(dict.fromkeys(str(current_user_id or "") if uid == "current" else uid.strip() for uid in (reference_user_ids or [])))
+        has_references = bool(message_ids or file_ids or avatar_ids)
+        if purpose in {"local_edit", "style_transfer", "composite"} and not has_references:
+            return tool_failure("reference_not_found", "请提供本次编辑需要的实际参考图。")
         if output_format == "gif" and not size_explicit:
             size = "auto"
+        elif size is None:
+            size = default_image_size(purpose, has_references=has_references)
         options = {key: value for key, value in {"complexity": complexity, "output_format": output_format if output_format != "png" else None,
                                                   "frame_count": frame_count, "frame_duration_ms": frame_duration_ms,
                                                   "markup_file_id": markup_file_id}.items() if value is not None}
         if (complexity not in {None, "low", "medium", "high"} or output_format not in {"png", "gif"}
-                or (output_format == "gif" and (message_ids or file_ids or avatar_ids or transparent_background or markup_file_id))
-                or (markup_file_id is not None and (not markup_file_id or not (message_ids or file_ids or avatar_ids)))
+                or (output_format == "gif" and (has_references or transparent_background or markup_file_id))
+                or (markup_file_id is not None and (not markup_file_id or not has_references))
                 or (output_format != "gif" and (frame_count is not None or frame_duration_ms is not None))
                 or (frame_count is not None and (type(frame_count) is not int or not 2 <= frame_count <= 16))
                 or (frame_duration_ms is not None and (type(frame_duration_ms) is not int or not 20 <= frame_duration_ms <= 2000))
@@ -112,6 +119,9 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
             return tool_failure("too_many_references", "每次最多使用 4 张参考图。")
         if reference_image_index is not None and (reference_image_index < 1 or len(message_ids) != 1):
             return tool_failure("invalid_reference_index", "选择第几张图片时，需要指定一条消息和从 1 开始的序号。")
+        enriched = compose_image_prompt(prompt, purpose, transparent=transparent_background, animated=output_format == "gif", markup=bool(markup_file_id))
+        if len(enriched) <= 32000:
+            prompt = enriched
         fingerprint_parts = [prompt, message_ids, file_ids, avatar_ids, size, transparent_background]
         if options:
             fingerprint_parts.append(options)
@@ -277,5 +287,18 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
         except TimeoutError:
             return tool_failure("image_timeout", "绘图等待超时，服务端可能已计费；请勿自动重复生成。")
 
+    if background:
+        generate_image.description += "\n后台完成后自动发图。只有用 send_ordered_message 组合发送才设 defer_delivery=true。"
+    else:
+        generate_image.description += "\n返回 file_id，可用 send_file(as_image=true) 交付，不支持 defer_delivery。"
+    generate_image.description += "\n需要真正透明背景时用 transparent_background=true。"
+    if config.image_generation_model.startswith("gpt-image-2.6-"):
+        generate_image.description += (
+            "\n可选 complexity=low/medium/high。动态 GIF 传 output_format=gif，写清动作过程，不能用参考图或透明背景。"
+            "默认自动尺寸，仅明确要求具体像素时传 size 和 size_explicit=true。可选 2-16 帧和每帧 20-2000 毫秒。"
+            "\n标注修改需原图及单独的同尺寸透明 PNG 标注层，传 markup_file_id。"
+        )
+    else:
+        generate_image.description += "\n当前仅支持静态图，不支持动态 GIF、标注层或 complexity。"
     generate_image.metadata = {"image_generation_timeout_seconds": config.image_generation_timeout_seconds + 35}
     return generate_image

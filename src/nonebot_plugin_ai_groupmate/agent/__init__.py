@@ -116,6 +116,7 @@ from ..media_message import LazyMediaRegistry, extract_media_message_refs
 from ..message_trace import trace_id
 from ..reply_request import resolve_current_message_id
 from .drawing_safety import ReviewModel
+from .drawing_styles import IMAGEGEN_SKILL
 from .file_workspace import FileWorkspace
 from .history_format import (
     parse_msg_meta,
@@ -1711,6 +1712,8 @@ async def create_chat_graph(
             name="file_tools", description="查看工作区容量，按需读取、下载、编辑、创建或清理文件和附件，接着修改同群之前的作品，处理表格与网页链接。",
             prompt=FILE_TOOLS_PROMPT,
         ))
+        if plugin_config.image_generation_enabled and not proactive_observation:
+            agent_skills.append(IMAGEGEN_SKILL)
     if ordinary_tool_turn:
         agent_skills.append(AgentSkill(
             name="web_image_tools", description="在网上搜索并预览指定主题的图片，可用于绘图参考或按需发送。",
@@ -1851,7 +1854,7 @@ async def create_chat_graph(
         current_user_id=str(user_id) if user_id and not is_private and not proactive_observation else None,
     ) if pilot_workspace is not None and not proactive_meme_only and not proactive_reaction_only and repeat_text is None else ())
     if ordered_reply_tools:
-        system_prompt += "\n图文穿插用 send_ordered_message 按顺序一次发送；图片用 file:<file_id>、meme:<pic_id>，可用 prepare_meme_image 或 prepare_web_image 准备候选；绘图先 defer_delivery=true，再用 drawing:<job_id>。"
+        system_prompt += "\n图文穿插用 send_ordered_message 按顺序一次发送。图片用 file:<file_id> 或 meme:<pic_id>，可用 prepare_meme_image 或 prepare_web_image 准备候选。"
     image_generation_tools = []
     drawing_management_tools = (create_drawing_management_tools(
         db_session, platform=resolved_platform, session_id=session_id, is_private=is_private,

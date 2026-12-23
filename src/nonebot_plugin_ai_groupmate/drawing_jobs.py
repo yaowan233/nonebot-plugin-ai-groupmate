@@ -211,7 +211,7 @@ async def revise_queued_drawing(db: DB, job_id: str, *, platform: str, session_i
     status, original = row
     if status != "queued":
         return "already_started"
-    revised = f"{original}\n补充修改：{revision}"
+    revised = f"{original}\n\n补充修改（冲突处以本次为准，其余保持不变）\n{revision}"
     if len(revised) > 32000:
         return "too_long"
     # Keep the original request fingerprint: replaying that request must still

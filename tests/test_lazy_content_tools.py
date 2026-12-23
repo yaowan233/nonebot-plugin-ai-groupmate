@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,6 +12,7 @@ async def test_files_and_web_images_are_discoverable_but_not_initially_visible(m
     from nonebot_plugin_ai_groupmate.agent.graph import _active_tools
 
     monkeypatch.setattr(agent.plugin_config, "agent_file_tools_enabled", True)
+    monkeypatch.setattr(agent.plugin_config, "image_generation_enabled", False)
     for name in ("get_user_relation_context", "get_group_context", "get_recent_relations_context"):
         monkeypatch.setattr(agent, name, AsyncMock(return_value=""))
     monkeypatch.setattr(agent, "build_registered_agent_extensions", AsyncMock(return_value=([], [], [])))
@@ -39,29 +41,53 @@ async def test_files_and_web_images_are_discoverable_but_not_initially_visible(m
     assert "web_image_tools" in prompt
     assert "【网页与文件】" not in prompt
     assert "【联网搜图与发送】" not in prompt
+    assert "imagegen" not in prompt
+    loader = next(tool for tool in captured["base_tools"] if tool.name == "load_agent_skill")
+    assert json.loads(await loader.ainvoke({"skill_name": "imagegen"}))["reason_code"] == "skill_not_found"
 
 
 @pytest.mark.asyncio
-async def test_generated_images_can_still_be_sent_without_loading_file_tools(monkeypatch):
+@pytest.mark.parametrize(("private", "background"), [(False, True), (True, False)])
+async def test_drawing_style_suggestions_are_lazy_and_do_not_gate_image_tools(monkeypatch, private, background):
     from nonebot_plugin_ai_groupmate import agent
 
     monkeypatch.setattr(agent.plugin_config, "agent_file_tools_enabled", True)
     monkeypatch.setattr(agent.plugin_config, "image_generation_enabled", True)
-    for name in ("get_user_relation_context", "get_group_context", "get_recent_relations_context"):
+    monkeypatch.setattr(agent.plugin_config, "image_generation_background_groups", ["*"] if background else [])
+    monkeypatch.setattr(agent.plugin_config, "image_generation_background_private", background)
+    for name in ("get_user_relation_context", "get_group_context", "get_recent_relations_context", "load_group_style_context"):
         monkeypatch.setattr(agent, name, AsyncMock(return_value=""))
     monkeypatch.setattr(agent, "build_registered_agent_extensions", AsyncMock(return_value=([], [], [])))
     monkeypatch.setattr(agent, "get_chat_model", lambda: object())
     captured = {}
 
-    def build(_model, _tools, _prompt, **kwargs):
-        captured.update(kwargs)
+    def build(_model, _tools, prompt, **kwargs):
+        captured.update(prompt=prompt, **kwargs)
         return object()
 
     monkeypatch.setattr(agent, "build_chat_graph", build)
-    await agent.create_chat_graph(SimpleNamespace(commit=AsyncMock()), "group", None, "user", "User",
-                                  history=[], group_members=[])
-    base = {tool.name for tool in captured["base_tools"]}
-    assert {"generate_image", "send_file"} <= base
+
+    async def suggestions(request_id):
+        await agent.create_chat_graph(SimpleNamespace(commit=AsyncMock()), "group", request_id, "user", "User",
+                                      history=[], is_private=private, group_members=[])
+        base = {tool.name: tool for tool in captured["base_tools"]}
+        assert {"generate_image", "send_file"} <= base.keys()
+        prompt = str(captured["prompt"])
+        assert "imagegen" in prompt
+        assert ("普通任务完成后自动发图" if background else "生成后用 send_file") in prompt
+        args = {"skill_name": "imagegen"}
+        result = await base["load_agent_skill"].ainvoke(args)
+        assert await base["load_agent_skill"].ainvoke(args) == result
+        instructions = json.loads(result)["data"]["instructions"]
+        assert "generate_image" in instructions
+        styles = {line.removeprefix("- ") for line in instructions.splitlines() if line.startswith("- ")}
+        assert len(styles) == 4
+        assert all(style not in prompt for style in styles)
+        return styles
+
+    first = await suggestions("drawing-a")
+    assert await suggestions("drawing-a") == first
+    assert await suggestions("drawing-b") != first
 
 
 @pytest.mark.asyncio

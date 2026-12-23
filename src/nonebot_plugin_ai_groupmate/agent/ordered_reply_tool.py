@@ -60,7 +60,7 @@ def create_ordered_reply_tool(db_session, session_id, request_id, *, workspace, 
     async def send_ordered_message(parts: list[dict[str, str]], reply_to: str | None = None,
                                    next_step: Literal["end", "continue"] = "end") -> str:
         """发送一条按顺序排列的图文消息。parts 每项为 text/text、image/resource_id 或 mention/user_id。
-        mention 的 user_id 可填 current 提及本轮发言者。图片用 file:<file_id>、meme:<pic_id> 或 drawing:<job_id>；表情包必须先搜索审核，绘图须先设置 defer_delivery=true。
+        mention 的 user_id 可填 current 提及本轮发言者。已生成的文件用 file:<file_id>，表情包先搜索审核再用 meme:<pic_id>。仅后台设置了 defer_delivery=true 的绘图任务用 drawing:<job_id>。
         包含 drawing 的消息提交后台等待生成完成后一起发送。reply_to=current 可引用当前消息。
         所有图片必须准备好才发送；没有实际图片时不要用文字占位。"""
         started = False
