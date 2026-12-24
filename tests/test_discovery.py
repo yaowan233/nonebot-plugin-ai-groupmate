@@ -1713,14 +1713,25 @@ async def test_a_quotation_alone_does_not_establish_a_positive_connection(explor
     assert not room.sent
 
 
-@pytest.mark.parametrize("keep_private", [False, True])
+@pytest.mark.parametrize(("decision", "offered"), [
+    pytest.param({"impulse": {"excerpt": "昨日一片。"}}, True, id="excerpt"),
+    pytest.param(None, False, id="keep-private"),
+    pytest.param({"impulse": None}, False, id="null"),
+    pytest.param({}, False, id="omitted"),
+    pytest.param({"impulse": {}}, False, id="empty"),
+    pytest.param({"impulse": {"show": True}}, False, id="invalid"),
+    pytest.param({"impulse": {"excerpt": "昨日一片。", "show": "一起看"}}, False, id="conflicting"),
+])
 async def test_local_creator_can_choose_one_detail_after_a_revision_without_interfering_with_the_next_step(
-    explorer, monkeypatch, keep_private,
+    explorer, monkeypatch, decision, offered,
 ):
+    from nonebot import logger
+
     from nonebot_plugin_ai_groupmate.agent import initiative
 
     key = "bot", uuid4().hex
     await heard(key[1], "刚刚刮了一阵风")
+    keep_private = decision is None
     now = initiative.utcnow()
     for age, item in [(5, {"title": "暖", "thought": "窗沿有叶子"}),
                       (3, {"title": "凉", "thought": "窗下也有叶子"}),
@@ -1732,13 +1743,27 @@ async def test_local_creator_can_choose_one_detail_after_a_revision_without_inte
             patch.setattr(initiative, "utcnow", lambda: now - timedelta(hours=age))
             explorer.decisions.append(("finish", {"initiative": {"kind": "view", **item}}))
             if not age and not keep_private:
-                explorer.decisions.append(("finish", {"impulse": {"excerpt": "昨日一片。"}}))
-            await discover(key[1])
+                explorer.decisions.append(("finish", decision))
+            if age:
+                await discover(key[1])
+                continue
+            errors = []
+            sink = logger.add(lambda message: errors.append(message.record["message"]), level="ERROR")
+            try:
+                await discover(key[1])
+            finally:
+                logger.remove(sink)
+            assert not errors
     assert "等风停了再数" in await thoughts(key[1])
     offers = await initiative.pending_shares([key], now + timedelta(minutes=1))
     if keep_private:
         assert not offers
         assert len(explorer.inputs) == 4
+    elif not offered:
+        assert not offers
+        assert len(explorer.inputs) == 5
+        _, private = await initiative.prepare_initiative(*key, [], request_id=None, bot_name="小白", discovery=True, focus="猜季节")
+        assert "昨日一片。今天三片。" in private
     else:
         assert explorer.tools[-1] == {"finish"}
         assert "偏爱有奇妙节奏的东西" in explorer.inputs[-1]

@@ -511,7 +511,14 @@ async def discover_interests(bot_id: str, group: str, *, platform: str, request_
         draft = new_work[-1]
 
         async def accept(value: object) -> None:
-            impulse = ShareChoice.model_validate(value)
+            # finish() without an impulse is a normal choice to keep the saved edition private.
+            if value is None:
+                return
+            try:
+                impulse = ShareChoice.model_validate(value)
+            except ValidationError:
+                logger.debug("[自主发现] 分享意向格式无效，保留私稿")
+                return
             current = get_runtime_config()
             if (current.initiative_enabled and current.proactive_observation_enabled and current.initiative_discovery_enabled
                     and group_delivery_allowed(group) and (not request_id or await is_request_active(group, request_id))):
