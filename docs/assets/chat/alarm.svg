@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="410" height="432" viewBox="-5 -6 410 432" role="img" aria-labelledby="title desc">
+  <title id="title">睡眠档有多冷？</title>
+  <desc id="desc">群聊节选。左侧是群友，右侧是 Bot。</desc>
+  <defs>
+    <g id="chick">
+      <circle cx="20" cy="20" r="20" fill="#FFD770"/>
+      <path d="M20 12C9 5 18 1 20 8c5-9 11-1 0 4" fill="#F09938"/>
+      <path d="M6 24a14 14 0 1 1 28 0C34 37 6 37 6 24" fill="#FFF9DA"/>
+      <circle cx="14.5" cy="20" r="1.8" fill="#5A3B3E"/>
+      <circle cx="25.5" cy="20" r="1.8" fill="#5A3B3E"/>
+      <ellipse cx="20" cy="24" rx="4.4" ry="2.6" fill="#FF943F"/>
+      <path d="M10 24h2m16 0h2" stroke="#FFA4A1" stroke-width="3" stroke-linecap="round"/>
+    </g>
+    <g id="cat">
+      <circle cx="20" cy="20" r="20" fill="#B9CCFF"/>
+      <path d="M7 21Q6 13 8 7q1-2 9 5h6q8-7 9-5 2 6 1 14c3 17-29 17-26 0" fill="#424169"/>
+      <path d="M11 14l-1-4 5 3m14 1 1-4-5 3" fill="#FFAFB0"/>
+      <path d="M14 19v3m12 0v-3" stroke="#FFEB93" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M17 25q1 2 3 0 2 2 3 0" stroke="white" stroke-width="1.4" fill="none" stroke-linecap="round"/>
+      <path d="M21.5 22h-3l1.5 2" fill="#FFB0AD"/>
+    </g>
+    <g id="sprout">
+      <circle cx="20" cy="20" r="20" fill="#91DCC9"/>
+      <path d="M20 14C3 15 8 3 20 11 27 0 37 6 20 14" fill="#217E6B"/>
+      <path d="M5 26C6 19 10 12 20 12s14 7 15 14c0 11-30 11-30 0" fill="#FBFFEB"/>
+      <path d="M14 21v2m12-2v2" stroke="#274D4A" stroke-width="2.6" stroke-linecap="round"/>
+      <path d="M17.5 25q2.5 3 5 0" fill="none" stroke="#274D4A" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M10 25h2m16 0h2" stroke="#FFA99E" stroke-width="3.5" stroke-linecap="round"/>
+    </g>
+    <g id="bot">
+      <circle cx="20" cy="20" r="20" fill="#FE7779"/>
+      <path d="M20 12V7M6.5 19v5m27-5v5" stroke="#902F4A" stroke-width="3.5" stroke-linecap="round"/>
+      <circle cx="20" cy="6" r="2.4" fill="#FFE995"/>
+      <rect x="7" y="10" width="26" height="22" rx="9" fill="#FFF6EF"/>
+      <rect x="10" y="13.5" width="20" height="13" rx="6" fill="#463653"/>
+      <path d="M15.5 18v3.5m9-3.5V18" stroke="#FFF9EF" stroke-width="2.3" stroke-linecap="round"/>
+      <path d="M17.8 22q2.2 2.5 4.4 0" stroke="#FF9EAC" stroke-width="1.5" fill="none" stroke-linecap="round"/>
+      <path d="M12 28h3m10 0h3" stroke="#FFB0A9" stroke-width="2.5" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <rect x=".5" y=".5" width="399" height="419" rx="22" fill="#F6F5FE" stroke="#213553" stroke-opacity=".09"/>
+  <g transform="translate(316 9)" fill="none" stroke="#344360" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M17 40l-3 6m28-6 3 6" stroke-width="3"/>
+    <circle cx="29" cy="27" r="18" fill="#C3B3FF"/>
+    <circle cx="29" cy="27" r="14" fill="white" stroke-width="1.6"/>
+    <path d="M28 18v9l7 4" stroke-width="2.8"/>
+    <path d="M8 17C2 9 14 1 19 7zM38 7c5-6 17 2 11 10z" fill="#FF9C92"/>
+    <path d="M53 21v10m-4.5-7.5 9 5m0-5-9 5M6 30v7m-3-5 6 3m0-3-6 3" stroke="#8578D5"/>
+  </g>
+  <g font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#232E43" font-size="17">
+    <path d="M24 49l131 -2" stroke="#D4CAFF" stroke-width="9" stroke-linecap="round"/>
+    <text x="21" y="47" font-size="21" font-weight="700">睡眠档有多冷？</text>
+    <g transform="translate(0 83)">
+      <use href="#chick" x="20" y="1"/>
+      <g transform="translate(72 0)">
+        <path d="M0 4v51q0 16 16 16H182q16 0 16-16V16q0-16-16-16H4Q0 0 0 4Z" fill="#FFFFFF" stroke="#273047" stroke-opacity=".055"/>
+        <text x="14" y="29">我发现高温比舒适舒服<tspan x="14" dy="25">舒适档好冷</tspan></text>
+      </g>
+    </g>
+    <g transform="translate(0 169)">
+      <use href="#chick" x="20" y="1"/>
+      <g transform="translate(72 0)">
+        <path d="M0 4v26q0 16 16 16H148q16 0 16-16V16q0-16-16-16H4Q0 0 0 4Z" fill="#FFFFFF" stroke="#273047" stroke-opacity=".055"/>
+        <text x="14" y="29">睡眠档零下一万度</text>
+      </g>
+    </g>
+    <g transform="translate(0 229)">
+      <use href="#cat" x="20" y="1"/>
+      <g transform="translate(72 0)">
+        <path d="M0 4v26q0 16 16 16H148q16 0 16-16V16q0-16-16-16H4Q0 0 0 4Z" fill="#FFFFFF" stroke="#273047" stroke-opacity=".055"/>
+        <text x="14" y="29">睡眠档零下一万度</text>
+      </g>
+    </g>
+    <g transform="translate(0 290)">
+      <use href="#sprout" x="20" y="1"/>
+      <g transform="translate(72 0)">
+        <path d="M0 4v26q0 16 16 16H148q16 0 16-16V16q0-16-16-16H4Q0 0 0 4Z" fill="#FFFFFF" stroke="#273047" stroke-opacity=".055"/>
+        <text x="14" y="29">睡眠档零下一万度</text>
+      </g>
+    </g>
+    <g transform="translate(0 350)">
+      <use href="#bot" x="340" y="1"/>
+      <g transform="translate(147 0)">
+        <path d="M181 4v26q0 16-16 16H16Q0 46 0 30V16Q0 0 16 0H177q4 0 4 4Z" fill="#E4DFFF" stroke="#273047" stroke-opacity=".055"/>
+        <text x="14" y="29">闹钟记得调成解冻档</text>
+      </g>
+    </g>
+  </g>
+</svg>

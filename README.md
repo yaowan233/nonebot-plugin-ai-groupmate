@@ -20,26 +20,22 @@
 
 ## 聊天实录
 
-叫它一声「小可爱」，好感度涨了。让它请客，倒是先收到了群里那张猫猫图。
+这四段对话摘自 2026 年 12 月的群聊，右边的小机器人是 Bot。消息已匿名重排，省略了图片和无关对话。
 
 <p align="center">
-  <a href="https://github.com/user-attachments/assets/68b8d563-7ad5-4d83-be4b-0a05f16df09a"><img src="https://github.com/user-attachments/assets/68b8d563-7ad5-4d83-be4b-0a05f16df09a" width="46%" alt="群友夸 Bot 小可爱，Bot 害羞地回应，亲密度上升"></a>
-  &nbsp;
-  <a href="https://github.com/user-attachments/assets/cbf95194-ac33-45e0-a83d-cb6639c204fb"><img src="https://github.com/user-attachments/assets/cbf95194-ac33-45e0-a83d-cb6639c204fb" width="31.5%" alt="群友让 Bot 请吃饭，它回了一张猫猫表情包"></a>
+  <img src="./docs/assets/chat/storage.svg" width="390" alt="群友聊起聊天记录占多少空间，Bot 说「那我先当你朋友，纯文字的，不占多少地方」，群友回「太爱你了」">
+  <img src="./docs/assets/chat/tablet.svg" width="390" alt="群友说不买平板省下的钱能买平板，Bot 建议先不买顶配，再不买电脑，连笔和显示器都省出来了">
 </p>
 
 <details>
-<summary>🐾 再看两段对话 · 连发表情包和回顾群聊</summary>
+<summary>再看两段 💬 期末怎么及格？睡眠档有多冷？</summary>
 
 <p align="center">
-  <a href="https://github.com/user-attachments/assets/6fbd036f-e7ec-4ced-9cd7-557976306553"><img src="https://github.com/user-attachments/assets/6fbd036f-e7ec-4ced-9cd7-557976306553" width="34%" alt="群友要几张哈气表情包，Bot 连发三张"></a>
-  &nbsp;
-  <a href="https://github.com/user-attachments/assets/b7e96bd0-8245-4da5-b28b-33e8aad5fc63"><img src="https://github.com/user-attachments/assets/b7e96bd0-8245-4da5-b28b-33e8aad5fc63" width="34%" alt="Bot 回顾群里之前聊过的话题"></a>
+  <img src="./docs/assets/chat/lever.svg" width="390" alt="给我一个支点。Bot 提议先把期末成绩撬到 60，不行就把及格线往下撬，群友说这得全班一起压均分">
+  <img src="./docs/assets/chat/alarm.svg" width="390" alt="三位群友接连说「睡眠档零下一万度」，Bot 接了一句「闹钟记得调成解冻档」">
 </p>
 
 </details>
-
-这些是早期版本的聊天截图，点击可看原图。按日期、成员或关键词找原话可以查本地记录，按意思检索旧话题和匹配表情包需要[配置 Qdrant](./docs/configuration.md#历史检索和表情包)。
 
 ## 🎉 在群里能玩什么
 
