@@ -129,7 +129,7 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
             return "invalid_trigger", False
         parts = [title, note.thought, note.next_step, note.share, *note.signals]
         if change:
-            parts.extend((change.theme, change.drive, change.goal, change.work, change.excerpt, *change.basis))
+            parts.extend((change.theme, change.drive, change.goal, change.work, change.excerpt, change.entry, *change.basis))
         if await TaskAudience(bot_id, group, False).check(" ".join(parts), group, False):
             return "private", False
 

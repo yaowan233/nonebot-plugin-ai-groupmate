@@ -198,6 +198,75 @@ async def test_missing_reference_fails_before_provider_call(monkeypatch, tmp_pat
         assert details["error_message"] == "参考图已失效或无法读取"
 
 
+async def test_recovered_queue_protects_older_reference_under_pressure(monkeypatch, tmp_path):
+    from test_drawing_jobs import request
+    from nonebot_plugin_orm import get_session
+    from test_image_generation import image_config
+
+    from nonebot_plugin_ai_groupmate import drawing_poll, plugin_config
+    from nonebot_plugin_ai_groupmate.agent import file_workspace as module
+    from nonebot_plugin_ai_groupmate.drawing_jobs import enqueue_drawing
+
+    monkeypatch.setattr(plugin_config, "agent_workspace_group_files", 2)
+    item = request()
+    ws = module.FileWorkspace(tmp_path, session_id=item.session_id, user_id=item.user_id, bot_id=item.bot_id, is_private=False)
+    first = ws.save(b"reference", "input")
+    other = ws.save(b"old", "idle")
+    async with get_session() as db:
+        await enqueue_drawing(db, replace(item, reference_file_ids=(first.file_id,)))
+        await db.commit()
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: other.created_at + 3600))
+    monkeypatch.setattr(drawing_poll, "get_bots", lambda: {})
+    drawing_poll.start_drawing_jobs()
+    await drawing_poll.poll_drawing_jobs(tmp_path, image_config())
+    new = ws.save(b"new", "third")
+    assert set(ws.list()) == {first, new}
+
+
+async def test_drawing_storage_pressure_keeps_active_inputs_and_never_retries_provider(monkeypatch, tmp_path):
+    from test_drawing_jobs import request
+    from nonebot_plugin_orm import get_session
+    from test_image_generation import png, image_config
+    from nonebot_plugin_alconna import UniMessage
+
+    from nonebot_plugin_ai_groupmate import plugin_config, drawing_service
+    from nonebot_plugin_ai_groupmate.model import DrawingJob
+    from nonebot_plugin_ai_groupmate.drawing_jobs import enqueue_drawing
+    from nonebot_plugin_ai_groupmate.drawing_runner import run_generation, run_failure_notice
+    from nonebot_plugin_ai_groupmate.agent.file_workspace import FileWorkspace
+    from nonebot_plugin_ai_groupmate.agent.image_generation import GeneratedImage, resolve_image_credentials
+
+    cfg = image_config()
+    monkeypatch.setattr(plugin_config, "agent_workspace_group_files", 1)
+    item = replace(request(), endpoint_hash=drawing_service.endpoint_hash(resolve_image_credentials(cfg)[1]))
+    workspace = FileWorkspace(tmp_path, session_id=item.session_id, user_id=item.user_id, bot_id=item.bot_id, is_private=False)
+    original = workspace.save(png("red"), "source.png")
+    provider = AsyncMock(return_value=GeneratedImage(png("blue"), {}))
+    monkeypatch.setattr(drawing_service, "request_image", provider)
+    sent = []
+
+    async def send(message, **kwargs):
+        sent.append(str(message))
+        return SimpleNamespace(msg_ids=[{"message_id": "capacity-notice"}])
+
+    monkeypatch.setattr(UniMessage, "send", send)
+    async with get_session() as db:
+        job = await enqueue_drawing(db, replace(item, reference_file_ids=(original.file_id,)))
+        await db.commit()
+    for _ in range(2):
+        assert not await run_generation(job.job_id, lambda task: drawing_service.generate_job(task, root=tmp_path, config=cfg))
+    provider.assert_awaited_once()
+    async with get_session() as db:
+        saved = await db.get(DrawingJob, job.job_id)
+        assert saved
+        assert saved.error_code == "workspace_full"
+        assert saved.status == "failed_notice_pending"
+    assert await run_failure_notice(job.job_id, drawing_service.deliver_failure_notice)
+    assert "工作区" in sent[0]
+    assert "中断" not in sent[0]
+    assert workspace.read(original.file_id) == png("red")
+
+
 async def test_failed_drawing_notifies_original_conversation_once(monkeypatch, tmp_path):
     import asyncio
 

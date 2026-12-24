@@ -1774,7 +1774,7 @@ async def test_local_creator_can_choose_one_detail_after_a_revision_without_inte
         assert "喜欢用数量写时间" not in offers[0].proposal
 
 
-async def make_group_exhibit(explorer, room, monkeypatch, fmt, work):
+async def make_group_exhibit(explorer, room, monkeypatch, fmt, work, *, entry="", long_caption=False):
     from nonebot_plugin_ai_groupmate.agent import initiative
     from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
 
@@ -1786,7 +1786,7 @@ async def make_group_exhibit(explorer, room, monkeypatch, fmt, work):
                       (2, {"title": "晚上", "thought": "又有一个新玩法"}),
                       (0, {"title": "门口", "thought": "这次多了个回声", "goal": "留住身边的声音",
                            "basis": ["早晨", "晚上"], "work_format": fmt, "work": work,
-                           "show": "想让人也试试我的回声"})]:
+                           "show": "想让人也试试我的回声", **({"entry": entry} if entry else {})})]:
         with monkeypatch.context() as patch:
             patch.setattr(initiative, "utcnow", lambda: now - timedelta(hours=age))
             explorer.decisions.append(("finish", {"initiative": {"kind": "view", **item}}))
@@ -1796,6 +1796,7 @@ async def make_group_exhibit(explorer, room, monkeypatch, fmt, work):
     room.clock[0] += 125
     explorer.decisions.extend([
         ("finish", {"fit": {"decision": "now", "basis": "interaction", "evidence": [1, 2], "angle": "又多了一声"}}),
+        *([("reply_user", {"content": "先把所有过程从头讲一遍" * 15, "next_step": "end"})] if long_caption else []),
         ("reply_user", {"content": "这回门口多了个回声", "next_step": "end"}),
     ])
     assert await room.plugin._queue_own_topic()
@@ -1803,6 +1804,24 @@ async def make_group_exhibit(explorer, room, monkeypatch, fmt, work):
     await set_latest_request_id(key[1], request.request_id)
     await room.plugin.handle_reply_request(request)
     assert not await room.plugin._queue_own_topic()
+
+
+async def test_exhibit_keeps_a_way_in_and_rewrites_a_long_caption_before_claiming(explorer, room, monkeypatch, tmp_path):
+    from nonebot_plugin_ai_groupmate import agent
+    from nonebot_plugin_ai_groupmate.agent.feedback import recent_feedback
+
+    monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
+    entry = "选一扇门，翻开才看得到里面的东西"
+    work = "<details><summary>银门</summary>雪</details><details><summary>木门</summary>树叶</details>"
+    await make_group_exhibit(explorer, room, monkeypatch, "html", work, entry=entry, long_caption=True)
+    assert len(room.sent) == 2
+    assert str(room.sent[0]) == "这回门口多了个回声"
+    assert entry in explorer.inputs[-1]
+    assert work not in explorer.inputs[-1]
+    assert "shorter_caption" in explorer.inputs[-1]
+    event, = await recent_feedback(room.key, "OneBot V11")
+    assert event.mode == "open"
+    assert event.medium == "file"
 
 
 async def test_group_opening_plays_the_creators_short_score_only_after_a_confirmed_caption(
@@ -1951,6 +1970,112 @@ async def test_a_late_quoted_attempt_survives_a_busy_room_and_informs_the_next_o
     assert not room.sent
 
 
+async def test_delayed_replies_to_work_and_verified_continuations_are_reviewed_once_in_their_room(explorer, room):
+    from sqlalchemy import delete
+    from nonebot_plugin_orm import get_session
+
+    from nonebot_plugin_ai_groupmate.agent import feedback
+    from nonebot_plugin_ai_groupmate.model import StructuredMessage
+    from nonebot_plugin_ai_groupmate.agent.group_life import group_life
+    from nonebot_plugin_ai_groupmate.agent.hobby_media import Display
+
+    key, platform, message = room.key, "OneBot V11", "998812"
+    now = feedback.utcnow()
+    start = now - timedelta(days=3)
+    await feedback.record_post(key, platform, message, "我居然绕回原点了", title="折线", opening=True,
+                               display=Display("image", "x.png", "image/png", b""), artifact_id="998813", now=start)
+    await feedback.response_samples(key, platform, message, start + timedelta(minutes=12))
+    await heard(key[1], "无关聊天", age=36)
+    await heard(uuid4().hex, "另一个群", reply_to_id="998813")
+
+    async def pending():
+        return (key, message) in await feedback.pending_responses({key[0]: platform}, feedback.utcnow())
+
+    assert not await pending()
+    first = await heard(key[1], "我沿着外圈走完，少了两步", age=26, reply_to_id="998813")
+    assert await pending()
+    _, samples, ids = await feedback.response_samples(key, platform, message, feedback.utcnow())
+    assert ids == [first]
+    assert samples[0]["引用了作品"]
+    await feedback.save_reaction(key, platform, message, "tried", first)
+    assert not await pending()
+    second = await heard(key[1], "那我把出口也接回去", sender="other", reply_to_id=first)
+    assert await pending()
+    _, samples, ids = await feedback.response_samples(key, platform, message, feedback.utcnow())
+    assert ids == [second]
+    assert not samples[0]["引用了我"]
+    await feedback.save_reaction(key, platform, message, "play", second)
+    assert not await pending()
+    event, = await feedback.recent_feedback(key, platform)
+    assert (event.outcome, event.turns, event.participants) == ("continued", 2, 2)
+    assert event.participation == "play"
+    assert (await group_life(key[0], key[1], platform)).interest("折线") == 2
+    async with get_session() as db:
+        await db.execute(delete(StructuredMessage).where(StructuredMessage.platform_id == first))
+        await db.commit()
+    revised, = await feedback.recent_feedback(key, platform)
+    assert not revised.participants
+    assert not revised.participation
+    assert not (await group_life(key[0], key[1], platform)).interest("折线")
+
+
+@pytest.mark.parametrize("stop", [False, True])
+async def test_objection_to_an_old_exhibit_cools_down_from_the_reply(explorer, room, stop):
+    from nonebot_plugin_ai_groupmate.agent import feedback
+
+    key, platform, mid = room.key, "OneBot V11", "991202"
+    now = feedback.utcnow()
+    sent = now - timedelta(days=2)
+    await feedback.record_post(key, platform, mid, "改了个版本", title="回环", opening=True, now=sent)
+    await feedback.response_samples(key, platform, mid, sent + timedelta(minutes=12))
+    if stop:
+        await feedback.record_response(key, platform, reply_to=mid, stopped=True)
+    else:
+        reply = await heard(key[1], "别总在这时候插话", reply_to_id=mid)
+        await feedback.response_samples(key, platform, mid, feedback.utcnow())
+        await feedback.save_reaction(key, platform, mid, "unwelcome", reply)
+        assert await feedback.interjection_paused(key, platform, feedback.utcnow())
+    history = await feedback.recent_feedback(key, platform)
+    assert not feedback.opening_allowed(history, now=feedback.utcnow(), title="别的")
+    assert feedback.opening_allowed(history, now=now + timedelta(hours=25), title="别的")
+
+
+async def test_only_repeated_verified_participation_in_this_room_guides_the_next_format(explorer, room):
+    import json
+
+    from sqlalchemy import delete
+    from nonebot_plugin_orm import get_session
+
+    from nonebot_plugin_ai_groupmate.agent import feedback
+    from nonebot_plugin_ai_groupmate.model import StructuredMessage
+    from nonebot_plugin_ai_groupmate.agent.hobby_media import Display
+
+    key, platform, now = room.key, "OneBot V11", feedback.utcnow()
+    idea = json.dumps({"同意展示成品": "本版", "格式": "svg", "作品里可接着玩的一步": "自己拼"})
+    other = json.dumps({"同意展示成品": "本版", "格式": "txt"})
+    history = []
+    reply = ""
+    for i, age in enumerate((72, 26)):
+        mid = str(987001 + i)
+        await feedback.record_post(key, platform, mid, "最后那一块居然合上了", title=str(i), opening=True,
+                                   now=now - timedelta(hours=age), artifact_id=mid, mode="open",
+                                   display=Display("image", "new.png", "image/png", b""))
+        reply = await heard(key[1], "我试了反方向，也能合上", age=age - .06, reply_to_id=mid)
+        await feedback.response_samples(key, platform, mid, now - timedelta(hours=age - .2))
+        await feedback.save_reaction(key, platform, mid, "tried", reply)
+        history = await feedback.recent_feedback(key, platform)
+        if not i:
+            assert feedback.proposal_preference(history, idea) == 0
+    assert feedback.proposal_preference(history, idea) > feedback.proposal_preference(history, other)
+    assert "多次分享后的观察" in feedback.feedback_context(history)
+    assert "反方向" not in feedback.feedback_context(history)
+    assert not feedback.proposal_preference(await feedback.recent_feedback(("bot", uuid4().hex), platform), idea)
+    async with get_session() as db:
+        await db.execute(delete(StructuredMessage).where(StructuredMessage.platform_id == reply))
+        await db.commit()
+    assert not feedback.proposal_preference(await feedback.recent_feedback(key, platform), idea)
+
+
 async def test_two_proposals_cannot_keep_rechecking_the_same_single_speaker(explorer, room):
     from nonebot_plugin_ai_groupmate.reply_guard import set_latest_request_id
 
@@ -2092,6 +2217,34 @@ async def test_a_brief_opening_must_follow_the_actual_last_sentence(explorer, ro
         await room.plugin.handle_reply_request(later)
         assert len(room.sent) == 1
         assert room.sent[0][0].type == "text"
+
+
+async def test_hold_the_offer_when_people_disperse_then_prefer_a_returning_contributor(explorer, room):
+    from nonebot_plugin_ai_groupmate.agent import initiative
+    from nonebot_plugin_ai_groupmate.agent.group_life import group_life
+
+    group = room.key[1]
+    for i, sender in enumerate(("30191", "30292", "30393")):
+        await heard(group, f"我拼到第{i}步了", sender=sender, age=.13 - i * .005)
+        room.schedule.note(room.key, object())
+    for title, origin in (("前一个", 3), ("后一个", 1)):
+        explorer.decisions.append(("finish", {"initiative": {"kind": "view", "title": title,
+                                   "thought": "我还想倒着走一遍", "origins": [origin], "share": "倒过来好像更好玩"}}))
+        await discover(group)
+    room.clock[0] += 470
+    assert not await room.plugin._queue_own_topic()
+    offers = await initiative.pending_shares([room.key], initiative.utcnow())
+    assert len(offers) == 2
+    assert not any(w.attempts for w in offers)
+    await heard(group, "我再试试", sender="30393", age=.04)
+    room.schedule.note(room.key, object())
+    room.clock[0] += 130
+    assert await room.plugin._queue_own_topic()
+    assert room.queue.await_args.args[1].wake.title == "后一个"
+    activity = (await group_life(room.key[0], room.key[1], "OneBot V11")).context()
+    assert activity["近五分钟发言人数"] == 1
+    assert activity["此前五分钟发言人数"] == 3
+    assert "30393" not in str(activity)
 
 
 def test_one_conversation_straddling_midnight_is_not_two_nights_of_evidence():
@@ -2566,7 +2719,7 @@ async def test_public_creator_can_choose_to_show_the_new_edition_without_request
         ("choose_public_query", {"mode": "develop", "query": "把窗打开", "follow": 1,
                                  "draft": {"source": 0, "thought": "有了两种响动", "work": "窗前是树叶，窗后是书页。"}}),
         RuntimeError("offline") if choice == "failed" else
-        ("consider_sharing", {"show": "想给人看看窗里窗外的一对声音"} if choice == "show" else {}),
+        ("consider_sharing", {"show": "想给人看看窗里窗外的一对声音", "entry": "接着写窗上的第三句"} if choice == "show" else {}),
     ])
     for i in (0, 1, 2):
         await public.poll_public_discovery(now=now + timedelta(days=i))
@@ -2581,6 +2734,7 @@ async def test_public_creator_can_choose_to_show_the_new_edition_without_request
     proposal = await public.claim_opening("bot", ready["bot"], datetime.now())
     assert "同意展示成品" in proposal
     assert "想邀请大家" not in proposal
+    assert "接着写窗上的第三句" in proposal
     assert "旧版私稿" not in proposal
     offer = await public.shared_edition("bot", ready["bot"])
     assert offer

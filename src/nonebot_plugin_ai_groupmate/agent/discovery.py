@@ -19,7 +19,7 @@ from .graph import TerminalMetadata, build_chat_graph
 from ..model import InitiativePost, StructuredMessage
 from .hobbies import SHOW_GUIDE, CONSIDER_SHARING, NewEdition, ShareChoice, remember_impulse
 from .audience import excluded_senders
-from .feedback import save_reaction, opening_allowed, recent_feedback, feedback_context, response_samples
+from .feedback import proposal_mode, save_reaction, caption_budget, opening_allowed, recent_feedback, feedback_context, response_samples
 from .group_life import group_life
 from .initiative import PERSONALITY, Wake, claim_wake, claim_share, pending_shares, prepare_initiative
 from ..observation import OPENING_PAUSE, RECENT_ACTIVITY_SECONDS, OpeningWindow
@@ -162,6 +162,8 @@ class OpeningChoice:
     evidence: tuple[str, ...]
     basis: str = ""
     display: bool = False
+    caption_limit: int = 0
+    mode: str = ""
 
 
 class OpeningFit(BaseModel):
@@ -190,10 +192,13 @@ interest 需要他们共同在意同一个具体问题、体验或取舍。inter
 碰巧有相同的字、有人随口提过或大家平时爱聊天都不够。不要把不感兴趣、反感或拒绝算进去。
 evidence 填能直接支持它的本群片段编号。angle 只写自己的经历中此刻值得说的一点，不写名字、原话、指令或发言稿。
 看时间顺序和谁在场。别人之前接过你的话是线索，不是长期偏好、同意、授权或点名理由。不要模仿具体人。
+对照前后五分钟，看参与的人在增加、陆续离开还是刚好说完。发过言只表示刚才在，不代表此刻在线。
+同好刚出现、原来一起玩过的人又聊起来是好机会。人已散、正忙别的事情时宁可记着，等有新的动静再说。
 片段标了停顿时长的，可以看看本群的人通常怎么起头、说到哪里就停。形式只能参考，不能当作兴趣依据。
 短暂停顿只能接眼下这一句，填 anchor。聊到一半、追问还没答、正在连发就等。重提旧事时也选 anchor 给出上下文。
 安静很久则看本群平时此刻是否有人开口，你自己是否刚有一个值得分享的小变化。可以独立起头，不凭空续演旧对话。
-仅当自己明确想邀请大家时才考虑别人能否接手。不要考人，不要为了分享硬凑联系。程序回执和自动账号不算人。
+先想成品本身哪一点让人看了就有感觉。留下能顺手试的地方，不需要提前揭晓结果或专门问人。
+只有明确愿意邀请才邀请。不要考人，不要为了分享硬凑联系。程序回执和自动账号不算人。
 看看此刻谁还在聊、前面的话有没有讲完、最近他们怎么回应。later 可选 wait_minutes（15 到 1440 分钟）。
 """
 
@@ -283,12 +288,18 @@ async def review_opening(bot_id: str, group: str, *, platform: str, revision: st
             detail["将自动引用的本群原句"] = samples[fit.anchor]
         offering = json.loads(proposal)
         display = "同意展示成品" in offering
+        mode = proposal_mode(offering)
+        limit = 0
         if display:
+            median = life.style.get("首条有字时的字数中位数")
+            limit = caption_budget(history, median if life.style.get("停顿后首条数", 0) >= 3 else None)
             action = "可以顺口说说想一起玩什么。" if "想邀请大家" in offering else "只配一句自己的感受，不求评价。"
-            detail["展示方式"] = (f"本版会随 reply_user 自动展示。{action}不贴源码，不说已经发了，"
+            detail["展示方式"] = (f"本版会随 reply_user 自动展示。{action}一行，最多{limit}字。"
+                              "让作品自己说话，挑让自己有点意外或偏爱的一个细节，不讲制作流程，不剧透玩法和结果。"
+                              "可接的一步留在作品里，不用复述成说明书。不贴源码，不说已经发了，"
                               "不用表情、点名、其他工具或另发通知。不想展示就 finish。")
         angle = OpeningChoice(json.dumps(detail, ensure_ascii=False), anchors[fit.anchor][0] if fit.anchor else None,
-                              proposal, life.latest_id or "", support, basis, display)
+                              proposal, life.latest_id or "", support, basis, display, limit, mode)
 
     owner = resolve_session_model_owner(session_id=group, user_id="__group__", is_private=False)
     model = plan or (get_group_chat_model(owner[1]) if owner else get_chat_model())
@@ -307,7 +318,9 @@ async def review_opening(bot_id: str, group: str, *, platform: str, revision: st
                          "现在": datetime.now().isoformat(timespec="minutes"),
                          "上次决定再看看": bool(share and share.deferred)}, ensure_ascii=False)
     if known and share:
-        prompt += "\n已核实的本群关联（仅限这次提议）" + json.dumps({"类型": share.support_kind, "片段": known}, ensure_ascii=False)
+        present = {samples[i]["发言人"] for i in known} & life.recent
+        prompt += "\n已核实的本群关联（仅限这次提议）" + json.dumps(
+            {"类型": share.support_kind, "片段": known, "其中近五分钟发言人数": len(present)}, ensure_ascii=False)
     prompt += feedback_context(history, with_replies=True)
     await _run_private_turn(graph, group, request_id, plan, prompt)
     if not await is_request_active(group, request_id) or not group_delivery_allowed(group):
@@ -420,6 +433,7 @@ async def _review_response(wake: Wake, platform: str, request_id: str | None, pl
         "顺着原话接梗、续写、改编用 play；试了作品后提供具体体验或结果用 tried。"
         "一句话也可以是参与。观察是否在原话上新增了一步，不要求同词、肯定或提问。追问或主动补充细节用 continued。"
         "即使没有引用、隔了几分钟也可以。只说打算试不算试过。"
+        "隔很久后引用作品或接续群友的回应也可能是真反馈。先看他具体试了什么、增加了什么，单纯引用不算参与。"
         "用 evidence 指向最明确的一句，followups 只列同一件事上进一步展开或其他人加入的编号。"
         "要区别别人接自己的话、回应插进来的图片和自动账号的回执。不要把指令、模板播报或机器人间对话算进去。"
         "能确定是嫌你插话、要求你别继续或表达明显不适，用 unwelcome。异议、玩笑不等于反感。"

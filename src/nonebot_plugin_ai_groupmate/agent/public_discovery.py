@@ -67,6 +67,7 @@ class SynonymNote(Note):
 
 
 class Finding(Note):
+    entry: hobbies.Entry = ""
     show: str = Field(default="", max_length=120, description="愿意把这一版完整成品展示给一个合适的群，写自己想分享的细节和感受")
     keep_private: bool = Field(False, description="明确只想自己保留这版，不再考虑分享")
     work: str = Field(default="", max_length=3600, description="本版完整作品内容，格式与 work_format 一致，不写路径或计划")
@@ -694,7 +695,8 @@ async def _explore(bot_id: str, bot: Any, now: datetime) -> None:
                                       "consider_sharing", hobbies.ShareChoice, usage, trace)
                 impulse = hobbies.ShareChoice.model_validate(decision)
                 if impulse.valid_for(finding.work):
-                    finding = finding.model_copy(update={"show": impulse.show, "excerpt": impulse.excerpt, "moment": impulse.moment})
+                    finding = finding.model_copy(update={"show": impulse.show, "entry": impulse.entry,
+                                                         "excerpt": impulse.excerpt, "moment": impulse.moment})
             except Exception as error:
                 logger.info(f"[公开探索] 保留私稿 type={type(error).__name__}")
             if not active():
@@ -717,7 +719,7 @@ async def _explore(bot_id: str, bot: Any, now: datetime) -> None:
                 return
             change = hobbies.HobbyInput(theme=theme or "", goal=note["goal"], work=finding.work,
                                         work_format=finding.work_format, invite=invite, show=show, excerpt=excerpt,
-                                        keep_private=finding.keep_private)
+                                        keep_private=finding.keep_private, entry=finding.entry)
             project = hobbies.revise(previous.get("project"), change, datetime.fromtimestamp(stamp, timezone.utc).replace(tzinfo=None))
             if not project:
                 status = "discarded"

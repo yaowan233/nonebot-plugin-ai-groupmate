@@ -50,6 +50,8 @@ async def run_ordered_delivery(batch_id: str, *, root: Path) -> bool:
                 content = "这组里有画面可能让人不适，整组就先不发了。"
             elif any(child.error_code in {"drawing_review_unavailable", "drawing_result_unchecked"} for child in children):
                 content = "这组图片暂时没法全部检查完，先不发了。"
+            elif any(child.error_code in {"workspace_full", "file_too_large", "drawing_save_failed"} for child in children):
+                content = "这组图有图片没能保存到工作区，整组就先不发了。我不会自动重画。"
             message = UniMessage.text(content)
             if batch.reply_to_id:
                 message = UniMessage.reply(batch.reply_to_id) + message

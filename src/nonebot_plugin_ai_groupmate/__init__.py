@@ -543,6 +543,7 @@ def _opening_allowed(key: tuple[str, str], wake: Wake | None = None) -> bool:
 
 
 async def _queue_own_topic() -> bool:
+    from .agent.feedback import proposal_preference
     from .agent.group_life import group_life
     from .agent.public_discovery import pending_openings
 
@@ -557,7 +558,7 @@ async def _queue_own_topic() -> bool:
         proposals.extend(Wake(key, "", ready[key[0]], "public") for key in candidates if key[0] in ready)
     histories = {}
     profiles = {}
-    ready_turns: list[tuple[tuple[int, bool, bool], Wake]] = []
+    ready_turns: list[tuple[tuple[int, int, bool, bool, int, int], Wake]] = []
     for wake in proposals:
         watch = _observation_schedule.windows.get(wake.key)
         if not watch or not _opening_allowed(wake.key, wake) or not _observation_allowed(wake.key):
@@ -570,27 +571,26 @@ async def _queue_own_topic() -> bool:
             continue
         wake = replace(wake, generation=watch.generation)
         platform = adapter_name(get_bots().get(wake.key[0]))
-        # A short pause can use the usual review. Earlier or much later needs
-        # evidence of that rhythm in this very room before spending a model call.
-        if wake.last_sample or not OPENING_PAUSE <= gap <= RECENT_ACTIVITY_SECONDS or len(proposals) > 1:
-            if wake.key not in profiles:
-                profiles[wake.key] = await group_life(*wake.key, platform, silence_seconds=gap)
-            if wake.already_reviewed(profiles[wake.key].latest_id, platform, brief=gap < OPENING_PAUSE,
-                                     independent=gap > RECENT_ACTIVITY_SECONDS):
-                continue
-            if not profiles[wake.key].suitable(gap):
-                watch.reconsider_at = watch.last_activity + OPENING_PAUSE if gap < OPENING_PAUSE else _observation_schedule.clock() + 1800
-                continue
+        if wake.key not in profiles:
+            profiles[wake.key] = await group_life(*wake.key, platform, silence_seconds=gap)
+        life = profiles[wake.key]
+        if wake.already_reviewed(life.latest_id, platform, brief=gap < OPENING_PAUSE,
+                                 independent=gap > RECENT_ACTIVITY_SECONDS):
+            continue
+        if not life.suitable(gap):
+            watch.reconsider_at = watch.last_activity + OPENING_PAUSE if gap < OPENING_PAUSE else _observation_schedule.clock() + 1800
+            continue
         if wake.key not in histories:
             histories[wake.key] = await recent_feedback(wake.key, platform)
         if not opening_allowed(histories[wake.key], now=utcnow(), title=wake.title):
             continue
         # This only orders private reviews. The same two-person check applies to every candidate.
-        life = profiles.get(wake.key)
-        interest = life.interest(wake.title) if life else 0
+        interest = life.interest(wake.title)
         supported = wake.reviewed_platform == platform and len(wake.support) >= 2
-        overlap = bool(life and life.relevance(hints.get(wake.revision, wake.title)) >= 2)
-        ready_turns.append(((interest, supported, overlap), wake))
+        related = (wake.support if supported else ()) + (wake.origin_ids if wake.origin_platform == platform else ())
+        overlap = life.relevance(hints.get(wake.revision, wake.title)) >= 2
+        preference = proposal_preference(histories[wake.key], wake.proposal)
+        ready_turns.append(((interest, life.audience(related), supported, overlap, min(2, len(life.recent)), preference), wake))
     for _, wake in sorted(ready_turns, key=lambda pair: pair[0], reverse=True):
         if not _opening_allowed(wake.key, wake) or not _observation_allowed(wake.key):
             continue
@@ -2558,7 +2558,8 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                     claimed = True
                     return await is_request_active(participation_key[1], request_id)
 
-                post_context.set(replace(source, anchor=angle.anchor, claim=claim_before_send, display=angle.display))
+                post_context.set(replace(source, anchor=angle.anchor, claim=claim_before_send, display=angle.display,
+                                         caption_limit=angle.caption_limit, mode=angle.mode))
                 focus = angle.proposal
                 focus += "\n本群的前情和此刻节奏（仅供参考，勿照念）\n" + angle.context
             elif wake:

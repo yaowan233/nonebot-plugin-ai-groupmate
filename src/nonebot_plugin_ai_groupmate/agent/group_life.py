@@ -14,7 +14,7 @@ from nonebot_plugin_orm import get_session
 
 from ..model import InitiativePost, StructuredMessage
 from .audience import known_accounts, likely_automated
-from .feedback import RETENTION, PARTICIPATION, FEEDBACK_WINDOW, _local, _compact, post_targets, engagement_depth
+from .feedback import RETENTION, PARTICIPATION, _local, _compact, post_targets, linked_response, engagement_depth
 from ..observation import OPENING_PAUSE, MIN_OPENING_PAUSE, RECENT_ACTIVITY_SECONDS
 from ..scheduled_tasks import utcnow
 
@@ -28,6 +28,9 @@ class GroupLife:
     style: dict = field(default_factory=dict)
     contacts: list[dict] = field(default_factory=list)
     present: set[str] = field(default_factory=set)
+    recent: set[str] = field(default_factory=set)
+    preceding: set[str] = field(default_factory=set)
+    speakers: dict[str, str] = field(default_factory=dict, repr=False)
     active_days: int = 0
     restarts: int = 0
     quick_turns: int = 0
@@ -48,17 +51,27 @@ class GroupLife:
     def familiar(self, title: str) -> bool:
         return bool(self.interest(title))
 
+    def audience(self, evidence: Sequence[str]) -> int:
+        """Compare local opportunities, without assuming message history is online status."""
+        people = {self.speakers[mid] for mid in evidence if mid in self.speakers}
+        return min(2, len(people & self.recent)) + int(bool(people & self.present))
+
     def suitable(self, seconds: float) -> bool:
         if seconds > RECENT_ACTIVITY_SECONDS:
             return self.active_days >= 2 and self.restarts > 0
         if seconds < OPENING_PAUSE:
             return self.quick_turns >= 3
+        if not self.recent and len(self.present) >= 2:
+            # Several people were here, but the exchange has since died away.
+            return False
         return True
 
     def context(self, seconds: float | None = None) -> dict:
         return {
             "本群开口习惯": self.style, "以往这个时段有活动的天数": self.active_days,
             "以往这个时段长时间安静后开口的次数": self.restarts,
+            "近五分钟发言人数": len(self.recent), "此前五分钟发言人数": len(self.preceding),
+            "近五分钟发过言": sorted(self.recent),
             "近十五分钟说过话": sorted(self.present), "曾接过我的话（引用不代表赞同）": self.contacts,
             **({"本群已安静秒数": int(seconds)} if seconds is not None else {}),
         }
@@ -116,10 +129,15 @@ def observe(rows: Sequence[StructuredMessage], posts: Sequence[InitiativePost], 
     count_quotes = 0
     for i, row in enumerate(rows):
         at = row.created_at
+        life.speakers[row.platform_id] = person(row)
         if i >= len(rows) - 80 and not _directed(row):
             life.vocabulary.setdefault(person(row), set()).update(_fragments(_text(row)))
         if at >= now - LONG_PAUSE:
             life.present.add(person(row))
+            if at >= now - timedelta(minutes=5):
+                life.recent.add(person(row))
+            elif at >= now - timedelta(minutes=10):
+                life.preceding.add(person(row))
         count_quotes += int(bool(row.reply_to_id))
         if not i or _directed(row):
             continue
@@ -155,20 +173,23 @@ def observe(rows: Sequence[StructuredMessage], posts: Sequence[InitiativePost], 
             continued.update(dict.fromkeys((p.engagement or {}).get("messages", []), p))
     quoted = {target: p for p in accepted.values() for target in post_targets(p)}
     by_post: dict[str, list[StructuredMessage]] = {}
+    by_id = {r.platform_id: r for r in replies}
     active = {}
     for row in replies:
         if match := continued.get(row.platform_id):
+            if not linked_response(match, row, by_id):
+                continue
             by_post.setdefault(match.message_id, []).append(row)
             kind = (match.engagement or {}).get("participation", "")
-            if (match.reaction == "continued" and row.platform_id == match.continued_by and kind in PARTICIPATION
-                    and _local(match.created_at) < row.created_at <= _local(match.created_at + FEEDBACK_WINDOW)
+            if (match.reaction == "continued" and kind in PARTICIPATION
+                    and row.platform_id == (match.engagement or {}).get("participant_message", match.continued_by)
                     and _ordinary(row) and _text(row)):
                 active[match.message_id, row.sender_id] = PARTICIPATION[kind]
     discussed = {key for key, items in by_post.items() if engagement_depth(items)[1] > 1}
     seen = set()
     for row in replies:
-        post = quoted.get(row.reply_to_id) if row.reply_to_id else continued.get(row.platform_id)
-        if not post or not _local(post.created_at) < row.created_at <= _local(post.created_at + FEEDBACK_WINDOW):
+        post = continued.get(row.platform_id) or (quoted.get(row.reply_to_id) if row.reply_to_id else None)
+        if not post or not linked_response(post, row, by_id):
             continue
         if post.reaction == "continued" and continued.get(row.platform_id) is not post:
             continue
@@ -200,7 +221,7 @@ async def group_life(bot_id: str, group: str, platform: str, aliases: dict[str, 
         posts = (await db.scalars(select(InitiativePost).where(
             InitiativePost.bot_id == bot_id, InitiativePost.session_id == group, InitiativePost.platform == platform,
             InitiativePost.created_at > now - RETENTION, InitiativePost.created_at <= now,
-        ).order_by(InitiativePost.created_at.desc()).limit(40))).all()
+        ).order_by(InitiativePost.opening.desc(), InitiativePost.created_at.desc()).limit(40))).all()
         rows = (await db.scalars(select(m).where(*scope).order_by(m.created_at.desc(), m.id.desc()).limit(RECENT_LIMIT))).all()
         excluded = likely_automated(list(reversed(rows)))
         if len(rows) == RECENT_LIMIT and silence_seconds and silence_seconds > RECENT_ACTIVITY_SECONDS:

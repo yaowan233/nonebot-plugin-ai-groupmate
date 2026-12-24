@@ -87,8 +87,14 @@ async def generate_job(job: DrawingJob, *, root: Path, config: ScopedConfig) -> 
         await drawing_safety.review_result(cfg, generated, primary=primary)
     except drawing_safety.DrawingReviewError as error:
         raise DrawingGenerationRejected(error.code) from error
-    artifact = await asyncio.to_thread(workspace.save, generated.data, f"gpt-image.{generated.output_format}",
-                                       content_type=f"image/{generated.output_format}", source_key=f"drawing-job:{job.job_id}")
+    try:
+        artifact = await asyncio.to_thread(workspace.save, generated.data, f"gpt-image.{generated.output_format}",
+                                           content_type=f"image/{generated.output_format}", source_key=f"drawing-job:{job.job_id}")
+    except FileTaskError as error:
+        code = error.code if error.code in {"workspace_full", "file_too_large"} else "drawing_save_failed"
+        raise DrawingGenerationRejected(code) from error
+    except OSError as error:
+        raise DrawingGenerationRejected("drawing_save_failed") from error
     return artifact.file_id
 
 
@@ -129,6 +135,12 @@ async def deliver_failure_notice(job: DrawingJob) -> DrawingDelivery:
             content = drawing_safety.MESSAGES[job.error_code]
         elif job.error_code == "reference_unavailable":
             content = "参考图现在读不到了，可以重新发一下吗？"
+        elif job.error_code == "workspace_full":
+            content = "图画好了，但工作区满了，能自动清理的旧文件不够，没能保存。我不会自动重画。"
+        elif job.error_code == "file_too_large":
+            content = "图画好了，但单张图片超过工作区的文件大小限制，没能保存。我不会自动重画。"
+        elif job.error_code == "drawing_save_failed":
+            content = "图画好了，但写入工作区时失败了。我不会自动重画。"
         elif job.error_code == "generated_image_unavailable":
             content = "图已经画好了，但图片文件现在读不到了，要不再试一次？"
         elif job.error_code == "image_request_rejected":

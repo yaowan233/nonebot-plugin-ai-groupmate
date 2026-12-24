@@ -266,6 +266,59 @@ async def test_private_file_cleanup_remains_scoped_to_original_user_and_bot(tmp_
     assert json.loads(await private["delete_file"].ainvoke({"file_id": item["file_id"]}))["ok"]
 
 
+def test_pressure_reclaims_only_the_least_recently_used_artifacts_even_for_uploads(tmp_path, monkeypatch):
+    from nonebot_plugin_ai_groupmate import plugin_config
+    from nonebot_plugin_ai_groupmate.agent import file_workspace as module
+
+    monkeypatch.setattr(plugin_config, "agent_workspace_group_files", 2)
+    alice, bob = workspace(tmp_path), workspace(tmp_path, user_id="bob", bot_id="second")
+    other = workspace(tmp_path, session_id="other")
+    keep = other.save(b"unrelated", "other")
+    active = alice.save(b"current", "editing")
+    uploaded = bob.save(b"original", "upload", source_key="inbox:123")
+    clock = [uploaded.created_at + 3600]
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: clock[0]))
+    assert bob.read(active.file_id) == b"current"
+    clock[0] += 3600
+    assert len(alice.list()) == 2
+    assert alice.usage()["remaining_files"] == 0
+    new = alice.save(b"new", "new")
+    assert {item.file_id for item in bob.list()} == {active.file_id, new.file_id}
+    assert not bob.find_source("inbox:123")
+    assert other.read(keep.file_id) == b"unrelated"
+
+
+def test_pressure_reserves_whole_export_before_removing_anything(tmp_path, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import file_workspace as module
+
+    store = workspace(tmp_path)
+    other = workspace(tmp_path, session_id="other")
+    first = other.save(b"aaa", "old")
+    local = store.save(b"bbb", "newer")
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: local.created_at + 3600))
+    monkeypatch.setattr(store, "_limits", lambda: (3, 6, 6))
+    with pytest.raises(module.FileTaskError):
+        store.save_outputs([("a", b"aaaa"), ("b", b"bbb")])
+    assert other.list() == [first]
+    assert store.list() == [local]
+    original = store._write
+
+    def fail_second(data, name):
+        if name == "b":
+            raise OSError("write error")
+        return original(data, name)
+
+    monkeypatch.setattr(store, "_write", fail_second)
+    with pytest.raises(OSError, match="write error"):
+        store.save_outputs([("a", b"a"), ("b", b"bb")])
+    assert other.list() == [first]
+    assert store.list() == [local]
+    monkeypatch.setattr(store, "_write", original)
+    store.save_outputs([("a", b"a"), ("b", b"bb")])
+    assert not other.list()
+    assert local in store.list()
+
+
 def test_global_free_space_excludes_expired_files_before_next_sweep(tmp_path, monkeypatch):
     from nonebot_plugin_ai_groupmate import plugin_config
     from nonebot_plugin_ai_groupmate.agent import file_workspace as module

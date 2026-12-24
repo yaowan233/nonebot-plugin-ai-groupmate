@@ -6,10 +6,10 @@ from sqlalchemy import Select
 from langchain_core.tools import tool
 
 from ..model import DrawingJob, OrderedDeliveryJob
-from ..ordered_delivery_jobs import cancel_batch
 from ..reply_guard import is_request_active
 from .tool_results import tool_failure, tool_skipped, tool_success
 from ..drawing_jobs import utcnow, cancel_drawing, revise_queued_drawing
+from ..ordered_delivery_jobs import cancel_batch
 
 _JOB_MESSAGES = {
     "held": "等待加入图文组合",
@@ -35,6 +35,9 @@ _ERROR_MESSAGES = {
     "provider_unavailable": "绘图服务配置不可用",
     "provider_changed": "绘图服务配置已变更",
     "reference_unavailable": "参考图已失效或无法读取",
+    "workspace_full": "工作区已满，没有足够的可清理空间",
+    "file_too_large": "图片超过单个文件大小限制",
+    "drawing_save_failed": "写入工作区失败",
     "generated_image_unavailable": "图片已生成，但文件已失效或无法读取",
     "image_request_rejected": "绘图服务拒绝了请求",
     "image_auth_failed": "绘图服务认证失败",
@@ -47,6 +50,8 @@ _ERROR_MESSAGES = {
 
 
 def _job_status_message(status: str, error_code: str | None) -> str:
+    if error_code in {"workspace_full", "file_too_large", "drawing_save_failed"}:
+        return "图片已生成但未能保存，不会自动重画"
     if error_code == "generated_image_unavailable":
         return {
             "failed_notice_pending": "图片已生成但无法读取，等待通知",

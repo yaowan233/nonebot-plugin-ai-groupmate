@@ -1,5 +1,7 @@
 """Bounded, persistent artifacts addressed by opaque IDs, never model-supplied paths."""
 
+from __future__ import annotations
+
 import os
 import re
 import json
@@ -9,6 +11,7 @@ import hashlib
 import threading
 from copy import copy
 from pathlib import Path
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from collections.abc import Iterable, Sequence
 
@@ -16,7 +19,10 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_SCOPE_BYTES = 50 * 1024 * 1024
 MAX_SCOPE_FILES = 30
 FILE_TTL_SECONDS = 24 * 3600
+# Give concurrent edits and deliveries a working set even under pressure.
+RECENT_USE_SECONDS = 10 * 60
 STORE_LOCK = threading.RLock()
+_pending_files: dict[Path, frozenset[str]] = {}
 _FILE_ID = re.compile(r"^[0-9a-f]{32}$")
 _SCOPE_ID = re.compile(r"^[0-9a-f]{64}$")
 
@@ -54,22 +60,42 @@ class Artifact:
         return {**data, "expires_at": self.created_at + FILE_TTL_SECONDS}
 
 
-def _artifact_dirs(root: Path):
+def protect_pending_files(root: Path, file_ids: Iterable[str]) -> None:
+    """Replace the snapshot from the durable queues, including jobs awaiting delivery."""
+    with STORE_LOCK:
+        _pending_files[root.resolve()] = frozenset(file_ids)
+
+
+def _remove_retired(folder: Path) -> None:
+    # A platform may still hold a handle. The next sweep retries detached entries.
+    with suppress(OSError):
+        for name in ("data", "metadata.json"):
+            path = folder / name
+            if path.is_file() and not path.is_symlink():
+                path.unlink()
+        folder.rmdir()
+
+
+def _artifact_dirs(root: Path, *, sweep: bool = False):
     if not root.exists():
         return
     for scope in root.iterdir():
         if scope.is_symlink() or not scope.is_dir() or not _SCOPE_ID.fullmatch(scope.name):
             continue
         for folder in scope.iterdir():
-            if folder.is_dir() and not folder.is_symlink() and _FILE_ID.fullmatch(folder.name):
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            if _FILE_ID.fullmatch(folder.name):
                 yield folder
+            elif sweep and re.fullmatch(r"\.retired-[0-9a-f]{32}", folder.name):
+                _remove_retired(folder)
 
 
 def cleanup_workspace(root: Path) -> None:
     """Remove expired artifacts only; unrelated paths and symlinks are untouched."""
     with STORE_LOCK:
         now = time.time()
-        for folder in _artifact_dirs(root):
+        for folder in _artifact_dirs(root, sweep=True):
             if now - folder.stat().st_mtime <= FILE_TTL_SECONDS:
                 continue
             for name in ("data", "metadata.json"):
@@ -207,7 +233,10 @@ class FileWorkspace:
         return folder
 
     def get(self, file_id: str) -> Artifact:
-        folder = self._folder(file_id)
+        return self._load(self._folder(file_id))
+
+    @staticmethod
+    def _load(folder: Path) -> Artifact:
         try:
             metadata, data = folder / "metadata.json", folder / "data"
             if metadata.is_symlink() or data.is_symlink() or not metadata.is_file() or not data.is_file():
@@ -215,7 +244,7 @@ class FileWorkspace:
             if metadata.stat().st_size > 16384:
                 raise OSError("metadata too large")
             artifact = Artifact(**json.loads(metadata.read_text(encoding="utf-8")))
-            if artifact.file_id != file_id:
+            if artifact.file_id != folder.name:
                 raise OSError("invalid file id")
             if time.time() >= artifact.created_at + FILE_TTL_SECONDS:
                 raise FileTaskError("file_expired", "文件已过期，请重新发送或生成。")
@@ -228,8 +257,13 @@ class FileWorkspace:
             raise FileTaskError("file_not_found", "文件不存在、已过期，或不属于当前会话。请先 list_files 或重新下载。") from None
 
     def path(self, file_id: str) -> Path:
-        self.get(file_id)
-        return self._folder(file_id) / "data"
+        with STORE_LOCK:
+            folder = self._folder(file_id)
+            self._load(folder)
+            # Metadata mtime tracks use across restarts. TTL still follows creation.
+            now = time.time()
+            os.utime(folder / "metadata.json", (now, now))
+            return folder / "data"
 
     def read(self, file_id: str) -> bytes:
         with STORE_LOCK:
@@ -247,7 +281,7 @@ class FileWorkspace:
     def publish_image(self, file_id: str, message_id: str) -> None:
         """Called only after a validated native image was actually delivered."""
         with STORE_LOCK:
-            self.get(file_id)
+            self.path(file_id)
             path = self._publication_path(file_id, message_id)
             path.parent.mkdir(parents=True, exist_ok=True)
             for old in path.parent.glob("*.json"):
@@ -343,12 +377,73 @@ class FileWorkspace:
             folder.rmdir()
             return item
 
-    def _check_capacity(self, current: Sequence[Artifact], count: int, size: int) -> None:
+    def _reclaim_plan(self, current: Sequence[Artifact], count: int, size: int) -> list[Path]:
+        """Plan under STORE_LOCK. Satisfy the local limit first, then any remaining store-wide deficit."""
         max_files, max_bytes, total = self._limits()
-        if len(current) + count > max_files or sum(item.size for item in current) + size > max_bytes:
-            raise FileTaskError("workspace_full", "当前工作区已满。用 list_files 查看容量和可删文件，用 delete_file 清理不再需要的文件后再试。")
-        if self._store_bytes() + size > total:
-            raise FileTaskError("workspace_full", "Bot 文件总空间已满。用 list_files 查看本会话中可用 delete_file 清理的文件。")
+        if count > max_files or size > min(max_bytes, total):
+            raise FileTaskError("workspace_full", "本次输出超过工作区容量，请减少文件数或缩小文件。")
+        need_count = len(current) + count - max_files
+        need_bytes = sum(item.size for item in current) + size - max_bytes
+        global_bytes = self._store_bytes() + size - total
+        cutoff = time.time() - RECENT_USE_SECONDS
+        pending = _pending_files.get(self.root, frozenset())
+        plan: list[Path] = []
+
+        def eligible(folders: Iterable[Path]):
+            candidates = []
+            for folder in folders:
+                if folder.name in pending:
+                    continue
+                try:
+                    item = self._load(folder)
+                    last = max(item.created_at, (folder / "metadata.json").stat().st_mtime)
+                    if last > cutoff or {p.name for p in folder.iterdir()} != {"data", "metadata.json"}:
+                        continue
+                    candidates.append((last, item.created_at, folder, item.size))
+                except (FileTaskError, OSError):
+                    continue
+            return sorted(candidates)
+
+        if need_count > 0 or need_bytes > 0:
+            for _, _, folder, length in eligible(self._folder(item.file_id) for item in current):
+                if not length and need_count <= 0:
+                    continue
+                plan.append(folder)
+                need_count -= 1
+                need_bytes -= length
+                global_bytes -= length
+                if need_count <= 0 and need_bytes <= 0:
+                    break
+            else:
+                raise FileTaskError("workspace_full", "当前工作区已满，近期使用的文件已保护。请稍后再试，或用 list_files 和 delete_file 清理自己的文件。")
+        if global_bytes > 0:
+            reserved = set(plan)
+            for _, _, folder, length in eligible(f for f in _artifact_dirs(self.root) if f not in reserved):
+                if not length:
+                    continue
+                plan.append(folder)
+                global_bytes -= length
+                if global_bytes <= 0:
+                    break
+            else:
+                raise FileTaskError("workspace_full", "Bot 文件总空间已满，暂无足够的闲置文件可清理。请稍后再试。")
+        return plan
+
+    @staticmethod
+    def _retire(plan: Sequence[Path]) -> None:
+        """Only detach old entries after the complete replacement was written."""
+        moved = []
+        try:
+            for folder in plan:
+                retired = folder.with_name(".retired-" + uuid.uuid4().hex)
+                folder.rename(retired)
+                moved.append((folder, retired))
+        except OSError:
+            for folder, retired in reversed(moved):
+                retired.rename(folder)
+            raise
+        for _, retired in moved:
+            _remove_retired(retired)
 
     def _write(self, data: bytes, name: str, *, content_type: str = "", source_url: str = "", source_key: str = "",
                owner_key: str | None = None) -> Artifact:
@@ -374,9 +469,16 @@ class FileWorkspace:
             cleanup_workspace(self.root)
             current = self.list()
             if source_key and (existing := next((item for item in current if item.source_key == source_key), None)):
+                self.path(existing.file_id)
                 return existing
-            self._check_capacity(current, 1, len(data))
-            return self._write(data, name, content_type=content_type, source_url=source_url, source_key=source_key, owner_key=owner_key)
+            plan = self._reclaim_plan(current, 1, len(data))
+            item = self._write(data, name, content_type=content_type, source_url=source_url, source_key=source_key, owner_key=owner_key)
+            try:
+                self._retire(plan)
+            except OSError:
+                _remove_retired(self._folder(item.file_id))
+                raise
+            return item
 
     def save_outputs(self, outputs: Sequence[tuple[str, bytes]]) -> Sequence[Artifact]:
         """Reserve space for the whole run so a failed export leaves no hidden partial results."""
@@ -386,11 +488,12 @@ class FileWorkspace:
             raise FileTaskError("file_too_large", "单个文件不能超过 10 MB。")
         with STORE_LOCK:
             cleanup_workspace(self.root)
-            self._check_capacity(self.list(), len(outputs), sum(len(data) for _, data in outputs))
+            plan = self._reclaim_plan(self.list(), len(outputs), sum(len(data) for _, data in outputs))
             created = []
             try:
                 for name, data in outputs:
                     created.append(self._write(data, name))
+                self._retire(plan)
             except BaseException:
                 for item in created:
                     self.delete(item.file_id)

@@ -174,6 +174,10 @@ def create_reply_tool(
                 if not wants_original_format(request_text) and "```" not in content and "~~~" not in content:
                     content = _dedupe_consecutive_lines(content)
             content = hide_other_group_ids(content, session_id, cross_group_spaces or {})
+            if (source and source.display and source.caption_limit
+                    and (len(content) > source.caption_limit or len(content.splitlines()) > 1)):
+                return tool_failure("shorter_caption", f"成品会一起发。只留一句自己的感受，最多{source.caption_limit}字，不展开过程。",
+                                    retryable=True, delivery_state="not_attempted")
             current_pattern = r"(?<![\w@])@current(?=$|[\s，。,.!！?？:：;；、)）\]\"'”’])"
             if re.search(current_pattern, content, re.IGNORECASE):
                 if not current_user_id:

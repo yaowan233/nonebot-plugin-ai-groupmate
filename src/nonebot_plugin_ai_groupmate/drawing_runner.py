@@ -45,7 +45,7 @@ class DrawingDeliveryPreflightFailed(Exception):
 
 
 class DrawingGenerationRejected(Exception):
-    """The provider explicitly rejected the request without generating an image."""
+    """The request or its result definitively failed, including review and storage."""
 
     def __init__(self, code: str):
         super().__init__(code)

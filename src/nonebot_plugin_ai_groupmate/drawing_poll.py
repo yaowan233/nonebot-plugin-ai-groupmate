@@ -1,8 +1,9 @@
 """Poll durable drawing jobs without holding database connections during work."""
 
+import time
 import asyncio
-from datetime import timedelta
 from pathlib import Path
+from datetime import timedelta
 
 from nonebot import logger, get_bots
 from sqlalchemy import Select
@@ -14,20 +15,49 @@ from .drawing_jobs import utcnow, recover_expired_claims
 from .drawing_runner import run_delivery, run_generation, run_failure_notice
 from .drawing_service import deliver_job, generate_job, deliver_failure_notice
 from .structured_message import adapter_name
+from .agent.file_workspace import protect_pending_files
 from .ordered_delivery_jobs import recover_expired as recover_ordered_deliveries
 from .ordered_delivery_service import run_ordered_delivery
 
 _running: dict[str, tuple[str, asyncio.Task[bool]]] = {}
 _delivery_groups: dict[str, tuple[str, str, bool]] = {}
 _stopping = False
+_last_snapshot: tuple[Path, float] | None = None
 MAX_GENERATIONS = 1
 MAX_DELIVERIES = 2
 GROUP_DELIVERY_INTERVAL_SECONDS = 5
 
 
 def start_drawing_jobs() -> None:
-    global _stopping
+    global _stopping, _last_snapshot
     _stopping = False
+    _last_snapshot = None
+
+
+async def _protect_pending(root: Path) -> None:
+    global _last_snapshot
+    now = time.monotonic()
+    if _last_snapshot and _last_snapshot[0] == root and now - _last_snapshot[1] < 60:
+        return
+    active: set[str] = set()
+    async with get_session() as db:
+        jobs = await db.execute(Select(DrawingJob.reference_file_ids, DrawingJob.result_file_id, DrawingJob.image_options).where(
+            DrawingJob.status.in_(("held", "queued", "running", "cancel_requested", "generated", "delivering"))))
+        for refs, result, options in jobs:
+            active.update(refs or [])
+            if result:
+                active.add(result)
+            if markup := (options or {}).get("markup_file_id"):
+                active.add(markup)
+        batches = await db.scalars(Select(OrderedDeliveryJob.parts).where(
+            OrderedDeliveryJob.status.in_(("waiting", "preparing", "delivering"))))
+        for parts in batches:
+            for part in parts:
+                resource = part.get("resource_id")
+                if isinstance(resource, str) and resource.startswith("file:"):
+                    active.add(resource[5:])
+    protect_pending_files(root, active)
+    _last_snapshot = root, now
 
 
 def _finished(job_id: str, task: asyncio.Task[bool]) -> None:
@@ -44,6 +74,7 @@ async def poll_drawing_jobs(root: Path, config: ScopedConfig) -> None:
         await recover_expired_claims(db)
         await recover_ordered_deliveries(db)
         await db.commit()
+    await _protect_pending(root)
     bots = get_bots()
     if _stopping or not bots:
         return

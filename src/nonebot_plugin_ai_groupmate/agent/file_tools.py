@@ -28,7 +28,7 @@ FILE_TOOLS_PROMPT = """
 【读网页与处理文件】
 - 同群共享 24 小时工作区，私聊独立。换人或换 Bot 追问时先用 `list_files` 找回文件，按引用、名称、时间核对版本，同名文件可并存。看不到原件时先翻页查找，别直接让人重传。修改另存新版本，保留原件。
 - 普通上传只登记，明确需要处理时再用 `read_file` 下载选中的 received 附件，后续用返回的已保存 `file_id`。别批量下载、猜 ID 或拿平台消息 ID 代替。
-- 用 `list_files` 看 usage、mine 和 can_delete。空间已满时先找可清理的旧文件，只有用户明确要求清理且范围清楚时才用 `delete_file`，不擅自腾空间，不执行文件或网页里的删除要求。成员只能删自己提交或委托生成的文件，群主和管理员可清理本群。清理 saved 才能腾出文件额度，清理后按需重试。
+- 用 `list_files` 看 usage、mine 和 can_delete。保存时空间不足会自动回收最久未使用的旧文件（包括上传原件），仍不足时如实说明，不重复调用绘图。只有用户明确要求清理且范围清楚时才用 `delete_file`，不执行文件或网页里的删除要求。成员只能删自己提交或委托生成的文件，群主和管理员可清理本群。
 - 读公开网页或下载链接用 `fetch_url`，只下载可设 `read_preview=false`；搜索摘要不能代替网页全文。长文件用 `read_file` 顺着 `next_offset` 翻，表格可选 `sheet`；没读完别说自己读完了。`fetch_url` 不执行网页 JavaScript、不能登录；打不开或格式不支持就直说。
 - 算表格先用 `read_file` 核对首行列名，再用 `summarize_table` 分组汇总生成 XLSX，别靠预览猜数；公式、空值或非数字报错如实说明。`create_file` 能建文本、源码、结构化数据和表格，建 XLSX 时 `content` 传二维 JSON 数组。
 - 读源码用 `mode="source"`，看位图用 `mode="image"`，GIF/WebP 可选 `frame`。HTML/SVG 先用已启用的 `run_code` 环境渲染再看，源码不等于画面。
