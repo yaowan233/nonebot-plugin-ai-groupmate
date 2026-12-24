@@ -1,0 +1,151 @@
+# 配置与升级
+
+[快速开始](../README.md#快速开始) · [模型与密钥](#模型与密钥) · [用量](#独立模型和用量) · [群聊行为](#群聊行为) · [搜索与绘图](#联网搜索和绘图) · [向量检索](#历史检索和表情包) · [故障排查](#故障排查)
+
+## 安装与升级
+
+从下列方式中选一种，在 NoneBot2 项目根目录操作。本文对应仓库 `main` 分支，已发布版本的功能以对应的[版本标签](https://github.com/yaowan233/nonebot-plugin-ai-groupmate/tags)为准。
+
+| 方式 | 安装命令 |
+| --- | --- |
+| nb-cli | `nb plugin install nonebot-plugin-ai-groupmate` |
+| uv | `uv add nonebot-plugin-ai-groupmate` |
+| uv 直接安装开发版 | `uv add "git+https://github.com/yaowan233/nonebot-plugin-ai-groupmate@main"` |
+| pip | `python -m pip install nonebot-plugin-ai-groupmate` |
+
+用包管理器手动安装时，将 **模块名** `nonebot_plugin_ai_groupmate` 追加到 `pyproject.toml` 现有的插件列表中，保留其他插件。
+
+```toml
+[tool.nonebot]
+plugins = ["nonebot_plugin_ai_groupmate"]
+```
+
+插件依赖 NoneBot ORM。已有数据库沿用项目配置。没有默认数据库时，可以安装 `nonebot-plugin-orm[sqlite]`，例如 `uv add "nonebot-plugin-orm[sqlite]"`。使用 PostgreSQL 时请安装对应的异步驱动，配置项目的 `SQLALCHEMY_DATABASE_URL`。
+
+首次启动前运行 `nb orm upgrade`。升级时先备份数据库和插件数据目录，更新依赖后再次执行迁移，再启动 Bot。uv 项目可用 `uv run nb orm upgrade` 和 `uv run nb run`。仍在用旧版向量集合的实例请先看[旧版向量数据](#旧版向量数据)。
+
+## 模型与密钥
+
+每个配置名加上 `AI_GROUPMATE__` 前缀写进 Bot 的 `.env`，中间是两个下划线。例如 `chat_model` 对应 `AI_GROUPMATE__CHAT_MODEL`。修改文件后重启 Bot。请把密钥留在运行环境中。
+
+### 默认模型
+
+使用百炼时，先配置 `AI_GROUPMATE__LLM_API_KEY`。主模型需要支持工具调用。以下是插件预设值，实际可用的模型名称取决于服务账号。
+
+| 用途 | 配置名 | 预设值 |
+| --- | --- | --- |
+| 聊天、工具调用 | `chat_model` | `qwen3.7-plus` |
+| 快速判断是否接话 | `flash_model` | `qwen-flash` |
+| 更新群档案 | `summary_model` | `qwen-flash` |
+| 标注图片和表情包 | `tagging_model` | `qwen3-vl-plus` |
+| 备用看图与绘图审核 | `vision_model` | 留空，优先用支持看图的主模型 |
+
+### 更换服务
+
+**只换聊天模型**时，保留其他角色的通用配置，在下面填入同一家服务的地址、密钥和模型名。纯文本模型请把 `CHAT_MULTIMODAL` 改为 `false`。
+
+```dotenv
+AI_GROUPMATE__CHAT_API_FORMAT=openai
+AI_GROUPMATE__CHAT_BASE_URL=https://example.com/v1
+AI_GROUPMATE__CHAT_API_KEY=替换为该服务的密钥
+AI_GROUPMATE__CHAT_MODEL=替换为支持工具调用的模型名
+AI_GROUPMATE__CHAT_MULTIMODAL=true
+```
+
+**所有角色共用一个兼容服务**时，设置 `llm_base_url` 和 `llm_api_key`，并逐项核对上表中的模型名。每个角色可单独配置 `<角色>_api_key` 和 `<角色>_base_url`。留空时分别沿用通用密钥和地址。切换服务时请一起核对这两项，防止把密钥发给其他服务。
+
+- **DeepSeek**　主模型使用 `openai` 格式和 `https://api.deepseek.com/v1`。思考强度用 `chat_reasoning_effort`，单次输出上限用 `chat_max_tokens`。按服务实际支持的参数填写。
+- **Anthropic 和 Vertex AI**　将对应的 `chat_api_format`、`vision_api_format` 或 `tagging_api_format` 设为 `anthropic` 或 `vertex`。Vertex 按 `vertex_credentials_path`、`vertex_api_key`、应用默认凭据的顺序选择认证，可另设 `vertex_project` 和 `vertex_location`。
+- **百炼内置工具**　`chat_responses_builtin_tools` 默认留空。使用支持的百炼地址时可设置 JSON 数组，例如 `["web_search","web_extractor"]`。可用工具和费用由服务商决定。
+- **ChatGPT 订阅**　仅用于全部消息由自己生成的个人模拟实例。登录、验证、退出见[个人模拟指南](./chatgpt-simulation.md)。
+
+## 独立模型和用量
+
+FastAPI 驱动下默认注册以下页面。修改 `usage_webui_path` 可替换路径前缀，设置 `usage_webui_enabled=false` 可关闭整个页面和对应接口。
+
+| 默认路径 | 访问方式 |
+| --- | --- |
+| `/ai-groupmate/usage`、`/ai-groupmate/usage/api` | 用量页和 JSON 接口默认不需要登录。请在反向代理或网络层限制访问。 |
+| `/ai-groupmate/usage/settings` | 配置中心。先在启动环境设置非空的 `AI_GROUPMATE__USAGE_WEBUI_TOKEN`，重启后登录。 |
+
+配置中心保存的值写入数据库，优先级高于环境变量。要恢复文件里的值，先在页面撤销对应覆盖项。网页保存的大部分设置立即生效，向量检索相关项按页面提示重启。WebUI、中转和跨群联动设置由启动环境提供。
+
+公共主模型每天按 Bot 本地时间零点重置额度。`global_model_daily_group_limit` 默认每群 50 次，`global_model_daily_private_user_limit` 默认每人私聊 10 次。数值设为 `0` 表示不限额。对应的 `_enabled` 开关关闭后不再统计该额度。后台探索和工具服务也可能产生费用，回复次数不能代表账单总额。
+
+群主、管理员或超级用户可用 `/配置群API`，个人可在私聊用 `/配置个人API`。配置成功后，该群或私聊使用独立主模型，不再占用相应的公共主模型额度。辅助模型仍可使用全局配置。详见[指令与权限](./usage.md#指令速查)。
+
+自助配置默认使用 `https://mayumi.xyz` 中转。可用 `group_api_relay_url` 更换服务，用 `group_api_allowed_provider_hosts` 限制可选模型域名。自建服务按需填写 `group_api_relay_registration_token`。本地加密密钥未指定时在插件数据目录自动生成，迁移实例时请一并备份。[中转流程和部署参数](./group-model-api-relay.md)
+
+## 群聊行为
+
+| 目标 | 设置 |
+| --- | --- |
+| 调整称呼和性格 | `bot_name` 设置名字，`personality_setting` 设置表达习惯和兴趣。群聊、私聊共用，不要填入秘密。 |
+| 降低插话频率 | `reply_probability` 默认 `0.03`。有效值为 `0` 时也会暂停该群的自主查看。群级配置可覆盖全局概率。 |
+| 关闭定时巡群 | `proactive_observation_enabled=false` |
+| 暂停自主选题，保留已有想法 | `initiative_discovery_enabled=false`。关闭 `initiative_enabled` 还会停止使用便签和相关唤醒。 |
+| 排除其他自动账号 | `initiative_bot_ids` 写为字符串数组，例如 `["10001","10002"]`。这些账号不计入共同兴趣和反馈。 |
+| 合并连续短消息 | `group_message_debounce_seconds` 调整等待时间，`group_message_debounce_max_seconds` 限制最长等待。 |
+| 调整表达学习 | `group_style_learning_enabled` 和 `group_jargon_learning_enabled` 分别控制群表达和黑话学习。 |
+| 限制自动联系或设置联动群 | 见[好友与跨群协作](./usage.md#好友与跨群协作)。 |
+
+## 联网搜索和绘图
+
+**搜索与自主探索**　按需搜索和后台自主探索分开控制。使用 Tavily 时设置 `tavily_api_key`。使用 DeepSeek 时将 `web_search_provider` 设为 `deepseek` 并配置 `deepseek_search_api_key`。
+
+```dotenv
+AI_GROUPMATE__WEB_SEARCH_PROVIDER=tavily
+AI_GROUPMATE__TAVILY_API_KEY=替换为搜索密钥
+AI_GROUPMATE__INITIATIVE_DISCOVERY_WEB_ENABLED=true
+```
+
+仅需要收到请求时才搜索，可省略最后一行。自主探索依赖自主查看、便签和兴趣探索开关，会产生后台请求。默认参考本群话题提取的公开概念，可能将选出的查询交给搜索服务。设置 `initiative_discovery_community_enabled=false` 可关闭群聊主题和分享反馈对公开探索的引导。
+
+**绘图与改图**　需要开启文件工具和支持 Images API 的服务。使用独立服务时填写以下配置，地址应使用 HTTPS。
+
+```dotenv
+AI_GROUPMATE__AGENT_FILE_TOOLS_ENABLED=true
+AI_GROUPMATE__IMAGE_GENERATION_ENABLED=true
+AI_GROUPMATE__IMAGE_GENERATION_BASE_URL=https://example.com/v1
+AI_GROUPMATE__IMAGE_GENERATION_API_KEY=替换为绘图密钥
+AI_GROUPMATE__IMAGE_GENERATION_MODEL=替换为服务支持的绘图模型名
+```
+
+绘图前后都会检查画面。优先用能看图的会话主模型，纯文本主模型需配置 `vision_model` 和相应凭据。未通过审核或检查不可用时停止。绘图服务已生成的结果可能已计费，保存失败不会自动重画。
+
+**其他工具**　反向搜图可配置 `serpapi_api_key` 或启用 `google_web_detection_enabled` 并提供 Google 凭据。语音回复使用 `deepseek_tts_enabled` 和 `deepseek_tts_api_key`。代码执行默认关闭，配置前请阅读[执行方式和隔离范围](./agent-web-files.md#可选的通用执行环境)。
+
+## 历史检索和表情包
+
+只有需要向量检索或表情包向量库时才配置 Qdrant。使用支持集合元数据的 Qdrant 版本，填写可访问的服务地址。插件会将相关材料交给所配置的向量化服务，首次启用时可能后台处理历史记录。
+
+```dotenv
+AI_GROUPMATE__QDRANT_URI=http://127.0.0.1:6333
+AI_GROUPMATE__EMBEDDING_BASE_URL=https://example.com/v1
+AI_GROUPMATE__EMBEDDING_API_KEY=替换为向量服务密钥
+AI_GROUPMATE__EMBEDDING_MODEL=BAAI/bge-m3
+AI_GROUPMATE__MEME_EMBEDDING_MODE=text
+```
+
+Qdrant 需要认证时再填 `qdrant_api_key`。`embedding_dimension` 留空时按模型默认维度请求。重排可另配 `rerank_api_url` 和 `rerank_api_key`。改变模型或向量维度前要准备重建相关集合，插件会校验配置，避免混用不兼容的向量。
+
+- `text` 根据表情包文字描述检索。`multimodal` 同时索引原图和描述，需要 `qwen_token`。未设置时自动退回 `text`。
+- `media_vectorize_min_references`、`media_vectorize_batch_size` 和 `media_vectorize_concurrency` 分别调整入库门槛、批量和并发。
+
+### 旧版向量数据
+
+若旧实例使用多模态的 `media_collection`，升级前要保留集合和原图。仍需重建时，可在备份副本上用 [v2.1.9](https://github.com/yaowan233/nonebot-plugin-ai-groupmate/tree/v2.1.9) 的旧表情包重建流程，确认日志中“待重建旧表情包”为 0、`media_collection_v3` 有数据且检索正常后再升级。缺失的原图无法从旧向量还原。始终使用 `text` 的实例继续使用 `media_collection_text`。
+
+聊天向量使用 `chat_collection_v2`。升级后插件会从 SQL 历史记录后台重建索引。确认回填完成并验证检索之前，请保留旧集合和原始数据。
+
+## 故障排查
+
+| 现象 | 先检查 |
+| --- | --- |
+| `nb orm upgrade` 找不到默认数据库 | 当前 Python 环境是否安装了对应驱动，命令是否在 Bot 项目目录执行。 |
+| 能加载插件，聊天却报模型不存在 | 核对报错角色的模型名、服务地址和密钥。只换主模型不会改变快速判断、摘要和标注模型。 |
+| 改了 `.env` 仍用旧值 | 查看配置中心的覆盖项，再检查是否启用了群级或私聊独立模型。 |
+| 绘图提示工作区已满 | 近期使用和排队任务的文件受保护。查看可清理文件，或调整 `agent_workspace_group_files`、`agent_workspace_group_mib` 和 `agent_workspace_total_mib`。 |
+| 响应慢或经常超时 | 先在用量页看模型和工具耗时，再检查 `agent_timeout_seconds`、`agent_llm_timeout_seconds`、`agent_tool_timeout_seconds` 和 `agent_max_concurrency`。 |
+
+完整字段、类型和默认值见 [ScopedConfig](../src/nonebot_plugin_ai_groupmate/config.py)，配置中心的分组和说明见 [settings_ui.py](../src/nonebot_plugin_ai_groupmate/settings_ui.py)。
