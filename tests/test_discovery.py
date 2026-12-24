@@ -20,7 +20,12 @@ class Explorer:
         return self
 
     async def ainvoke(self, messages, **kwargs):
-        self.inputs.append(str(messages))
+        # Random message and tool call IDs can contain the same digits as a private draft.
+        payload = [
+            (msg.content, [call["args"] for call in getattr(msg, "tool_calls", [])])
+            for msg in messages
+        ]
+        self.inputs.append(str(payload))
         decision = self.decisions.pop(0)
         if isinstance(decision, Exception):
             raise decision
