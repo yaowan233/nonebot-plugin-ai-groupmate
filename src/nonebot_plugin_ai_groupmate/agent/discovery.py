@@ -16,6 +16,7 @@ from nonebot_plugin_orm import get_session
 from langchain_core.messages import HumanMessage
 
 from .graph import TerminalMetadata, build_chat_graph
+from .sound import project_guide
 from ..model import InitiativePost, StructuredMessage
 from .hobbies import SHOW_GUIDE, CONSIDER_SHARING, NewEdition, ShareChoice, remember_impulse
 from .audience import excluded_senders
@@ -501,7 +502,7 @@ async def discover_interests(bot_id: str, group: str, *, platform: str, request_
         )
     limits = _agent_run_limits()
     readers = _reading_tools(bot_id, group, pool, names, notes)
-    guide = DISCOVERY + SHOW_GUIDE
+    guide = DISCOVERY + SHOW_GUIDE + project_guide()
     if resume:
         guide += ("这次专门回看「本次想起」的旧作，只改它，沿用标题。先读自己留下的版本、缘起和本群后来真实的回应。"
                   "隔了一阵再看，哪处还让你在意？可以继续动手，或把一直想给当时的人看的一小段用 excerpt 留下来。"

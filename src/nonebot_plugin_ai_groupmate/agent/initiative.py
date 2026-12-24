@@ -11,7 +11,7 @@ from pydantic import Field, BaseModel, ConfigDict, ValidationError, StringConstr
 from sqlalchemy import CursorResult, case, delete, select, tuple_, update
 from nonebot_plugin_orm import get_session
 
-from . import hobbies
+from . import sound, hobbies
 from .graph import TerminalMetadata
 from ..model import Initiative, ChatHistory, UserRelation, ScheduledTask, InitiativePost, ChatHistorySchema
 from .feedback import OUTCOMES, RETENTION, recent_feedback, feedback_context
@@ -290,6 +290,8 @@ async def _save(key: tuple[str, str], note: Reflection, sources: dict[int, ChatH
         await db.commit()
         if review and new_work is not None:
             new_work.append(review)
+    if project and change and change.work and project["editions"][-1]["format"] == "sound":
+        await sound.project_audio(bot_id, group, project["editions"][-1], submit=True)
     return f"saved_{note.kind} impression={score}", archive
 
 

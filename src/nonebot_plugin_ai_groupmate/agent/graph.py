@@ -64,6 +64,8 @@ SIDE_EFFECT_TOOL_NAMES = frozenset({
     "delete_file",
     "revise_drawing_job",
     "generate_image",
+    "generate_sound",
+    "get_sound",
     "mute_user",
     "recall_message",
     "reply_user",
@@ -1657,7 +1659,8 @@ def _make_tool_node(
                             tool.ainvoke(tool_input, runtime=runtime),
                             timeout=(
                                 min(605.0, max(limits.tool_timeout_seconds, float((getattr(tool, "metadata", None) or {}).get("image_generation_timeout_seconds", limits.tool_timeout_seconds))))
-                                if name == "generate_image" else limits.tool_timeout_seconds
+                                if name == "generate_image" else max(150, limits.tool_timeout_seconds)
+                                if name == "generate_sound" else limits.tool_timeout_seconds
                             ),
                         )
                     # A tool may have started a transaction.  The following

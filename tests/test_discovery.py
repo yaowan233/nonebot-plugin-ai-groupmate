@@ -1829,28 +1829,41 @@ async def test_exhibit_keeps_a_way_in_and_rewrites_a_long_caption_before_claimin
     assert event.medium == "file"
 
 
-async def test_group_opening_plays_the_creators_short_score_only_after_a_confirmed_caption(
+def mock_sound(monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import sound
+
+    submitted = set()
+
+    async def exchange(key, brief):
+        if brief:
+            assert key not in submitted
+            submitted.add(key)
+            return "pending", b""
+        assert key in submitted
+        return "ready", b"verified-sound-fixture"
+
+    monkeypatch.setattr(sound, "available", lambda: True)
+    monkeypatch.setattr(sound, "exchange", exchange)
+
+
+async def test_group_opening_plays_the_creators_sound_only_after_a_confirmed_caption(
     explorer, room, monkeypatch, tmp_path,
 ):
-    import wave
-    from io import BytesIO
-
     from nonebot_plugin_ai_groupmate import agent
     from nonebot_plugin_ai_groupmate.agent.feedback import recent_feedback
 
     monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
-    await make_group_exhibit(explorer, room, monkeypatch, "sound", "[[0,440,100],[350,660,150]]")
+    mock_sound(monkeypatch)
+    await make_group_exhibit(explorer, room, monkeypatch, "sound", '{"kind":"ambience","description":"雨落在石板路上的回声","seconds":4}')
     assert len(room.sent) == 2
     assert str(room.sent[0]) == "这回门口多了个回声"
     voice = room.sent[1][0]
     assert voice.type == "voice"
-    with wave.open(BytesIO(voice.raw), "rb") as sound:
-        assert sound.getnframes() == sound.getframerate() // 2
-        assert any(sound.readframes(200))
+    assert voice.raw == b"verified-sound-fixture"
     event, = await recent_feedback(room.key, "OneBot V11")
     assert event.title == "门口"
     assert event.opening
-    assert "440" not in explorer.inputs[-1]
+    assert "雨落在石板路" not in explorer.inputs[-1]
 
 
 @pytest.mark.parametrize("uncertain", ["caption", "file", "cancel"])
@@ -1892,7 +1905,8 @@ async def test_quoting_the_actual_attachment_counts_for_its_opening_only_in_the_
     from nonebot_plugin_ai_groupmate.agent.group_life import group_life
 
     monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
-    await make_group_exhibit(explorer, room, monkeypatch, "sound", "[[0,220,160]]")
+    mock_sound(monkeypatch)
+    await make_group_exhibit(explorer, room, monkeypatch, "sound", '{"kind":"instrumental","description":"轻盈朦胧的短曲","seconds":8}')
     caption, attachment = room.receipts
     await heard(uuid4().hex, "外群回应", reply_to_id=attachment)
     direct = await heard(room.key[1], "跟着哼了一次，开头刚好低了八度", reply_to_id=attachment)

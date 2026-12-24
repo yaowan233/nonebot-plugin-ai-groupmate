@@ -9,6 +9,7 @@ from ..model import DrawingJob, OrderedDeliveryJob
 from ..reply_guard import is_request_active
 from .tool_results import tool_failure, tool_skipped, tool_success
 from ..drawing_jobs import utcnow, cancel_drawing, revise_queued_drawing
+from .drawing_references import Artwork
 from ..ordered_delivery_jobs import cancel_batch
 
 _JOB_MESSAGES = {
@@ -70,7 +71,7 @@ def _job_status_message(status: str, error_code: str | None) -> str:
 
 
 def create_drawing_management_tools(db, *, platform: str, session_id: str, is_private: bool,
-                                    user_id: str, request_id: str | None):
+                                    user_id: str, request_id: str | None, artworks: tuple[Artwork, ...] = ()):
     attempted_revisions: set[tuple[str, str]] = set()
 
     async def active() -> bool:
@@ -82,12 +83,14 @@ def create_drawing_management_tools(db, *, platform: str, session_id: str, is_pr
 
     @tool("get_drawing_jobs")
     async def get_drawing_jobs() -> str:
-        """查看当前用户在本会话最近的绘图任务和状态，不会重新生成。"""
+        """查看当前用户在本会话最近的绘图任务。已交付任务的 artwork 编号可用于看图和改图，job_id 只用于管理任务。"""
         if not await active():
             return tool_skipped("request_expired", "请求已过期。")
         rows = (await db.scalars(Select(DrawingJob).where(*conditions(), DrawingJob.created_at >= utcnow() - timedelta(days=1))
                                  .order_by(DrawingJob.created_at.desc()).limit(5))).all()
+        handles = {work.file_id: work.handle for work in artworks}
         data = [{"job_id": row.job_id, "status": row.status, "status_message": _job_status_message(row.status, row.error_code),
+                 "artwork": handles.get(row.result_file_id) if row.result_file_id else None,
                  "description": row.prompt[:120], "created_at": row.created_at.isoformat(), "error_code": row.error_code,
                  "batch_id": row.batch_id,
                  "error_message": _ERROR_MESSAGES.get(row.error_code) if row.error_code else None} for row in rows]

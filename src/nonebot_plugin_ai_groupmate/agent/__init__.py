@@ -24,6 +24,7 @@ from .graph import (
     build_chat_graph,
     is_multimodal_unsupported_error,
 )
+from .sound import RULES as SOUND_RULES, available as sound_available, create_sound_tools
 from ..model import ChatHistory, ChatHistorySchema
 from ..usage import (
     estimate_cost,
@@ -159,6 +160,7 @@ from .interaction_tools import create_interaction_history_tools
 from .shared_card_tools import create_shared_card_tools
 from ..image_preparation import ANIMATION_NOTE
 from .drawing_management import create_drawing_management_tools
+from .drawing_references import artwork_context, recent_artworks
 from .group_memory_tools import create_group_memory_tool
 from .image_search_tools import WEB_IMAGE_TOOLS_PROMPT, create_web_image_tools
 from .ordered_reply_tool import create_ordered_reply_tool
@@ -1855,19 +1857,29 @@ async def create_chat_graph(
     ) if pilot_workspace is not None and not proactive_meme_only and not proactive_reaction_only and repeat_text is None else ())
     if ordered_reply_tools:
         system_prompt += "\n图文穿插用 send_ordered_message 按顺序一次发送。图片用 file:<file_id> 或 meme:<pic_id>，可用 prepare_meme_image 或 prepare_web_image 准备候选。"
+    sound_tools = []
+    if file_tools and ordinary_tool_turn and not proactive_observation and sound_available():
+        sound_tools = create_sound_tools(db_session, pilot_workspace or FileWorkspace(
+            plugin_data_dir / "agent_files", session_id=session_id, user_id=str(user_id),
+            bot_id=str(bot_id or plugin_config.bot_name), is_private=is_private,
+        ), request_id)
+        system_prompt += ("\n按需用 generate_sound 创作，交付用 send_file（短试听可 as_voice=true）。"
+                          "未成功前别声称已完成，未听过不说听过。" + SOUND_RULES)
     image_generation_tools = []
-    drawing_management_tools = (create_drawing_management_tools(
-        db_session, platform=resolved_platform, session_id=session_id, is_private=is_private,
-        user_id=str(user_id), request_id=request_id,
-    ) if file_tools and not proactive_observation else [])
+    artworks = ()
     if file_tools and plugin_config.image_generation_enabled and not proactive_observation:
         background_drawing = (plugin_config.image_generation_background_private if is_private else
                               str(session_id) in plugin_config.image_generation_background_groups or
                               "*" in plugin_config.image_generation_background_groups)
+        drawing_workspace = pilot_workspace or FileWorkspace(
+            plugin_data_dir / "agent_files", session_id=session_id, user_id=str(user_id),
+            bot_id=str(bot_id or plugin_config.bot_name), is_private=is_private,
+        )
+        artworks = await recent_artworks(db_session, drawing_workspace, resolved_platform, background=background_drawing)
         image_generation_tools = [create_image_generation_tool(
             db_session, session_id, request_id, config=plugin_config,
             reviewer=ReviewModel(chat_config, model),
-            workspace=FileWorkspace(plugin_data_dir / "agent_files", session_id=session_id, user_id=str(user_id), bot_id=str(bot_id or plugin_config.bot_name), is_private=is_private),
+            workspace=drawing_workspace, artworks=artworks,
             pic_dir=pic_dir,
             current_user_id=str(user_id), group_members=member_snapshot, interface=interface if not is_private else None,
             background=background_drawing, bot_id=str(bot_id or ""), bot_name=plugin_config.bot_name,
@@ -1877,6 +1889,10 @@ async def create_chat_graph(
             replied_message_id=reply_to_id,
         )]
         system_prompt += BACKGROUND_IMAGE_PROMPT if background_drawing else IMAGE_GENERATION_PROMPT
+    drawing_management_tools = (create_drawing_management_tools(
+        db_session, platform=resolved_platform, session_id=session_id, is_private=is_private,
+        user_id=str(user_id), request_id=request_id, artworks=artworks,
+    ) if file_tools and not proactive_observation else [])
     history_tools = [] if is_private else [
         create_platform_query_tool(
             bot, session_id, request_id, lambda: plugin_config.cross_group_spaces, interface=interface, group_members=member_snapshot,
@@ -1904,7 +1920,7 @@ async def create_chat_graph(
         )
         history_image_tool = create_history_image_tool(
             db_session, session_id, request_id, pic_dir=pic_dir, workspace=image_workspace,
-            config=plugin_config, platform=resolved_platform, is_private=is_private,
+            config=plugin_config, platform=resolved_platform, is_private=is_private, artworks=artworks,
         )
         system_prompt += "\n需要查看历史图片时，用 view_history_image 读取近期消息引用中的消息 ID 或历史查询的 msg_id。"
     contact_tools = []
@@ -1972,6 +1988,7 @@ async def create_chat_graph(
             structured_messages=structured_messages,
         ),
         *file_delivery_tools,
+        *sound_tools,
         *image_generation_tools,
         *drawing_management_tools,
         *history_tools,
@@ -2103,7 +2120,8 @@ async def create_chat_graph(
         if public_notes := await public_interest_context(str(bot_id)):
             kept_dynamic_context_parts.append(public_notes)
     dynamic_context = "\n\n".join(kept_dynamic_context_parts)
-    dynamic_context = "\n\n".join(part for part in (dynamic_context, memory_context, task_context, review_context, jargon_context) if part)
+    dynamic_context = "\n\n".join(part for part in (dynamic_context, memory_context, task_context, review_context, jargon_context,
+                                                   artwork_context(artworks)) if part)
     system_messages = build_system_messages(
         stable_system_prompt,
         use_cache_control=_use_explicit_prompt_cache(chat_config),

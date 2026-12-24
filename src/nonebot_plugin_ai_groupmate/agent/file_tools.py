@@ -288,10 +288,10 @@ def create_file_tools(
         return await run(lambda: workspace.save(create_document(filename, content), filename).public(), "file_created", "已生成文件，需要发送时调用 send_file。")
 
     @tool("send_file")
-    async def send_file(file_id: str, text: str = "", reply_to: str | None = None, as_image: bool = False, next_step: Literal["end", "continue"] = "end") -> str:
+    async def send_file(file_id: str, text: str = "", reply_to: str | None = None, as_image: bool = False, next_step: Literal["end", "continue"] = "end", as_voice: bool = False) -> str:
         """实际发送已有 file_id。位图可设置 as_image=true 按图片发送；有 text 配文或 reply_to 时也按图片发送，图文共用一条消息。
         reply_to=current 引用当前消息，或填当前会话的已知平台消息ID。有配文时本轮已完成填 next_step=end，仍有交付填 continue。
-        WAV、MP3、文档等普通附件只传 file_id。text、reply_to 和 as_image=true 仅用于发送位图。成功后才能确认送达。
+        Sound 生成的 WAV 可单独设置 as_voice=true 发成语音。普通附件只传 file_id。text、reply_to 和 as_image=true 仅用于发送位图。成功后才能确认送达。
         """
         if not await active():
             return tool_skipped("request_expired", "这轮请求已结束或取消，没有继续发送。", delivery_state="not_attempted")
@@ -309,7 +309,12 @@ def create_file_tools(
             text = text.strip()
             image_mode = as_image or bool(text) or reply_to is not None
             quoted_id = None
-            if image_mode:
+            if as_voice:
+                if image_mode or not artifact.source_key.startswith("sound:") or artifact.content_type != "audio/wav":
+                    return tool_failure("invalid_voice", "只有 Sound 成品可单独作为语音发送。", delivery_state="not_attempted")
+                data = await asyncio.to_thread(workspace.read, file_id)
+                message = UniMessage.voice(raw=data, mimetype="audio/wav", name=artifact.name)
+            elif image_mode:
                 try:
                     quoted_id = await resolve_reply_target(db_session, session_id, reply_to, current_message_id=current_message_id, replied_message_id=replied_message_id, outbound_identity=outbound_identity)
                 except ValueError as error:
@@ -326,14 +331,14 @@ def create_file_tools(
             publication = PublishedImage(workspace, file_id) if image_mode else None
             def record(message_id: str):
                 return image_reply_rows(session_id=session_id, bot_name=bot_name, message_id=message_id, text=text, quoted_id=quoted_id,
-                                        image_content=f"[{'图片文件' if image_mode else '文件'}] {artifact.name} file_id={file_id}")
+                                        image_content=f"[{'图片文件' if image_mode else '语音作品' if as_voice else '文件'}] {artifact.name} file_id={file_id}")
             attempted_sends.add(file_id)
             started = True
             delivery = await send_and_finalize(db_session, session_id, message, send_options={"target": send_target, "fallback": False},
                                                record=record, publish=publication.publish if publication else None,
                                                publication=publication.describe if publication else None, recovery_enabled=recovery_enabled,
                                                outbound_identity=outbound_identity, reply_to_id=quoted_id)
-            note = "图文已在同一条消息中发送。" if text else "图片已发送。" if image_mode else "文件已发送。"
+            note = "图文已在同一条消息中发送。" if text else "图片已发送。" if image_mode else "语音已发送。" if as_voice else "文件已发送。"
             return tool_success("file_sent", delivery.note or note,
                                 data={"file_id": file_id, "name": artifact.name, "message_id": delivery.message_id,
                                       "text": text, "reply_to_message_id": quoted_id, "as_image": image_mode,

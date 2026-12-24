@@ -156,26 +156,35 @@ async def test_a_personal_reaction_is_not_an_offer_to_publish_the_work(scope):
     assert "不公开的第二稿" in offer.proposal
 
 
-async def test_wanting_to_show_something_is_separate_from_inviting_people_or_sharing_private_notes(scope):
+async def test_wanting_to_show_something_is_separate_from_inviting_people_or_sharing_private_notes(scope, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from nonebot_plugin_ai_groupmate.agent import sound
     from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, claim_share, pending_shares
 
+    queue = AsyncMock(return_value=("pending", b""))
+    monkeypatch.setattr(sound, "available", lambda: True)
+    monkeypatch.setattr(sound, "exchange", queue)
     await seed(scope)
     await note(scope, "风铃", "两个音碰在一起", basis=["初稿", "第二稿"], goal="找不同的音色",
                work="不能公开的旧稿", next_step="想换一个结尾")
     await note(scope, "风铃", "这一版有点像风吹过", show="最喜欢末尾两声叠在一起的地方",
-               work="[[0,440,300],[160,660,330]]", work_format="sound", next_step="还想做一整首")
+               work='{"kind":"effect","description":"细小风铃彼此碰撞后渐渐消散","seconds":4}', work_format="sound", next_step="还想做一整首")
     item, = await pending_shares([scope], utcnow())
+    assert queue.await_count == 1
+    assert queue.await_args
+    assert queue.await_args.args[1].kind == "effect"
     assert "最喜欢末尾两声" in item.proposal
     assert "同意展示成品" in item.proposal
-    assert all(s not in item.proposal for s in ("不能公开", "想邀请大家", "还想做一整首", "440"))
+    assert all(s not in item.proposal for s in ("不能公开", "想邀请大家", "还想做一整首", "细小风铃"))
     await note(scope, "风铃", "这次先放着", withdraw=True, next_step="再等等")
     assert not await pending_shares([scope], utcnow())
     assert not await claim_share(item, utcnow())
 
 
 @pytest.mark.parametrize(("fmt", "work"), [
-    ("sound", "[[0,220,100000]]"),
-    ("sound", "[[true,400,300]]"),
+    ("sound", "[]"),
+    ("sound", '{"kind":"effect","seconds":-1}'),
     ("svg", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3 3"><use href="file:///external"/></svg>'),
     ("svg", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3 3"><use id="loop" href="#loop"/></svg>'),
     ("svg", '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 2"/></svg>'),

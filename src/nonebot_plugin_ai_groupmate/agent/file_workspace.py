@@ -293,15 +293,31 @@ class FileWorkspace:
                 temporary.write_text(json.dumps(record), encoding="utf-8")
                 temporary.replace(index)
 
+    def _publication_record(self, file_id: str, message_id: str | None) -> tuple[dict, float]:
+        path = self._publication_path(file_id, message_id)
+        stat = path.stat()
+        if stat.st_size > 1024:
+            raise ValueError("invalid publication")
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(record, dict) or record.get("file_id") != file_id
+                or not isinstance(record.get("message_id"), str)
+                or (message_id is not None and record.get("message_id") != message_id)
+                or not isinstance(record.get("directory"), str) or not _SCOPE_ID.fullmatch(record["directory"])):
+            raise ValueError("invalid publication")
+        return record, stat.st_mtime
+
+    def publication_info(self, file_id: str) -> tuple[str, float] | None:
+        """Inspect the latest acknowledgement without treating a listing as file use."""
+        try:
+            record, sent_at = self._publication_record(file_id, None)
+            return record["message_id"], sent_at
+        except (OSError, ValueError, TypeError):
+            return None
+
     def read_published_image(self, file_id: str, message_id: str | None = None) -> bytes:
         """Read only an artifact published under this exact conversation/message."""
         try:
-            path = self._publication_path(file_id, message_id)
-            if path.stat().st_size > 1024:
-                raise ValueError("invalid publication")
-            record = json.loads(path.read_text(encoding="utf-8"))
-            if record.get("file_id") != file_id or (message_id is not None and record.get("message_id") != message_id) or not isinstance(record.get("directory"), str) or not _SCOPE_ID.fullmatch(record["directory"]):
-                raise ValueError("invalid publication")
+            record, _ = self._publication_record(file_id, message_id)
             self.adopt_legacy()
             published = copy(self)
             published.directory = self.root / record["directory"]

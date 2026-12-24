@@ -17,8 +17,9 @@ from sqlalchemy.orm import load_only
 from nonebot_plugin_orm import get_session
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from . import sound
 from ..model import Initiative, InitiativePost
-from .hobby_media import Display, score, validate_exhibit
+from .hobby_media import Display, validate_exhibit
 from .file_content import create_document
 from .task_privacy import TaskAudience
 from ..runtime_config import get_runtime_config
@@ -44,7 +45,6 @@ SHOW_GUIDE = (
     "不要沿用上次的授权。"
     "形式由内容决定。work_format 可用 txt/md/json/csv/tsv；svg 用带命名空间和 viewBox 的静态图形，直接设图形属性；"
     "html 可用离线正文、details/summary、选项等原生交互，不用脚本和外链；"
-    "sound 用 JSON 音符数组 [[起始毫秒,频率Hz,持续毫秒],...]，可叠音，至多128音，最长20秒。"
     "把已经能体验的内容写进 work。未实际运行、看过或听过就别声称试过。"
 )
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
@@ -270,7 +270,9 @@ def revise(previous: dict | None, change: HobbyInput, now: datetime, *, planning
         fmt = change.work_format or (editions[-1]["format"] if editions else "txt")
         try:
             if fmt == "sound":
-                score(change.work)
+                if not sound.available():
+                    return None
+                sound.Brief.model_validate_json(change.work)
             else:
                 create_document(f"work.{fmt}", change.work)
         except (ValueError, RecursionError):
@@ -288,7 +290,7 @@ def revise(previous: dict | None, change: HobbyInput, now: datetime, *, planning
         project["plans_only"] = project.get("plans_only", 0) + 1
     project.pop("excerpt", None)
     if change.excerpt:
-        if change.invite or not editions or not change.excerpt.strip() or change.excerpt not in editions[-1]["body"]:
+        if change.invite or not editions or editions[-1]["format"] == "sound" or not change.excerpt.strip() or change.excerpt not in editions[-1]["body"]:
             return None
         project["excerpt"] = change.excerpt
     if change.work or change.rest:

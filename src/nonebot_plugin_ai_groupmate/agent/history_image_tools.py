@@ -12,6 +12,7 @@ from .file_workspace import FileWorkspace
 from .history_format import _image_bytes_to_data_uri, load_replied_message_histories
 from .image_resources import ImageResources, ImageResourceError, is_image_history
 from ..message_rollout import message_pilot_enabled
+from .drawing_references import Artwork, find_artwork
 from .structured_image_resources import read_scoped_message_images
 
 MAX_HISTORY_IMAGE_BYTES = 10 * 1024 * 1024
@@ -20,10 +21,11 @@ MAX_HISTORY_IMAGE_BYTES = 10 * 1024 * 1024
 def create_history_image_tool(
     db_session, session_id: str, request_id: str | None, *, pic_dir: Path,
     workspace: FileWorkspace, config, platform: str, is_private: bool,
+    artworks: tuple[Artwork, ...] = (),
 ):
     @tool("view_history_image")
     async def view_history_image(message_id: str = "", history_row_id: int | None = None, image_index: int | None = None):
-        """查看当前会话的一条历史图片。message_id 用近期消息引用中的真实消息 ID；旧记录可用历史查询返回的数据库 msg_id 作 history_row_id。多图可用从 1 开始的 image_index。只在需要看具体图片时调用。"""
+        """查看当前会话的一条历史图片。message_id 用近期消息 ID 或本轮作品编号；旧记录可用历史查询的 msg_id 作 history_row_id。多图可用从 1 开始的 image_index。"""
         if request_id is not None and not await is_request_active(session_id, request_id):
             return tool_skipped("request_expired", "这轮请求已结束或取消，没有继续图片读取。")
         if bool(message_id.strip()) == (history_row_id is not None) or (image_index is not None and image_index < 1):
@@ -40,7 +42,13 @@ def create_history_image_tool(
                 rows = [ChatHistorySchema.model_validate(row)]
             else:
                 target = message_id.strip()
-                if message_pilot_enabled(config, session_id, is_private=is_private):
+                if work := find_artwork(artworks, target):
+                    if image_index not in (None, 1):
+                        return tool_failure("image_not_found", "该作品只有一张图。")
+                    images = [await asyncio.to_thread(resources.read_file_reference, work.file_id, max_bytes=MAX_HISTORY_IMAGE_BYTES)]
+                elif target == "previous" or target.startswith("art_"):
+                    return tool_failure("image_not_found", "未定位到唯一作品，请从近期作品中选择具体编号。")
+                elif message_pilot_enabled(config, session_id, is_private=is_private):
                     images = await read_scoped_message_images(
                         db_session, resources, session_id=session_id, platform=platform, is_private=is_private,
                         message_id=target, max_bytes=MAX_HISTORY_IMAGE_BYTES, max_images=3, image_index=image_index,

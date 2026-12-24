@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import io
 import re
 import html
-import json
 import math
-import wave
 import asyncio
 import tempfile
 from typing import Literal
@@ -19,6 +16,7 @@ from sqlalchemy import select
 from nonebot_plugin_orm import get_session
 from nonebot_plugin_alconna import UniMessage
 
+from . import sound
 from ..model import Initiative, ChatHistory
 from .delivery import OutboundIdentity, send_and_finalize
 from .file_content import create_document
@@ -37,38 +35,6 @@ class Display:
     name: str
     mime: str
     data: bytes
-
-
-def score(body: str) -> list[list[int]]:
-    notes = json.loads(body)
-    if not isinstance(notes, list) or not 1 <= len(notes) <= 128:
-        raise ValueError("invalid note count")
-    for note in notes:
-        if not isinstance(note, list) or len(note) != 3 or not all(type(x) is int for x in note):
-            raise ValueError("invalid note")
-        start, hz, duration = note
-        if not (start >= 0 and 40 <= hz <= 4000 and 20 <= duration <= 5000 and start + duration <= 20_000):
-            raise ValueError("out of range")
-    return notes
-
-
-def _sound(body: str) -> bytes:
-    import numpy as np
-
-    notes = score(body)
-    rate = 24000
-    ms = rate // 1000
-    samples = np.zeros(ms * max(t + length for t, _, length in notes), dtype=float)
-    for t, hz, length in notes:
-        indices = np.arange(length * ms)
-        ramp = np.minimum(np.minimum(indices, indices[::-1]) / (5 * ms), 1)
-        samples[t * ms:(t + length) * ms] += np.sin(indices * (2 * math.pi * hz / rate)) * ramp
-    samples *= 8000 / max(1.0, float(np.max(np.abs(samples))))
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as stream:
-        stream.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-        stream.writeframes(samples.astype("<i2").tobytes())
-    return buf.getvalue()
 
 
 def _page(body: str) -> bytes:
@@ -168,7 +134,7 @@ def validate_exhibit(edition: dict) -> None:
     elif fmt == "html":
         _page(body)
     elif fmt == "sound":
-        score(body)
+        sound.Brief.model_validate_json(body)
 
 
 def render(title: str, edition: dict) -> Display:
@@ -176,8 +142,6 @@ def render(title: str, edition: dict) -> Display:
 
     stem = clean_filename(title)[:40] + f" v{edition['number']}"
     body, fmt = edition["body"], edition["format"]
-    if fmt == "sound":
-        return Display("voice", stem + ".wav", "audio/wav", _sound(body))
     if fmt == "svg":
         import resvg_py
 
@@ -197,6 +161,7 @@ async def prepare_display(key: tuple[str, str], title: str, revision: str) -> Di
     config = get_runtime_config()
     if not config.agent_file_tools_enabled:
         return None
+    from_public = not title
     if title:
         async with get_session() as db:
             project = await db.scalar(select(Initiative.project).where(
@@ -216,6 +181,12 @@ async def prepare_display(key: tuple[str, str], title: str, revision: str) -> Di
     if await TaskAudience(*key, False).check(title + "\n" + edition["body"], key[1], False):
         return None
     try:
+        if edition["format"] == "sound":
+            audio = await sound.project_audio(key[0], "" if from_public else key[1], edition)
+            if not audio:
+                return None
+            name = clean_filename(title)[:40] + f" v{edition['number']}.wav"
+            return Display("voice", name, "audio/wav", audio)
         display = await asyncio.to_thread(render, title, edition)
         if display.kind == "image":
             from .drawing_safety import review_result, session_reviewer

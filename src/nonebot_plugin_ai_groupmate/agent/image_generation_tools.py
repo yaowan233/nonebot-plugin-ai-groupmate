@@ -3,6 +3,7 @@
 import json
 import asyncio
 import hashlib
+from uuid import uuid4
 from typing import Any
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from .history_format import is_image_history, fallback_qq_avatar_url, published_
 from .image_resources import ImageResources, ImageResourceError
 from ..message_rollout import message_pilot_enabled
 from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError, request_image, prepare_markup, prepare_reference, resolve_image_credentials
+from .drawing_references import Artwork, ImageInput, select_images, bind_deliveries, recent_artworks, reference_failure
 from .structured_image_resources import read_scoped_message_images
 
 _DRAWING_GUIDE = drawing_safety.GUIDE + """
@@ -33,9 +35,10 @@ _DRAWING_GUIDE = drawing_safety.GUIDE + """
 - 用户指定画风、要求同系列或描述详细时按要求画。要求提示词原样传入或不润色时，保留原文并省略 purpose。要求 GPT 原生画风时不另加风格词。
 - 只有新作或换画风需要你选画法时，先读 load_agent_skill(skill_name="imagegen")。结合氛围选一种媒介和一两处视觉细节，独立作品尽量有变化。图解、标志、排版或局部修改直接按用途处理。
 - 单张多格与多张独立成图区分开，只有明确要多张才分别生成，每轮最多 3 次。同系列保持特征一致，连续改图用上次成品，失败不自动重画。
-- 参考图按实际输入顺序逐张说明用途，分清修改底图、人物外形、姿势和画风。局部修改写清改什么、保留什么。当前图或引用图用 current/replied，历史图用真实消息 ID，已有文件用 file_id，群成员头像用 reference_user_ids（未知 ID 先查询）。
+- 按本轮意图分清底图和素材。要保留并修改的画面只填 base_image。续改上一张用 previous，指定旧版用作品编号。引用图可能只是外形或画风素材，也可能本身就是底图。不要把新上传的素材当作底图，也不要给独立新作带上旧图。
+- 当前消息中的图片用 current，引用图用 replied。纯文字指令没有 current 图片。历史图用完整消息 ID（保留负号）。先核对近期作品，不确定用 view_history_image 看图。按实际顺序说明每张素材用途、修改范围和保留项。
 - 静态创作中，用户要求找参考图，或需要还原拿不准的角色服装、物品外形且手头缺图时，加载 web_image_tools 搜图并预览。选好后加载 file_tools，用 fetch_url(url=候选图片直链, read_preview=false) 下载原图，把返回的 file_id 放进 reference_file_ids。
-  只需参考时直接交付成品。用户指定必须用的图拿不到时，说明情况并请对方补图。普通原创无需搜图。
+  查找失败时先核对工具返回的候选、绘图记录和文件列表。仅在确认尚未提交时纠正引用；多个可能版本先问选哪张，确认原图已不可用才请对方补图。普通原创无需搜图。
 """
 IMAGE_GENERATION_PROMPT = _DRAWING_GUIDE + "生成后用 send_file(as_image=true) 交付，配文放 text。若要图文穿插且有 send_ordered_message，则用 file:<file_id> 组合发送，不另发。\n"
 BACKGROUND_IMAGE_PROMPT = _DRAWING_GUIDE + "普通任务完成后自动发图。仅在有 send_ordered_message 且需要图文穿插时传 defer_delivery=true，再用 drawing:<job_id> 组合发送。\n"
@@ -55,14 +58,46 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                                  pic_dir: Path, current_message_id: str | None, replied_message_id: str | None,
                                  current_user_id: str | None = None, group_members: list[Any] | None = None, interface: QryItrface | None = None,
                                  background: bool = False, bot_id: str = "", bot_name: str = "bot", platform: str = "", is_private: bool = False,
-                                 request_text: str = "", reviewer: drawing_safety.ReviewModel | None = None):
+                                 request_text: str = "", reviewer: drawing_safety.ReviewModel | None = None,
+                                 artworks: tuple[Artwork, ...] | None = None):
     config = config.model_copy(deep=True)
     results: dict[str, str] = {}
+    sync_turn_id = uuid4().hex
     attempted: set[str] = set()
     review_failure: str | None = None
 
     async def active() -> bool:
         return request_id is None or await is_request_active(session_id, request_id)
+
+    async def read_source(resources: ImageResources, source: ImageInput, remaining: int) -> list[bytes]:
+        if source.kind == "file":
+            try:
+                return [await asyncio.to_thread(resources.read_file_reference, source.key, max_bytes=MAX_IMAGE_BYTES)]
+            except ImageResourceError as error:
+                if error.code == "not_found":
+                    raise FileTaskError("file_not_found", "文件不存在、已过期或不属于当前会话。") from None
+                raise
+        if message_pilot_enabled(config, session_id, is_private=is_private):
+            structured = await read_scoped_message_images(
+                db_session, resources, session_id=session_id, platform=platform, is_private=is_private,
+                message_id=source.key, max_bytes=MAX_IMAGE_BYTES, max_images=remaining, image_index=source.image_index,
+            )
+            if structured is not None:
+                return structured
+        rows = await load_replied_message_histories(db_session, session_id, source.key)
+        images = [row for row in rows if is_image_history(row)]
+        if source.image_index is not None:
+            images = images[source.image_index - 1:source.image_index]
+        if len(images) > remaining:
+            raise ImageResourceError("too_many")
+        data = []
+        for row in images:
+            media = await db_session.get(MediaStorage, row.media_id) if row.media_id is not None else None
+            if published_image_file_id(row) is None and (media is None or not media.file_path):
+                raise ImageResourceError("not_found")
+            data.append(await asyncio.to_thread(resources.read_history, row, max_bytes=MAX_IMAGE_BYTES,
+                                               allow_owned_legacy=True, media_path=media.file_path if media else None))
+        return data
 
     @tool("generate_image")
     async def generate_image(prompt: str, reference_message_ids: list[str] | None = None, reference_file_ids: list[str] | None = None,
@@ -70,16 +105,18 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                              defer_delivery: bool = False, reference_image_index: int | None = None,
                              complexity: str | None = None, output_format: str = "png",
                              frame_count: int | None = None, frame_duration_ms: int | None = None,
-                             markup_file_id: str | None = None, size_explicit: bool = False, purpose: ImagePurpose | None = None) -> str:
+                             markup_file_id: str | None = None, size_explicit: bool = False, purpose: ImagePurpose | None = None,
+                             base_image: str | None = None, base_image_index: int | None = None) -> str:
         """用 GPT 创作或修改一张图片。prompt 是独立完整的画面描述，只写绘图需要的信息。
 
         做头像、贴纸、手机或桌面壁纸、海报、图解、分格漫画、标志、商品图时，按成品用途传 purpose，补充构图建议。别按画内道具或文案选用途。普通创作、完整提示词或不润色时省略。
         局部改图 local_edit、迁移画风 style_transfer、合成 composite 必须传参考图。多图按实际顺序在 prompt 里编号，合计最多 4 张。
-        依次是 reference_file_ids（生成或下载的 file_id）、reference_message_ids（本会话消息 ID 或 current/replied）、reference_user_ids（已知群成员头像，current 指本人，未知 ID 先查 list_members）。
-        只用某条消息中的一张图时传单个 reference_message_ids 和从 1 开始的 reference_image_index。
+        base_image 为第1张底图，支持 previous（该用户上次成品）、作品编号、current、replied、完整消息 ID 或 file:文件编号。多图消息用 base_image_index 选一张。
+        后续素材依次是 reference_file_ids（文件编号）、reference_message_ids（作品编号、消息 ID 或 current/replied）、reference_user_ids（成员头像，current 指本人，未知 ID 先查 list_members）。
+        单个素材消息可用 reference_image_index 选图。所有序号从 1 开始。不要重复传入底图。
         size 可选方形 1024x1024、横向 1536x1024、竖向 1024x1536、auto。省略时按用途选择，改图默认 auto。其他比例不要承诺精确尺寸。
         """
-        nonlocal review_failure
+        nonlocal review_failure, artworks
         if not await active():
             return tool_skipped("request_expired", "这轮请求已结束或取消，没有继续绘图。")
         if review_failure:
@@ -89,15 +126,34 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
         if defer_delivery and not background:
             return tool_failure("deferred_unavailable", "组合绘图需要启用后台绘图。")
         prompt = prompt.strip()
-        # Resolve aliases before fingerprinting so the same reference cannot
-        # be generated twice merely by switching between "current" and its ID.
-        message_aliases = {"current": current_message_id, "replied": replied_message_id}
-        message_ids = list(dict.fromkeys(message_aliases.get(value) or value for value in (reference_message_ids or [])))
-        file_ids = list(dict.fromkeys(reference_file_ids or []))
+        # Freeze the same selection for the whole turn, including a corrected call.
+        if artworks is None and (base_image or reference_message_ids):
+            artworks = await recent_artworks(db_session, workspace, platform, background=background)
+        works = artworks or ()
+        trace = trace_id(session_id, request_id)
+
+        async def failed(code: str, message: str, source: str = "selection", role: str = "input") -> str:
+            return await reference_failure(code, message, source=source, role=role, trace=trace,
+                                           workspace=workspace, works=works)
+
+        try:
+            sources = select_images(
+                works, current=current_message_id, replied=replied_message_id, base=base_image,
+                base_index=base_image_index, files=reference_file_ids or [], messages=reference_message_ids or [],
+                image_index=reference_image_index,
+            )
+            sources, corrected = await bind_deliveries(
+                db_session, sources, works, platform=platform, session_id=session_id, is_private=is_private,
+                current=current_message_id, replied=replied_message_id,
+            )
+        except ImageResourceError:
+            return await failed("reference_unavailable", "无法核对原始消息。")
+        except ImageGenerationError as error:
+            return await failed(error.code, str(error))
         avatar_ids = list(dict.fromkeys(str(current_user_id or "") if uid == "current" else uid.strip() for uid in (reference_user_ids or [])))
-        has_references = bool(message_ids or file_ids or avatar_ids)
+        has_references = bool(sources or avatar_ids)
         if purpose in {"local_edit", "style_transfer", "composite"} and not has_references:
-            return tool_failure("reference_not_found", "请提供本次编辑需要的实际参考图。")
+            return await failed("reference_not_found", "本次编辑缺少图片。")
         if output_format == "gif" and not size_explicit:
             size = "auto"
         elif size is None:
@@ -115,20 +171,18 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
             return tool_failure("invalid_image_arguments", "当前模型或参数不支持此绘图方式；动态 GIF 暂不支持参考图修改。")
         if not prompt or len(prompt) > 32000 or size not in {"1024x1024", "1536x1024", "1024x1536", "auto"}:
             return tool_failure("invalid_image_arguments", "请提供 1 到 32000 字描述以及支持的图片尺寸。")
-        if len(message_ids) + len(file_ids) + len(avatar_ids) > 4:
+        if len(sources) + len(avatar_ids) > 4:
             return tool_failure("too_many_references", "每次最多使用 4 张参考图。")
-        if reference_image_index is not None and (reference_image_index < 1 or len(message_ids) != 1):
-            return tool_failure("invalid_reference_index", "选择第几张图片时，需要指定一条消息和从 1 开始的序号。")
         enriched = compose_image_prompt(prompt, purpose, transparent=transparent_background, animated=output_format == "gif", markup=bool(markup_file_id))
+        if base_image and purpose:
+            enriched += "\n第1张是要修改的底图，保留未指定改动的部分。后续图片仅按要求提供参考素材。"
         if len(enriched) <= 32000:
             prompt = enriched
-        fingerprint_parts = [prompt, message_ids, file_ids, avatar_ids, size, transparent_background]
+        fingerprint_parts = [prompt, sources, avatar_ids, size, transparent_background]
         if options:
             fingerprint_parts.append(options)
         if defer_delivery:
             fingerprint_parts.append("deferred")
-        if reference_image_index is not None:
-            fingerprint_parts.extend(["image_index", reference_image_index])
         fingerprint = hashlib.sha256(json.dumps(fingerprint_parts, ensure_ascii=False).encode()).hexdigest()
         if fingerprint in results:
             return results[fingerprint]
@@ -139,47 +193,35 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
             _, provider_base = resolve_image_credentials(config)
             references = []
             resources = ImageResources(pic_dir, workspace)
-            for file_id in file_ids:
+            labels = []
+            for position, source in enumerate(sources):
+                label = source.label(works, current_message_id, replied_message_id)
+                role = "base" if not position and base_image else "reference"
                 try:
-                    data = await asyncio.to_thread(resources.read_file_reference, file_id, max_bytes=MAX_IMAGE_BYTES)
+                    images = await read_source(resources, source, 4 - len(references) - len(avatar_ids))
+                    if not images:
+                        raise ImageResourceError("not_found")
+                    if len(images) != 1 and role == "base":
+                        return await failed("invalid_reference_index", "底图消息有多张图片，请用 base_image_index 选一张。", label, role)
+                    if len(references) + len(images) + len(avatar_ids) > 4:
+                        raise ImageResourceError("too_many")
+                    for data in images:
+                        references.append(await asyncio.to_thread(prepare_reference, data))
+                        labels.append(label)
                 except ImageResourceError as error:
-                    if error.code == "not_found":
-                        raise FileTaskError("file_not_found", "文件不存在、已过期或不属于当前会话。") from None
-                    raise
-                references.append(await asyncio.to_thread(prepare_reference, data))
-            for supplied_id in message_ids:
-                message_id = message_aliases.get(supplied_id, supplied_id)
-                if message_pilot_enabled(config, session_id, is_private=is_private):
-                    structured = await read_scoped_message_images(
-                        db_session, resources, session_id=session_id, platform=platform, is_private=is_private,
-                        message_id=message_id, max_bytes=MAX_IMAGE_BYTES, max_images=4 - len(references),
-                        image_index=reference_image_index,
-                    )
-                    if structured is not None:
-                        if not structured:
-                            raise ImageGenerationError("reference_not_found", "指定消息没有可用图片；请发送或引用图片，不会替换成其他人的图。")
-                        for data in structured:
-                            references.append(await asyncio.to_thread(prepare_reference, data))
-                        continue
-                rows = await load_replied_message_histories(db_session, session_id, message_id)
-                images = [row for row in rows if is_image_history(row)]
-                if reference_image_index is not None:
-                    if reference_image_index > len(images):
-                        raise ImageGenerationError("reference_not_found", "指定序号的图片不存在。")
-                    images = [images[reference_image_index - 1]]
-                if len(references) + len(images) > 4:
-                    raise ImageGenerationError("too_many_references", "指定消息包含过多图片，每次最多使用 4 张参考图。")
-                if not images:
-                    raise ImageGenerationError("reference_not_found", "指定消息没有可用图片；请发送或引用图片，不会替换成其他人的图。")
-                for row in images:
-                    media = await db_session.get(MediaStorage, row.media_id) if row.media_id is not None else None
-                    if published_image_file_id(row) is None and (media is None or not media.file_path):
-                        raise ImageGenerationError("reference_not_found", "指定图片的原文件不可用，请重新发送。")
-                    data = await asyncio.to_thread(resources.read_history, row, max_bytes=MAX_IMAGE_BYTES,
-                                                   allow_owned_legacy=True, media_path=media.file_path if media else None)
-                    references.append(await asyncio.to_thread(prepare_reference, data))
-                if len(references) > 4:
-                    raise ImageGenerationError("too_many_references", "指定消息包含过多图片，每次最多使用 4 张参考图。")
+                    code, note = {
+                        "unavailable": ("reference_unavailable", "暂时无法确认参考图。"),
+                        "expired": ("reference_expired", "参考图已过期。"),
+                        "too_many": ("too_many_references", "图片合计超过 4 张，请缩小范围。"),
+                        "too_large": ("invalid_reference", "参考图过大。"),
+                    }.get(error.code, ("reference_not_found", "指定输入没有可用图片。"))
+                    return await failed(code, note, label, role)
+                except (ImageGenerationError, FileTaskError) as error:
+                    return await failed(error.code, str(error), label, role)
+            if labels or avatar_ids:
+                logger.info(f"[DrawingReference] trace={trace} stage=resolved count={len(labels) + len(avatar_ids)} "
+                            f"base={labels[0] if base_image else 'unset'} sources={','.join(labels)} "
+                            f"avatars={len(avatar_ids)} sign_corrected={corrected}")
             # No transaction/pooled connection is held while waiting for a GPU.
             await db_session.commit()
             # Waiting for the image queue/provider must not monopolize a chat
@@ -266,22 +308,15 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                         timeout=config.image_generation_timeout_seconds,
                     )
                 await drawing_safety.review_result(config, generated, primary=primary)
-            artifact = await asyncio.to_thread(workspace.save, generated.data, f"gpt-image.{generated.output_format}", content_type=f"image/{generated.output_format}")
+            artifact = await asyncio.to_thread(workspace.save, generated.data, f"gpt-image.{generated.output_format}",
+                                               content_type=f"image/{generated.output_format}",
+                                               source_key=f"drawing-sync:{platform}:{sync_turn_id}:{uuid4().hex}")
             result = tool_success("image_generated", "图已经生成并保存，还没发出去；用 send_file(as_image=true) 发给对方，不用重新生成。", data={**artifact.public(), "model": config.image_generation_model, "usage": generated.usage})
             results[fingerprint] = result
             return result
         except drawing_safety.DrawingReviewError as error:
             review_failure = tool_failure(error.code, f"{error} 请勿自动重试或换工具绕过。")
             return review_failure
-        except ImageResourceError as error:
-            if error.code == "unavailable":
-                return tool_failure("reference_unavailable", "暂时无法确认参考图，请稍后再试。")
-            if error.code == "expired":
-                return tool_failure("reference_expired", "参考图已过期，请重新发送。")
-            if error.code == "too_many":
-                return tool_failure("too_many_references", "指定消息包含过多图片，每次最多使用 4 张参考图。")
-            return tool_failure("invalid_reference" if error.code == "too_large" else "reference_not_found",
-                                "参考图过大。" if error.code == "too_large" else "参考图不存在、已过期或不可访问，请重新发送。")
         except (ImageGenerationError, FileTaskError) as error:
             return tool_failure(error.code, str(error))
         except TimeoutError:
