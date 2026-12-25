@@ -1543,6 +1543,7 @@ async def test_a_query_cannot_join_independent_room_clues_or_publish_a_private_s
 @pytest.mark.parametrize(("outcome", "expected"), [
     ("continued", "有人接着聊"), ("unwelcome", "这次不受欢迎"), ("stopped", "被明确叫停"), ("unknown", ""),
     ("tried", "实际尝试作品并反馈结果"), ("play", "顺着原话接梗或共同创作"), ("invalidated", ""),
+    ("request_next", "主动想要新版或续作"),
 ])
 async def test_public_choice_only_hears_verified_feedback_for_its_own_edition(explorer, room, notebook, monkeypatch, outcome, expected):
     from nonebot_plugin_ai_groupmate.agent import public_discovery as public
@@ -1796,6 +1797,18 @@ async def make_group_exhibit(explorer, room, monkeypatch, fmt, work, *, entry=""
             patch.setattr(initiative, "utcnow", lambda: now - timedelta(hours=age))
             explorer.decisions.append(("finish", {"initiative": {"kind": "view", **item}}))
             await discover(key[1])
+    if fmt == "sound":
+        from nonebot_plugin_ai_groupmate.agent import discovery
+
+        later = now + timedelta(minutes=3)
+        wake, = [w for w in await initiative.due_wakes(["bot"], later) if w.key == key]
+        assert wake.reason == "appraise"
+        explorer.decisions.append(("finish", {"impulse": {"show": "想让人也试试我的回声"}}))
+        with monkeypatch.context() as patch:
+            patch.setattr(discovery, "utcnow", lambda: later)
+            await discovery.discover_interests(*key, platform="OneBot V11", request_id=None, wake=wake)
+        monkeypatch.setattr(discovery, "utcnow", lambda: later)
+        monkeypatch.setattr(room.plugin, "utcnow", lambda: later)
     for _ in range(3):
         room.schedule.note(key, object())
     room.clock[0] += 125
@@ -1829,8 +1842,22 @@ async def test_exhibit_keeps_a_way_in_and_rewrites_a_long_caption_before_claimin
     assert event.medium == "file"
 
 
+def mock_sound_reader(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from nonebot_plugin_ai_groupmate.agent import work_review
+
+    wav = MagicMock()
+    wav.getnchannels.return_value, wav.getframerate.return_value = 1, 8000
+    wav.getsampwidth.return_value, wav.getnframes.return_value = 2, 16000
+    wav.readframes.return_value = bytes.fromhex("8801") * 16000
+    monkeypatch.setattr(work_review.wave, "open", MagicMock(return_value=MagicMock(__enter__=lambda _: wav)))
+
+
 def mock_sound(monkeypatch):
     from nonebot_plugin_ai_groupmate.agent import sound
+
+    mock_sound_reader(monkeypatch)
 
     submitted = set()
 

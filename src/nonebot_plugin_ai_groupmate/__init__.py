@@ -46,6 +46,7 @@ from nonebot_plugin_alconna.uniseg import Audio, Video, UniMsg, Reference
 
 from . import message_index as _message_index  # noqa: F401 - registers ORM listeners
 from .agent import (
+    rounds,
     _parse_msg_meta,
     _detect_repeat_chain,
     check_if_should_reply,
@@ -131,7 +132,7 @@ from .image_preparation import (
 )
 from .agent.agent_events import poll_agent_events
 from .agent.chatgpt_plan import background_plan, simulation_plan
-from .agent.turn_context import TurnHistoryResolver, bind_turn_history, build_turn_context, is_one_to_one_exchange
+from .agent.turn_context import GATE_HISTORY_LIMIT, TurnHistoryResolver, gate_window, bind_turn_history, build_turn_context, is_one_to_one_exchange
 from .brain.observations import record_message, configured_space, poll_observations, prune_observations, record_interaction
 from .group_model_config import (
     LOCAL_ENCRYPTION_KEY_FILENAME,
@@ -146,6 +147,7 @@ from .group_model_config import (
 )
 from .structured_message import adapter_name, image_source_id, normalize_parts, record_inbound_safely, bind_image_resource_safely
 from .agent.file_workspace import FileWorkspace, clean_filename
+from .agent.history_format import load_replied_message_histories
 from .relation_maintenance import count_negative_relations, reset_negative_relations
 from .agent.chat_file_inbox import cleanup_chat_file_inbox, register_chat_file_markers, register_chat_file_resources
 from .agent.explicit_memory import cleanup_explicit_memories
@@ -705,7 +707,10 @@ async def _submit_reply_input(group_id: str, request: ReplyRequest, message_id: 
         from .durable_group_queue import stage
 
         await _init_durable_queue()
-        request, admitted = await stage(replace(request, is_tome=request.is_tome or bool(previous)), text)
+        # Merging two unaddressed fragments must not promote them to an explicit call.
+        request, admitted = await stage(replace(request,
+            is_tome=request.is_tome or bool(previous and previous.request.is_tome),
+            is_continuous=request.is_continuous or bool(previous and previous.request.is_continuous)), text)
         if not admitted:
             return
 
@@ -783,16 +788,19 @@ def _continuous_key(session_id: str, user_id: str, bot_id: str) -> tuple[str, st
     return (session_id, user_id, "__balanced_pool__" if _shared_balancer_enabled() else bot_id)
 
 
+def _thread_minutes() -> float:
+    return plugin_config.conversation_thread_minutes if plugin_config.continuous_conversation_minutes > 0 else 0
+
+
 def _is_continuous_conversation(session_id: str, user_id: str, bot_id: str) -> bool:
     key = _continuous_key(session_id, user_id, bot_id)
     expires_at = _continuous_conversation_until.get(key)
-    if not expires_at:
-        return False
-    if datetime.datetime.now() > expires_at:
-        _continuous_conversation_until.pop(key, None)
-        _explicit_conversation_until.pop(key, None)
-        return False
-    return True
+    if plugin_config.continuous_conversation_minutes > 0 and expires_at and datetime.datetime.now() <= expires_at:
+        return True
+    _continuous_conversation_until.pop(key, None)
+    _explicit_conversation_until.pop(key, None)
+    return bool(rounds.exchanges(key, _thread_minutes())
+                or rounds.note_ids((bot_id, str(session_id), str(user_id)), _thread_minutes()))
 
 
 def _refresh_continuous_conversation(session_id: str, user_id: str, bot_id: str) -> None:
@@ -1028,6 +1036,32 @@ def _get_dedup_lock(session_id: str) -> asyncio.Lock:
     return _dedup_locks[session_id]
 
 
+def _group_signal(event: Event, msg: UniMsg, bot_id: str, reply_id: str | None,
+                  to_me: bool) -> Literal["mention", "quote"] | None:
+    # OneBot strips mentions and sometimes the whole reply before the matcher.
+    # The automatic @ attached to a quote is part of the quote, never a second cue.
+    if msg.extract_plain_text().strip():
+        return None
+    quoted_sender = getattr(getattr(getattr(event, "reply", None), "sender", None), "user_id", None)
+    found = False
+    for segment in getattr(event, "original_message", None) or msg:
+        data = getattr(segment, "data", {}) or {}
+        if segment.type == "text" and not str(data.get("text", getattr(segment, "text", ""))).strip():
+            continue
+        if reply_id and segment.type == "reply":
+            continue
+        if segment.type != "at":
+            return None
+        target = str(data.get("qq") or data.get("target") or data.get("user_id") or getattr(segment, "target", ""))
+        if target == bot_id:
+            found = True
+        elif not (reply_id and quoted_sender and target == str(quoted_sender)):
+            return None
+    if reply_id:
+        return "quote" if to_me or found else None
+    return "mention" if found and not getattr(event, "reply", None) else None
+
+
 def _select_addressed_bot_id(
     event: Any,
     connected_bot_ids: set[str],
@@ -1201,6 +1235,36 @@ def _is_file_upload_notice(bot: Bot, event: Event) -> bool:
         and is_onebot_context(bot, event)
         and getattr(event, "notice_type", None) in {"group_upload", "offline_file", "friend_upload"}
     )
+
+
+def _is_group_poke(bot: Bot, event: Event) -> bool:
+    return (adapter_name(bot) == "OneBot V11" and getattr(event, "notice_type", None) == "notify"
+            and getattr(event, "sub_type", None) == "poke" and bool(getattr(event, "group_id", None))
+            and str(getattr(event, "self_id", "")) == str(bot.self_id) == str(getattr(event, "target_id", "")))
+
+
+group_poke = on_notice(rule=_is_group_poke, priority=1, block=False)
+
+
+@group_poke.handle()
+async def handle_group_poke(bot: Bot, event: Event, session: Uninfo, interface: QryItrface) -> None:
+    """A group poke has no message ID. Only queue it for a participant we agreed to wait for."""
+    if not _is_group_poke(bot, event) or session.scene.type != SceneType.GROUP:
+        return
+    bot_id, group, actor = str(bot.self_id), str(session.scene.id), str(session.user.id)
+    if (str(session.self_id) != bot_id or group != str(getattr(event, "group_id", ""))
+            or not actor or actor != str(getattr(event, "user_id", ""))
+            or actor in {bot_id, *map(str, get_bots()), *plugin_config.initiative_bot_ids}):
+        return
+    key = (bot_id, group, actor)
+    waiting = rounds.lookup(key)
+    if not waiting or not waiting.accepts("poke") or not rounds.new_poke(key, getattr(event, "time", None)):
+        return
+    await _queue_group_reply_request(group, ReplyRequest(
+        request_id=f"{group}:poke:{time.monotonic_ns()}", session=session, interface=interface, bot=bot,
+        event=None, bot_name=plugin_config.bot_name, user_id=actor, user_name=session.user.name,
+        is_tome=True, is_continuous=False, reply_to_id=None, cues=("poke",), cue_revision=waiting.revision,
+    ))
 
 
 def _friend_event(bot: Bot, event: Event) -> bool:
@@ -1428,6 +1492,15 @@ async def handle_message(
     if not reply_id:
         reply_id = _extract_reply_message_id_from_event(event)
 
+    signal = None
+    if (session.scene.type == SceneType.GROUP and not sender_is_connected_bot
+            and str(session.user.id) not in plugin_config.initiative_bot_ids
+            and not (imgs or audios or videos or files or shared_cards or forward_references)):
+        signal = _group_signal(event, msg, str(bot.self_id), reply_id, to_me)
+    if signal:
+        to_me = has_at_mention = is_text = True
+        body = "[单独@机器人]" if signal == "mention" else "[仅引用消息]"
+
     # 第2行（可选）：回复元数据，格式 "回复id: {id}"
     if reply_id:
         content += f"回复id: {reply_id}\n"
@@ -1550,7 +1623,7 @@ async def handle_message(
     explicit_to_me = to_me
     is_group = session.scene.type == SceneType.GROUP
     bot_id = str(bot.self_id)
-    if (is_group and is_text and is_new_text_message and not sender_is_connected_bot and not command_like
+    if (is_group and is_text and is_new_text_message and not sender_is_connected_bot and not command_like and not signal
             and (bool(stripped_plain_text) or "[表情]" not in body)
             and plugin_config.group_jargon_learning_enabled
             and (plugin_config.chat_api_key or plugin_config.llm_api_key or plugin_config.qwen_token
@@ -1566,6 +1639,8 @@ async def handle_message(
     group_followup = is_group and time.monotonic() - participation.state((bot_id, session.scene.id)).last_sent < 300
     disengaged = is_group and (explicit_to_me or ((active_followup or group_followup) and not has_at_mention and not reply_id)) and _is_explicit_disengagement(stripped_plain_text, plugin_config.bot_name)
     if disengaged:
+        rounds.cancel((bot_id, str(session.scene.id), str(session.user.id)))
+        rounds.forget(_continuous_key(session.scene.id, session.user.id, bot_id))
         _input_batcher.discard_speaker((bot_id, session.scene.id, session.user.id))
         from .durable_group_queue import cancel_staged
 
@@ -1644,13 +1719,13 @@ async def handle_message(
                 await observation_session.commit()
         except Exception:
             logger.exception("记录跨群观察消息失败，请确认已执行 nb orm upgrade")
-    if explicit_to_me and not disengaged:
+    if explicit_to_me and not disengaged and not signal:
         _refresh_continuous_conversation(session.scene.id, session.user.id, bot_id)
         if _is_explicit_conversation_request(stripped_plain_text):
             key = _continuous_key(session.scene.id, session.user.id, bot_id)
             if key in _continuous_conversation_until:
                 _explicit_conversation_until[key] = _continuous_conversation_until[key]
-    if not plain_text and not imgs and not forward_references and not audios and not videos and not files:
+    if not plain_text and not signal and not imgs and not forward_references and not audios and not videos and not files:
         should_reply = False
     if files and not stripped_plain_text and not shared_cards and not imgs and not forward_references and not audios and not videos:
         # Receiving a file is not a request to analyze it or download it.
@@ -1723,6 +1798,7 @@ async def handle_message(
                      and _input_batch_key(bot_id, session.scene.id, user_id, reply_id) in _input_batcher.pending)
     if should_reply or track_observation or pending_input:
         group_id = session.scene.id
+        waiting = rounds.lookup((bot_id, str(group_id), str(user_id))) if signal else None
         request = ReplyRequest(
             request_id=f"{group_id}:{datetime.datetime.now().timestamp()}:{random.random()}",
             session=session,
@@ -1746,6 +1822,8 @@ async def handle_message(
             mentioned_user_ids=(mentioned_user_ids(normalized_parts) if normalized_parts is not None
                                 else event_mentioned_user_ids(event)),
             normalized_parts=normalized_parts,
+            cues=(signal,) if signal else (),
+            cue_revision=waiting.revision if signal and waiting and waiting.accepts(signal, reply_id) else None,
         )
         if track_observation:
             _observation_schedule.note((bot_id, group_id), request, addressed=explicit_to_me, disengaged=disengaged)
@@ -2096,6 +2174,193 @@ async def handle_reply_logic(
     ))
 
 
+async def _send_prepared_turn(request: ReplyRequest, turn: rounds.Turn) -> None:
+    old = turn.previous
+    if not old or not await rounds.allowed(turn.key, old.prepared):
+        return
+    pending = rounds.claim(turn)
+    if pending is None:
+        return
+    bot_id, group, actor = turn.key
+    pilot = message_pilot_enabled(plugin_config, group, is_private=False)
+    confirmed: list[str] = []
+    result = {}
+    try:
+        async with get_session() as db:
+            tool = create_reply_tool(
+                db, group, request.request_id, interface=request.interface,
+                send_target=Target(id=group, private=False, self_id=bot_id),
+                bot_name=request.bot_name, parse_msg_meta=_parse_msg_meta, group_members=[],
+                recovery_enabled=pilot, on_confirmed_text=confirmed.append,
+                cross_group_spaces=plugin_config.cross_group_spaces,
+                outbound_identity=(OutboundIdentity(adapter_name(request.bot), "group", bot_id,
+                                                    request.bot_name, request.request_id) if pilot else None),
+            )
+            result = json.loads(await tool.ainvoke({"content": old.prepared, "next_step": "end"}))
+            await db.commit()
+    finally:
+        rounds.resolve(turn.key, pending, old, confirmed=bool(confirmed),
+                       not_attempted=result.get("delivery_state") == "not_attempted")
+    if confirmed:
+        _refresh_continuous_conversation(group, actor, bot_id)
+
+
+async def _bind_turn_notes(
+    request: ReplyRequest, turn: rounds.Turn, history: list[ChatHistorySchema],
+    current: ChatHistorySchema, resolver: TurnHistoryResolver,
+) -> rounds.Turn:
+    """Track original records only, so a recalled message cannot reappear from a copy."""
+    minutes = _thread_minutes()
+    if minutes <= 0:
+        return turn
+    batch_ids = {mid for mid, _ in request.input_batch}
+    inputs = () if turn.signal_only else tuple(
+        row.msg_id for row in history
+        if row.user_id == request.user_id and row.content_type == "text"
+        and (row.msg_id == current.msg_id or batch_ids & resolver.ids(row))
+    )
+    pending = tuple(mid for mid in rounds.note_ids(turn.key, minutes) if mid < current.msg_id)
+    if pending:
+        async with get_session() as db:
+            notes = (await db.scalars(Select(ChatHistory).where(
+                ChatHistory.msg_id.in_(pending), ChatHistory.session_id == request.session.scene.id,
+                ChatHistory.user_id == request.user_id, ChatHistory.content_type == "text",
+            ).order_by(ChatHistory.msg_id))).all()
+            for row in notes:
+                mid, _, text = _parse_msg_meta(row.content)
+                turn.notes.append({"message_id": mid, "text": text[:300]})
+    return replace(turn, input_ids=inputs, addressed=request.is_tome, pending_ids=pending)
+
+
+def _finish_group_turn(
+    request: ReplyRequest, turn: rounds.Turn | None, delivered: bool, gate_row: int | None,
+    participation_key: tuple[str, str], scope: rounds.Key,
+) -> None:
+    if gate_row is not None and delivered:
+        status = "fulfilled" if turn and turn.signal_only else "answered"
+        gate_window(participation_key).record(gate_row, status)
+    if not turn:
+        return
+    latest = rounds.lookup(turn.key)
+    prepared = latest and latest is not turn.previous and latest.prepared
+    if prepared and not delivered and gate_row is not None:
+        gate_window(participation_key).record(gate_row, "prepared")
+    if delivered or prepared:
+        rounds.consume_notes(turn.key, turn.pending_ids)
+    if turn.sent and _thread_minutes() > 0 and (not latest or latest.signal != "end" or latest is turn.previous):
+        rounds.remember(scope, turn, request.input_batch)
+
+
+def _can_continue_after_gate_failure(
+    failures: list[tuple[str, int | None]], one_to_one: bool, signal_only: bool,
+) -> bool:
+    if not failures or not one_to_one or signal_only:
+        return False
+    error, status = failures[0]
+    return error in {
+        "ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout",
+        "ConnectError", "ReadError", "RemoteProtocolError", "TimeoutError",
+    } or status == 429 or (status is not None and status >= 500)
+
+
+async def _judge_turn(
+    request: ReplyRequest, recent_msgs: list[ChatHistorySchema], latest_human: ChatHistorySchema | None,
+    recent_resolver: TurnHistoryResolver, turn: rounds.Turn | None, *, event_text: str,
+    trigger_message_id: str | None, gate_row: int | None, invited: bool, one_to_one: bool,
+    autonomous: bool, continuation_of: float | None, pilot_trace: str | None,
+) -> tuple[str, bool]:
+    """Resolve an optional turn before loading the main Agent or spending a reply quota."""
+    bot_name, user_id, user_name = request.bot_name, request.user_id, request.user_name
+    is_private = request.session.scene.type == SceneType.PRIVATE
+    participation_key = (str(request.session.self_id), request.session.scene.id)
+    is_continuous, proactive_observation = request.is_continuous, request.proactive_observation
+    proactive_meme_only, proactive_reaction_only = request.proactive_meme_only, request.proactive_reaction_only
+    signal_only = bool(turn and turn.signal_only)
+    # 简单的文本摘要用于 Gatekeeper
+    history_summary = ""
+    for m in recent_msgs:
+        role = "Bot" if m.content_type == "bot" else f"群友 user_id={m.user_id}"
+        if m.content_type == "image":
+            history_summary += f"[{role}] {m.user_name}: [发送了一张图片/表情包，可能只是随手发的]\n"
+        else:
+            history_summary += f"[{role}] {m.user_name}: {recent_resolver.gate_content(m)[:1200]}\n"
+
+    current_msg_text = event_text or (
+        recent_resolver.metadata(latest_human)[2][:1200] if latest_human is not None and latest_human.content_type == "text"
+        else "[图片/表情包。除非用户明确在问这张图、@bot、回复bot或正在延续图片话题，否则通常不需要回应]"
+    )
+    if len(request.input_batch) > 1:
+        current_msg_text = "\n".join(text for _, text in request.input_batch if text)[-1600:]
+    gatekeeper_msg_text = current_msg_text
+    if is_continuous:
+        gatekeeper_msg_text = f"这是用户在刚才主动呼叫 bot 后的连续对话消息。如果像追问、补充、回应 bot 或继续话题，应倾向回复；如果只是“嗯”“哈哈”“行”等无需回应的短反馈，可以不回复。\n{current_msg_text}"
+    elif proactive_reaction_only:
+        gatekeeper_msg_text = f"这条群消息命中了低概率主动 reaction 采样。仅当用一个消息表情回应就能自然表达赞同、好笑、惊讶、安慰、感谢或轻量态度时才回复；提问、求助、敏感/沉重话题、真实冲突、他人之间的定向对话，以及没有明显反应价值的普通消息都应保持沉默。\n{current_msg_text}"
+    elif proactive_meme_only:
+        gatekeeper_msg_text = f"这条群消息命中了低概率主动表情包采样。只要一张表情包能大致作为群友式接梗、吐槽或情绪反应就可以回复，允许轻微偏题，不要求完全精确；认真求助、事实问题、敏感/沉重话题、真实冲突、他人之间的定向对话，以及普通到没有反应价值的消息都应保持沉默。\n{current_msg_text}"
+
+    observed_sent = participation.state(participation_key).last_sent
+    gate_started = time.perf_counter()
+    gate_failure: list[tuple[str, int | None]] = []
+    action: str | None = None
+
+    def select_action(value: str) -> None:
+        nonlocal action
+        action = value
+
+    interaction = turn.evidence() if turn else {}
+    if invited:
+        interaction["invited"] = True
+    continued = False
+
+    def mark_continuation() -> None:
+        nonlocal continued
+        continued = True
+        if continuation_of is None:
+            participation.engaged(participation_key, expected_sent=observed_sent)
+
+    should_reply = await check_if_should_reply(
+        history_summary,
+        gatekeeper_msg_text,
+        bot_name,
+        is_private=is_private,
+        proactive_meme_only=proactive_meme_only,
+        proactive_reaction_only=proactive_reaction_only,
+        participation_context=participation.context(participation_key) if autonomous else "",
+        on_continuation=mark_continuation if autonomous and not proactive_observation else None,
+        turn_context=build_turn_context(
+            recent_msgs,
+            user_id=latest_human.user_id if proactive_observation and latest_human is not None else user_id,
+            user_name=latest_human.user_name if proactive_observation and latest_human is not None else user_name,
+            current_text=current_msg_text,
+            message_id=None if proactive_observation else trigger_message_id,
+            continuous=is_continuous, observation=proactive_observation,
+            resolver=recent_resolver, interaction=interaction,
+            window_key=participation_key if gate_row is not None else None,
+        ) if not is_private else "",
+        is_continuous=is_continuous,
+        proactive_observation=proactive_observation,
+        on_failure=lambda error_type, status: gate_failure.append((error_type, status)),
+        on_action=select_action,
+    )
+    if pilot_trace:
+        logger.info(f"[MessageTrace] trace={pilot_trace} stage=gatekeeper_decided reply={should_reply} "
+                    f"duration_ms={(time.perf_counter() - gate_started) * 1000:.0f}")
+    if not should_reply:
+        if action == "note" and turn and gate_row is not None and turn.input_ids:
+            if rounds.lookup(turn.key) is turn.previous:
+                rounds.note(turn.key, turn.input_ids)
+                gate_window(participation_key).record(gate_row, "noted")
+            return "skip", False
+        if not _can_continue_after_gate_failure(gate_failure, one_to_one, signal_only):
+            if gate_row is not None and not gate_failure:
+                gate_window(participation_key).record(gate_row, "silent")
+            return "skip", False
+        logger.info("[TurnAddress] decision_unavailable fallback=one_to_one")
+        return "fallback", False
+    return action or "reply", continued
+
+
 async def handle_reply_request(request: ReplyRequest) -> None:
     """Handle one admitted request with its conversation context intact."""
     request_id, session, interface, bot, event = request.request_id, request.session, request.interface, request.bot, request.event
@@ -2130,6 +2395,21 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                     wake.revision if wake and wake.opening else "")
         if autonomous and proactive_observation and not discovery and plugin_config.initiative_enabled else None
     )
+    gate_row: int | None = None
+    turn: rounds.Turn | None = None
+    signal_only = bool(request.cues and len(request.input_batch) <= len(request.cues))
+    scope = _continuous_key(session.scene.id, user_id, str(session.self_id))
+    def participant_turn() -> rounds.Turn | None:
+        if (session.scene.type != SceneType.GROUP or proactive_observation
+                or str(user_id) in {str(session.self_id), *map(str, get_bots()), *plugin_config.initiative_bot_ids}):
+            return None
+        key = (str(session.self_id), str(session.scene.id), str(user_id))
+        return rounds.Turn(key, rounds.lookup(key), request.cues, reply_to_id, signal_only,
+                           rounds.exchanges(scope, _thread_minutes()))
+
+    if is_tome or is_continuous:
+        turn = participant_turn()
+    turn_token = rounds.current.set(turn)
     previous_sent = participation.state(participation_key).last_sent
     group_quota_limit = plugin_config.global_model_daily_group_limit
     private_quota_limit = plugin_config.global_model_daily_private_user_limit
@@ -2183,6 +2463,17 @@ async def handle_reply_request(request: ReplyRequest) -> None:
         if (autonomous and not wake and plugin_config.initiative_enabled and plugin_config.initiative_discovery_enabled
                 and await interjection_paused(participation_key, adapter_name(bot), utcnow())):
             return
+        if signal_only:
+            if not turn:
+                return
+            # Debounce, worker queues and durable retries can outlive a round.
+            if request.cue_revision and (not turn.previous or request.cue_revision != turn.previous.revision):
+                return
+            if "poke" in request.cues:
+                # No transport message to classify. Never replay an earlier user request.
+                if request.cue_revision and turn.matches():
+                    await _send_prepared_turn(request, turn)
+                return
         if repeat_text is not None and not is_private:
             # 复读采样已经代表“加入队形”的决定，直接发送，避免模型二次犹豫或点评。
             async with get_session() as repeat_session:
@@ -2247,6 +2538,21 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                     else None
                 )
             )
+            if turn and "quote" in turn.cues and reply_to_id:
+                quoted = await load_replied_message_histories(history_session, session.scene.id, reply_to_id)
+                if quoted:
+                    source = quoted[0]
+                    turn.quote.update(message_id=reply_to_id, speaker_id=source.user_id,
+                                      speaker_name=source.user_name or "", text=_parse_msg_meta(source.content)[2][:500]
+                                      if source.content_type in {"bot", "text"} else "[媒体]")
+                else:
+                    reply = getattr(event, "reply", None)
+                    native = getattr(reply, "message", None)
+                    if native is not None and str(getattr(reply, "message_id", "")) == reply_to_id:
+                        sender = getattr(reply, "sender", None)
+                        turn.quote.update(message_id=reply_to_id, speaker_id=str(getattr(sender, "user_id", "") or ""),
+                                          speaker_name=str(getattr(sender, "nickname", "") or "")[:80],
+                                          text=getattr(native, "extract_plain_text", lambda: "")()[:500] or "[媒体]")
             recent_query = Select(ChatHistory).where(ChatHistory.session_id == session.scene.id)
             if proactive_observation:
                 recent_query = recent_query.where(
@@ -2254,12 +2560,13 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                     ChatHistory.content_type.in_(("text", "bot")),
                     ChatHistory.media_id.is_(None),
                 )
+            history_limit = GATE_HISTORY_LIMIT if (not is_tome or signal_only) else 12
             recent_msgs = (
                 (
                     await history_session.execute(
                         recent_query
                         .order_by(ChatHistory.msg_id.desc())
-                        .limit(20 if proactive_observation else 12)
+                        .limit(20 if proactive_observation else history_limit)
                     )
                 )
                 .scalars()
@@ -2277,6 +2584,8 @@ async def handle_reply_request(request: ReplyRequest) -> None:
         recent_resolver = TurnHistoryResolver(recent_snapshots)
 
         if quota_status is not None and not quota_status.allowed:
+            if signal_only:
+                return
             if uses_private_model_quota:
                 async with get_session() as notice_session:
                     await _send_quota_notice(
@@ -2319,88 +2628,55 @@ async def handle_reply_request(request: ReplyRequest) -> None:
             latest_human = next((m for m in reversed(recent_msgs) if m.content_type != "bot"), None)
         else:
             recent_msgs, latest_human = bind_turn_history(recent_msgs, user_id, trigger_message_id, recent_resolver)
+        if turn and latest_human:
+            turn = await _bind_turn_notes(request, turn, recent_msgs, latest_human, recent_resolver)
+            rounds.current.set(turn)
         event_text = ""
         if not proactive_observation and event is not None:
             try:
                 event_text = event.get_plaintext().strip()
             except Exception:
                 pass
+        if signal_only:
+            event_text = "[仅引用消息]" if "quote" in request.cues else "[单独@机器人]"
         if latest_human is None and not event_text and not wake:
             return
 
         one_to_one = bool(is_continuous and latest_human is not None and not proactive_observation
                           and is_one_to_one_exchange(recent_msgs, user_id, bot_ids={str(item) for item in get_bots()}))
-        direct_conversation = bool(one_to_one and _is_explicit_conversation(session.scene.id, user_id, str(bot.self_id)))
-
-        # 简单的文本摘要用于 Gatekeeper
-        history_summary = ""
-        for m in recent_msgs:
-            role = "Bot" if m.content_type == "bot" else f"群友 user_id={m.user_id}"
-            if m.content_type == "image":
-                history_summary += f"[{role}] {m.user_name}: [发送了一张图片/表情包，可能只是随手发的]\n"
-            else:
-                history_summary += f"[{role}] {m.user_name}: {recent_resolver.gate_content(m)[:1200]}\n"
+        invited = bool(one_to_one and not signal_only and _is_explicit_conversation(
+            session.scene.id, user_id, str(bot.self_id)))
+        # An explicit invitation increases relevance but can still be followed by
+        # a correction, a partial message or a question directed at someone else.
+        direct_conversation = invited and plugin_config.gatekeeper_provider == "decisions"
 
         if proactive_observation and not wake and latest_human is not None and latest_human.created_at < datetime.datetime.now() - datetime.timedelta(minutes=15):
             return
-        current_msg_text = event_text or (
-            recent_resolver.metadata(latest_human)[2][:1200] if latest_human is not None and latest_human.content_type == "text"
-            else "[图片/表情包。除非用户明确在问这张图、@bot、回复bot或正在延续图片话题，否则通常不需要回应]"
-        )
-        gatekeeper_msg_text = current_msg_text
-        if is_continuous:
-            gatekeeper_msg_text = f"这是用户在刚才主动呼叫 bot 后的连续对话消息。如果像追问、补充、回应 bot 或继续话题，应倾向回复；如果只是“嗯”“哈哈”“行”等无需回应的短反馈，可以不回复。\n{current_msg_text}"
-        elif proactive_reaction_only:
-            gatekeeper_msg_text = f"这条群消息命中了低概率主动 reaction 采样。仅当用一个消息表情回应就能自然表达赞同、好笑、惊讶、安慰、感谢或轻量态度时才回复；提问、求助、敏感/沉重话题、真实冲突、他人之间的定向对话，以及没有明显反应价值的普通消息都应保持沉默。\n{current_msg_text}"
-        elif proactive_meme_only:
-            gatekeeper_msg_text = f"这条群消息命中了低概率主动表情包采样。只要一张表情包能大致作为群友式接梗、吐槽或情绪反应就可以回复，允许轻微偏题，不要求完全精确；认真求助、事实问题、敏感/沉重话题、真实冲突、他人之间的定向对话，以及普通到没有反应价值的消息都应保持沉默。\n{current_msg_text}"
-
         # === Gatekeeper 判断 ===
-        if not is_tome and repeat_text is None and not direct_conversation and not wake:
-            observed_sent = participation.state(participation_key).last_sent
-            gate_started = time.perf_counter()
-            gate_failure: list[tuple[str, int | None]] = []
-            continued = False
-
-            def mark_continuation() -> None:
-                nonlocal continued
-                continued = True
-                if continuation_of is None:
-                    participation.engaged(participation_key, expected_sent=observed_sent)
-
-            should_reply = await check_if_should_reply(
-                history_summary,
-                gatekeeper_msg_text,
-                bot_name,
-                is_private=is_private,
-                proactive_meme_only=proactive_meme_only,
-                proactive_reaction_only=proactive_reaction_only,
-                participation_context=participation.context(participation_key) if autonomous else "",
-                on_continuation=mark_continuation if autonomous and not proactive_observation else None,
-                turn_context=build_turn_context(
-                    recent_msgs,
-                    user_id=latest_human.user_id if proactive_observation and latest_human is not None else user_id,
-                    user_name=latest_human.user_name if proactive_observation and latest_human is not None else user_name,
-                    current_text=current_msg_text,
-                    message_id=None if proactive_observation else trigger_message_id,
-                    continuous=is_continuous, observation=proactive_observation,
-                    resolver=recent_resolver,
-                ) if not is_private else "",
-                is_continuous=is_continuous,
-                proactive_observation=proactive_observation,
-                on_failure=lambda error_type, status: gate_failure.append((error_type, status)),
+        if (not is_tome or signal_only) and repeat_text is None and not direct_conversation and not wake:
+            if latest_human and not (is_private or proactive_observation):
+                gate_row = latest_human.msg_id
+            action, continued = await _judge_turn(
+                request, recent_msgs, latest_human, recent_resolver, turn, event_text=event_text,
+                trigger_message_id=trigger_message_id, gate_row=gate_row, invited=invited, one_to_one=one_to_one,
+                autonomous=autonomous, continuation_of=continuation_of, pilot_trace=pilot_trace,
             )
-            if pilot_trace:
-                logger.info(f"[MessageTrace] trace={pilot_trace} stage=gatekeeper_decided reply={should_reply} "
-                            f"duration_ms={(time.perf_counter() - gate_started) * 1000:.0f}")
-            if not should_reply:
-                transient_types = {"ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout", "ConnectError", "ReadError", "RemoteProtocolError", "TimeoutError"}
-                transient = bool(gate_failure and (gate_failure[0][0] in transient_types or
-                                 gate_failure[0][1] == 429 or (gate_failure[0][1] is not None and gate_failure[0][1] >= 500)))
-                if not (one_to_one and transient):
+            if action == "skip":
+                return
+            direct_conversation = action == "fallback"
+            if action == "prepare":
+                if (not turn or not turn.previous or turn.previous.signal == "end"
+                        or rounds.lookup(turn.key) is not turn.previous or signal_only):
+                    return
+                turn = replace(turn, prepare_only=True)
+                rounds.current.set(turn)
+            if turn and (signal_only or is_continuous):
+                if signal_only and rounds.lookup(turn.key) is not turn.previous:
+                    return
+                if signal_only and turn.matches():
+                    await _send_prepared_turn(request, turn)
                     return
                 direct_conversation = True
-                logger.info("[TurnAddress] decision_unavailable fallback=one_to_one")
             if autonomous and (
                 resolve_group_reply_probability(session.scene.id) <= 0
                 or not participation.can_reply(participation_key, continuation_of=continuation_of)
@@ -2409,6 +2685,9 @@ async def handle_reply_request(request: ReplyRequest) -> None:
             if continuation_of is not None:
                 if not continued:
                     return
+                # A real response to a topic started by the Bot can begin a dialogue too.
+                turn = participant_turn()
+                rounds.current.set(turn)
                 participation.engaged(participation_key, expected_sent=continuation_of)
                 if plugin_config.initiative_enabled and participation.state(participation_key).last_sent == continuation_of:
                     await record_response(participation_key, adapter_name(bot), continued_by=trigger_message_id)
@@ -2461,7 +2740,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                     group_quota_limit,
                 )
                 if not quota_status.allowed:
-                    if is_tome:
+                    if is_tome and not signal_only:
                         await _send_quota_notice(
                             quota_session,
                             status=quota_status,
@@ -2612,6 +2891,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
             strategy.need_reply
             and strategy.text
             and (is_private or is_tome)
+            and not (turn and (turn.prepare_only or signal_only))
         ):
             async with get_session() as notice_session:
                 await _send_agent_error_notice(
@@ -2631,6 +2911,8 @@ async def handle_reply_request(request: ReplyRequest) -> None:
         logger.error(f"回复逻辑执行失败: {e}")
         print(traceback.format_exc())
     finally:
+        rounds.current.reset(turn_token)
+        _finish_group_turn(request, turn, delivered[0], gate_row, participation_key, scope)
         post_context.reset(post_token)
         confirmed_turn_delivery.reset(delivered_token)
         if (not is_private and delivered[0] and (is_tome or is_continuous) and not proactive_observation

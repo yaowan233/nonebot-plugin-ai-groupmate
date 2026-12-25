@@ -2,7 +2,7 @@
 
 import time
 import asyncio
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import field, replace, dataclass
@@ -60,6 +60,8 @@ class ReplyRequest:
     continuation_of: float | None = None
     wake: "Wake | None" = None
     discovery: bool = False
+    cues: tuple[Literal["mention", "quote", "poke"], ...] = ()
+    cue_revision: str | None = None
 
 
 @dataclass
@@ -80,6 +82,7 @@ def merge_reply_requests(previous: ReplyRequest, latest: ReplyRequest) -> ReplyR
                    is_continuous=previous.is_continuous or latest.is_continuous,
                    meme_required=previous.meme_required or latest.meme_required,
                    meme_send_count=max(previous.meme_send_count, latest.meme_send_count),
+                   cues=previous.cues + latest.cues,
                    reply_to_id=latest.reply_to_id or previous.reply_to_id,
                    reaction_required=previous.reaction_required or latest.reaction_required,
                    mentioned_user_ids=tuple(dict.fromkeys((*previous.mentioned_user_ids, *latest.mentioned_user_ids))),

@@ -50,6 +50,37 @@ async def test_images_api_wire_contract(monkeypatch, edit):
         assert payload == {"model": "gpt-image-2.5-sunburst", "prompt": "draw a robot", "n": 1, "size": "1024x1024", "quality": "medium", "output_format": "png", "background": "transparent"}
 
 
+@pytest.mark.parametrize("edit", [False, True])
+async def test_martllm_uses_operation_specific_model_and_embedded_png(monkeypatch, edit):
+    from nonebot_plugin_ai_groupmate.agent import image_generation as module
+
+    encoded = base64.b64encode(png()).decode()
+    client = httpx.AsyncClient
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={"data": [{"b64_json": encoded}]})
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    cfg = image_config(image_generation_model=module.MARTLLM_SUNBURST_EDIT,
+                       image_generation_base_url="https://api.martllm.com/v1", image_generation_api_key="test")
+    refs = [module.prepare_reference(png())] if edit else []
+    result = await module.request_image(cfg, "draw a circle", refs, size="1536x1024", transparent_background=False)
+    assert result.data == png()
+    req, = requests
+    assert req.url.path == ("/v1/images/edits" if edit else "/v1/images/generations")
+    body = json.loads(req.content)
+    assert body["response_format"] == "b64_json"
+    if edit:
+        assert body["model"] == module.MARTLLM_SUNBURST_EDIT
+        assert body["input_images"] == ["data:image/png;base64," + encoded]
+        assert body["aspect_ratio"] == "3:2"
+    else:
+        assert body["model"] == module.MARTLLM_SUNBURST
+        assert body["size"] == "1536x1024"
+
+
 @pytest.mark.parametrize(("status", "code"), [(400, "image_request_rejected"), (401, "image_auth_failed"), (403, "image_access_denied"), (429, "image_quota_exhausted"), (500, "image_provider_failed"), (302, "image_provider_failed")])
 async def test_provider_errors_do_not_expose_body_or_credentials(monkeypatch, status, code):
     from nonebot_plugin_ai_groupmate.agent import image_generation as module

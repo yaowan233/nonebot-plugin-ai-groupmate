@@ -83,6 +83,27 @@ def test_deepseek_request_settings(effort):
     assert create_chat_openai(cfg, max_tokens=512)._get_request_payload("hello")["max_tokens"] == 512
 
 
+def test_default_gate_uses_dedicated_deepseek_credentials():
+    from nonebot_plugin_ai_groupmate.config import ScopedConfig, create_chat_openai
+
+    cfg = ScopedConfig(llm_api_key="other", flash_api_key="judge")
+    assert cfg.gatekeeper_provider == "flash"
+    model = create_chat_openai(cfg, "flash")
+    assert model.model_name == "deepseek-flash"
+    assert model.root_async_client.base_url.host == "api.deepseek.com"
+    assert model.root_async_client.api_key == "judge"
+    assert model._get_request_payload("hello")["extra_body"]["thinking"]["type"] == "disabled"
+    # A previous installation with a single DashScope key never sends it to DeepSeek.
+    legacy = create_chat_openai(ScopedConfig(llm_api_key="other"), "flash")
+    assert legacy.root_async_client.base_url.host == "dashscope.aliyuncs.com"
+    assert legacy.model_name == "qwen-flash"
+    with pytest.raises(ValueError, match="flash_api_key"):
+        create_chat_openai(ScopedConfig(llm_api_key="other", flash_base_url="https://api.deepseek.com"), "flash")
+    custom = create_chat_openai(ScopedConfig(flash_api_key="custom", flash_model="my-model", flash_base_url="https://example.com/v1"), "flash")
+    assert custom.model_name == "my-model"
+    assert custom.root_async_client.base_url.host == "example.com"
+
+
 def test_deepseek_auxiliary_models_disable_thinking_and_keep_token_cap():
     from nonebot_plugin_ai_groupmate.config import ScopedConfig, create_chat_openai
 

@@ -8,6 +8,7 @@ from nonebot_plugin_uninfo import SceneType, QryItrface
 from nonebot_plugin_alconna import Target, UniMessage
 
 from ..model import ChatHistory
+from .rounds import record_reply
 from .delivery import OutboundIdentity, send_and_finalize
 from .feedback import post_context
 from .chat_text import plain_chat_text, wants_original_format
@@ -341,6 +342,7 @@ def create_reply_tool(
 
                 if on_confirmed_text:
                     on_confirmed_text(delivery.message_id)
+                    record_reply(session_id, delivery.message_id, content)
                 artifact_id = ""
                 if display and display.kind == "image":
                     artifact_id = delivery.message_id

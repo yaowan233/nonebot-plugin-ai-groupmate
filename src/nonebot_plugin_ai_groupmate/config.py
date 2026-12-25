@@ -7,6 +7,9 @@ from langchain_openai import ChatOpenAI
 
 from .deepseek import DeepSeekChatOpenAI, is_deepseek_endpoint
 
+OPENAI_SEARCH_MODEL = "gpt-6.3-astra"
+DEEPSEEK_FLASH = "deepseek-flash"
+
 
 def agent_run_timeout_seconds(config: "ScopedConfig") -> float:
     """Reserve time for the image call and subsequent artifact delivery."""
@@ -49,6 +52,7 @@ class ScopedConfig(BaseModel):
     native_friend_request_enabled: bool = False
     proactive_private_message: bool = True
     continuous_conversation_minutes: float = 5.0
+    conversation_thread_minutes: float = Field(default=30, ge=0, le=180, description="同一群友和 Bot 实际交流后，按上下文判断后续消息的空闲时长。连续对话关闭时无效。")
     group_style_learning_enabled: bool = True
     group_jargon_learning_enabled: bool = True
     meme_visual_selection_enabled: bool = True
@@ -104,7 +108,9 @@ class ScopedConfig(BaseModel):
     chat_long_cache_creation_input_cost_per_million: float = 7.5
     personality_setting: str = ""
     tavily_api_key: str = Field(default="", repr=False)
-    web_search_provider: Literal["tavily", "deepseek"] = "tavily"
+    web_search_provider: Literal["tavily", "deepseek", "openai"] = "openai"
+    openai_search_api_key: str = Field(default="", repr=False)
+    openai_search_model: str = Field(default=OPENAI_SEARCH_MODEL, min_length=1, max_length=120)
     deepseek_search_api_key: str = Field(default="", repr=False)
     deepseek_tts_enabled: bool = True
     deepseek_tts_api_key: str = Field(default="", repr=False)
@@ -126,6 +132,7 @@ class ScopedConfig(BaseModel):
         default=32768, ge=1, description="主模型单次输出上限；留空使用供应商默认，推理是否计入由供应商决定",
     )
     chat_api_format: Literal["openai", "anthropic", "vertex", "chatgpt"] = "openai"
+    creative_audio_input_enabled: bool = False  # 仅支持 input_audio 的 OpenAI 兼容模型可开启
     chat_multimodal: bool = True  # 主聊天模型是否支持图片输入
     chat_responses_builtin_tools: list[
         Literal[
@@ -186,7 +193,7 @@ class ScopedConfig(BaseModel):
     # === 快速决策模型（Gatekeeper） ===
     gatekeeper_provider: Literal["flash", "decisions"] = "flash"
     decisions_api_key: str = Field(default="", repr=False)
-    flash_model: str = "qwen-flash"
+    flash_model: str = DEEPSEEK_FLASH
     flash_api_key: str = Field(default="", repr=False)
     flash_base_url: str = ""
     flash_temperature: float = 0.0
@@ -319,6 +326,18 @@ def create_chat_openai(
     model = getattr(cfg, f"{role}_model") or cfg.base_model
     api_key = getattr(cfg, f"{role}_api_key") or cfg.llm_api_key or cfg.qwen_token
     base_url = getattr(cfg, f"{role}_base_url") or cfg.llm_base_url
+
+    if role == "flash":
+        if model == DEEPSEEK_FLASH and not cfg.flash_base_url:
+            if cfg.flash_api_key and not is_deepseek_endpoint(cfg.llm_base_url):
+                base_url = "https://api.deepseek.com"
+            elif not cfg.flash_api_key and urlparse(cfg.llm_base_url).hostname in _DASHSCOPE_RESPONSES_HOSTS:
+                # Existing single-key DashScope installations have no DeepSeek credentials.
+                model = "qwen-flash"
+        if is_deepseek_endpoint(base_url) and not cfg.flash_api_key:
+            if not is_deepseek_endpoint(cfg.llm_base_url) or not cfg.llm_api_key:
+                raise ValueError("请为 DeepSeek 配置独立的 flash_api_key")
+            api_key = cfg.llm_api_key
 
     if temperature is None:
         temperature = getattr(cfg, f"{role}_temperature", 0.7)

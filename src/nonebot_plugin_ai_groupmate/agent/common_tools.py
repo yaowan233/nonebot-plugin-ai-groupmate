@@ -10,11 +10,20 @@ from langchain.tools import ToolRuntime, tool
 from langchain_tavily import TavilySearch
 from langchain_core.tools import ToolException
 
+from ..config import OPENAI_SEARCH_MODEL
 from ..memory import DB
 from ..reply_guard import is_request_active
 from .group_access import Spaces, ReachableGroups, linked_groups, check_linked_group
 from .tool_results import tool_failure, tool_skipped, tool_success
+from .openai_search import OpenAISearch
 from .deepseek_search import DeepSeekSearch, SearchFilterError
+
+SEARCH_NAMES = {"deepseek": "DeepSeek", "openai": "OpenAI", "tavily": "Tavily"}
+
+
+def search_configured(config) -> bool:
+    key = "tavily_api_key" if config.web_search_provider == "tavily" else f"{config.web_search_provider}_search_api_key"
+    return bool(getattr(config, key, "").strip())
 
 
 @dataclass
@@ -130,7 +139,7 @@ def _classify_web_search_error(error: Any, provider: str = "tavily") -> tuple[st
     ):
         return (
             "quota_exhausted",
-            "Tavily 联网搜索额度已用尽，本轮停止重试。需要等待额度重置、增加额度，"
+            f"{SEARCH_NAMES[provider]} 联网搜索额度已用尽，本轮停止重试。需要等待额度重置、增加额度，"
             "或更换有剩余额度的 API Key；重启 Bot 或 NAS 无法恢复额度。",
             False,
         )
@@ -138,7 +147,7 @@ def _classify_web_search_error(error: Any, provider: str = "tavily") -> tuple[st
         marker in error_text
         for marker in ("unauthorized", "invalid api key", "invalid_api_key")
     ):
-        provider_name = "DeepSeek" if provider == "deepseek" else "Tavily"
+        provider_name = SEARCH_NAMES[provider]
         return "authentication_failed", f"联网搜索认证失败，请检查 {provider_name} API Key。", False
     if status == 429 or "rate limit" in error_text or "excessive requests" in error_text:
         return "rate_limited", "联网搜索请求过于频繁，请稍后再试。", False
@@ -229,12 +238,17 @@ def _normalize_web_search_results(query: str, response: Any, provider: str = "ta
 
 
 def create_search_web_tool(
-    tavily_api_key: str | None,
+    tavily_api_key: str | None = None,
     *,
-    provider: Literal["tavily", "deepseek"] = "tavily",
+    provider: Literal["tavily", "deepseek", "openai"] | None = None,
     deepseek_api_key: str | None = None,
+    openai_api_key: str | None = None,
+    openai_model: str = OPENAI_SEARCH_MODEL,
 ):
-    if provider not in {"tavily", "deepseek"}:
+    if provider is None:
+        # Legacy callers supplied just a positional Tavily key.
+        provider = "tavily" if tavily_api_key and not openai_api_key else "openai"
+    if provider not in SEARCH_NAMES:
         raise ValueError("Unknown web search provider")
     search_client = (
         TavilySearch(
@@ -250,6 +264,8 @@ def create_search_web_tool(
     )
     if provider == "deepseek" and deepseek_api_key:
         search_client = DeepSeekSearch(deepseek_api_key)
+    if provider == "openai" and openai_api_key and openai_api_key.strip():
+        search_client = OpenAISearch(openai_api_key.strip(), openai_model)
 
     @tool("search_web")
     async def search_web(
@@ -297,7 +313,7 @@ def create_search_web_tool(
             )
 
         if search_client is None:
-            provider_name = "DeepSeek" if provider == "deepseek" else "Tavily"
+            provider_name = SEARCH_NAMES[provider]
             return _web_search_payload(
                 ok=False,
                 reason_code="not_configured",
@@ -366,6 +382,8 @@ def create_search_web_tool(
     search_web.metadata = {"search_provider": provider}
     if provider == "deepseek":
         search_web.description += "\n当前使用 DeepSeek：关键词连同来源、日期筛选条件最多 128 个字符；请保持查询简洁。"
+    if provider == "openai":
+        search_web.description += "\n使用 OpenAI 网页搜索。摘要不等于原文，采用其中的事实时在对应内容旁给出可点击的来源链接。"
     return search_web
 
 

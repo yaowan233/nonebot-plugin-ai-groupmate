@@ -90,6 +90,44 @@ async def test_recent_history_result_budget_keeps_a_usable_cursor(history_db, mo
     assert found == list(range(12, 0, -1))
 
 
+@pytest.mark.parametrize("ascending", [True, False])
+async def test_recent_history_seeks_to_time_and_pages_without_skipping(history_db, monkeypatch, ascending):
+    from nonebot_plugin_ai_groupmate.agent import interaction_tools
+
+    start = datetime.now().replace(hour=8, minute=0, second=0, microsecond=0)
+    await seed(history_db, [
+        {"created_at": start + timedelta(minutes=minute), "content": "测试历史" * 90}
+        for minute in [-1, 0, 0, 5, 5, 20, 59, 60]
+    ])
+    monkeypatch.setattr(interaction_tools, "RESULT_MAX_CHARS", 1350)
+    recent = tools()["read_recent_history"]
+    args = dict(start_time="08:00", end_time=start.replace(hour=9).isoformat(), limit=50,
+                order="oldest_first" if ascending else "newest_first")
+    cursor_key = "after_msg_id" if ascending else "before_msg_id"
+    seen = []
+    for _ in range(8):
+        data = (await invoke(recent, **args))["data"]
+        page = data["messages"]
+        seen.extend(row["msg_id"] for row in page)
+        assert data["page_start"] == min(row["created_at"] for row in page)
+        assert data["page_end"] == max(row["created_at"] for row in page)
+        cursor = data["next_" + cursor_key]
+        assert data["has_more"] == (cursor is not None)
+        if cursor is None:
+            break
+        assert cursor == page[-1]["msg_id"]
+        args[cursor_key] = cursor
+    else:
+        pytest.fail("Time-window pagination did not finish")
+    assert seen == (list(range(2, 8)) if ascending else list(range(7, 1, -1)))
+    empty = (await invoke(recent, start_time="00:00", end_time="01:00"))["data"]
+    assert empty["messages"] == [] and not empty["has_more"]
+    assert empty["page_start"] is None and empty["page_end"] is None
+    for invalid in ({"start_time": "25:00"}, {"start_time": "10:00", "end_time": "09:00"},
+                    {"order": "oldest_first", "before_msg_id": 2}):
+        assert (await invoke(recent, **invalid))["reason_code"] == "invalid_query"
+
+
 async def test_recent_history_reads_only_reachable_configured_groups(history_db):
     from nonebot_plugin_ai_groupmate.model import StructuredMessage
     from nonebot_plugin_ai_groupmate.agent.interaction_tools import create_interaction_history_tools
@@ -125,6 +163,13 @@ async def test_recent_history_reads_only_reachable_configured_groups(history_db)
     assert [item["content"] for item in result["data"]["messages"]] == ["目标群消息"]
     page = await invoke(recent, target_group_id="group-2", limit=1, before_msg_id=result["data"]["next_before_msg_id"])
     assert [item["content"] for item in page["data"]["messages"]] == ["更早的群消息"]
+    chronological = dict(target_group_id="group-2", order="oldest_first", limit=1,
+                         start_time=(now - timedelta(minutes=3)).isoformat(), end_time=now.isoformat())
+    first = (await invoke(recent, **chronological))["data"]
+    assert [item["msg_id"] for item in first["messages"]] == [5]
+    last = (await invoke(recent, **chronological, after_msg_id=first["next_after_msg_id"]))["data"]
+    assert [item["msg_id"] for item in last["messages"]] == [1]
+    assert not last["has_more"]
     assert (await invoke(recent, target_group_id="group-2", before_msg_id=2))["reason_code"] == "source_not_found"
     member_tool = next(t for t in create_interaction_history_tools(
         "group-1", None, linked_platform="OneBot V11", configured_spaces=lambda: spaces,
@@ -271,7 +316,7 @@ async def test_expired_request_does_not_read_database(monkeypatch):
         assert (await invoke(tool))["status"] == "skipped"
 
 
-@pytest.mark.parametrize("mode", ["group", "private", "repeat", "reaction", "meme", "observation", "observation-linked"])
+@pytest.mark.parametrize("mode", ["group", "private", "repeat", "reaction", "meme", "observation", "observation-linked", "signal"])
 def test_history_tools_visible_on_first_group_turn_without_loading_a_skill(mode):
     """Exercise the production registration and first-turn tool selection."""
     from nonebot_plugin_ai_groupmate.agent import interaction_tools
@@ -301,13 +346,14 @@ def test_history_tools_visible_on_first_group_turn_without_loading_a_skill(mode)
         user_id="1", history=[],
         plugin_data_dir=Path("unused-card-cache"), create_shared_card_tools=lambda *_, **__: [],
         current_input_batch=SimpleNamespace(get=lambda: ()),
+        incoming_turn=SimpleNamespace(signal_only=True) if mode == "signal" else None,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), env)
     names = {tool.name for tool in _active_tools(env["base_agent_tools"], {}, [])}
     history_names = {"search_history_context", "search_group_interactions", "read_member_history", "read_recent_history"}
     assert names & history_names == (history_names if mode == "group" else set())
     assert ("query_platform" in names) == (mode == "group")
-    if mode in {"observation", "observation-linked"}:
+    if mode in {"observation", "observation-linked", "signal"}:
         assert names == {"reply_tool", "finish"}
 
 

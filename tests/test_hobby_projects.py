@@ -170,10 +170,13 @@ async def test_wanting_to_show_something_is_separate_from_inviting_people_or_sha
                work="不能公开的旧稿", next_step="想换一个结尾")
     await note(scope, "风铃", "这一版有点像风吹过", show="最喜欢末尾两声叠在一起的地方",
                work='{"kind":"effect","description":"细小风铃彼此碰撞后渐渐消散","seconds":4}', work_format="sound", next_step="还想做一整首")
-    item, = await pending_shares([scope], utcnow())
     assert queue.await_count == 1
     assert queue.await_args
     assert queue.await_args.args[1].kind == "effect"
+    assert not await pending_shares([scope], utcnow())
+    queue.return_value = "ready", b"verified-sound-fixture"
+    item, = await pending_shares([scope], utcnow())
+    assert all(call.args[1] is None for call in queue.await_args_list[1:])
     assert "最喜欢末尾两声" in item.proposal
     assert "同意展示成品" in item.proposal
     assert all(s not in item.proposal for s in ("不能公开", "想邀请大家", "还想做一整首", "细小风铃"))

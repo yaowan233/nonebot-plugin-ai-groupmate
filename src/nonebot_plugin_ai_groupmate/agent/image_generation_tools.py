@@ -24,7 +24,7 @@ from .file_workspace import FileTaskError, FileWorkspace
 from .history_format import is_image_history, fallback_qq_avatar_url, published_image_file_id, load_replied_message_histories
 from .image_resources import ImageResources, ImageResourceError
 from ..message_rollout import message_pilot_enabled
-from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError, request_image, prepare_markup, prepare_reference, resolve_image_credentials
+from .image_generation import MAX_IMAGE_BYTES, MARTLLM_SUNBURST, MARTLLM_SUNBURST_EDIT, ImageGenerationError, request_image, prepare_markup, prepare_reference, image_model_for_request, resolve_image_credentials
 from .drawing_references import Artwork, ImageInput, select_images, bind_deliveries, recent_artworks, reference_failure
 from .structured_image_resources import read_scoped_message_images
 
@@ -123,6 +123,8 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
             return review_failure
         if not config.image_generation_enabled:
             return tool_failure("image_generation_disabled", "GPT 绘图尚未启用。")
+        if transparent_background and config.image_generation_model in (MARTLLM_SUNBURST, MARTLLM_SUNBURST_EDIT):
+            return tool_failure("invalid_image_arguments", "当前 MartLLM 绘图接口不支持透明背景。")
         if defer_delivery and not background:
             return tool_failure("deferred_unavailable", "组合绘图需要启用后台绘图。")
         prompt = prompt.strip()
@@ -257,6 +259,7 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                 if markup_file_id:
                     markup_data = await asyncio.to_thread(workspace.read, markup_file_id)
                     markup = await asyncio.to_thread(prepare_markup, markup_data, references[0][0])
+                model = image_model_for_request(config.image_generation_model, bool(references))
                 primary = reviewer or drawing_safety.session_reviewer(config, session_id, str(current_user_id or ""), is_private)
                 approval = await drawing_safety.review_request(config, prompt, references, markup, request_text=request_text, primary=primary)
                 if not await active():
@@ -282,7 +285,7 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                         bot_name=bot_name, user_id=current_user_id, request_id=request_id,
                         reply_to_id=current_message_id, fingerprint=fingerprint, prompt=prompt,
                         reference_file_ids=tuple(reference_ids), size=size,
-                        transparent_background=transparent_background, model=config.image_generation_model,
+                        transparent_background=transparent_background, model=model,
                         quality=config.image_generation_quality, endpoint_hash=endpoint_hash(provider_base), deferred=defer_delivery,
                         image_options={**options, "review_digest": approval, "review_subscription": primary.subscription},
                     ))
@@ -311,7 +314,7 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
             artifact = await asyncio.to_thread(workspace.save, generated.data, f"gpt-image.{generated.output_format}",
                                                content_type=f"image/{generated.output_format}",
                                                source_key=f"drawing-sync:{platform}:{sync_turn_id}:{uuid4().hex}")
-            result = tool_success("image_generated", "图已经生成并保存，还没发出去；用 send_file(as_image=true) 发给对方，不用重新生成。", data={**artifact.public(), "model": config.image_generation_model, "usage": generated.usage})
+            result = tool_success("image_generated", "图已经生成并保存，还没发出去；用 send_file(as_image=true) 发给对方，不用重新生成。", data={**artifact.public(), "model": model, "usage": generated.usage})
             results[fingerprint] = result
             return result
         except drawing_safety.DrawingReviewError as error:
@@ -326,14 +329,17 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
         generate_image.description += "\n后台完成后自动发图。只有用 send_ordered_message 组合发送才设 defer_delivery=true。"
     else:
         generate_image.description += "\n返回 file_id，可用 send_file(as_image=true) 交付，不支持 defer_delivery。"
-    generate_image.description += "\n需要真正透明背景时用 transparent_background=true。"
-    if config.image_generation_model.startswith("gpt-image-2.6-"):
-        generate_image.description += (
-            "\n可选 complexity=low/medium/high。动态 GIF 传 output_format=gif，写清动作过程，不能用参考图或透明背景。"
-            "默认自动尺寸，仅明确要求具体像素时传 size 和 size_explicit=true。可选 2-16 帧和每帧 20-2000 毫秒。"
-            "\n标注修改需原图及单独的同尺寸透明 PNG 标注层，传 markup_file_id。"
-        )
+    if config.image_generation_model in (MARTLLM_SUNBURST, MARTLLM_SUNBURST_EDIT):
+        generate_image.description += "\n当前接口支持静态图，不支持透明背景、动态 GIF 或标注层。"
     else:
-        generate_image.description += "\n当前仅支持静态图，不支持动态 GIF、标注层或 complexity。"
+        generate_image.description += "\n需要真正透明背景时用 transparent_background=true。"
+        if config.image_generation_model.startswith("gpt-image-2.6-"):
+            generate_image.description += (
+                "\n可选 complexity=low/medium/high。动态 GIF 传 output_format=gif，写清动作过程，不能用参考图或透明背景。"
+                "默认自动尺寸，仅明确要求具体像素时传 size 和 size_explicit=true。可选 2-16 帧和每帧 20-2000 毫秒。"
+                "\n标注修改需原图及单独的同尺寸透明 PNG 标注层，传 markup_file_id。"
+            )
+        else:
+            generate_image.description += "\n当前仅支持静态图，不支持动态 GIF、标注层或 complexity。"
     generate_image.metadata = {"image_generation_timeout_seconds": config.image_generation_timeout_seconds + 35}
     return generate_image

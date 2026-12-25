@@ -40,7 +40,7 @@ def snapshot(request: ReplyRequest) -> dict | None:
         "is_tome": request.is_tome, "is_continuous": request.is_continuous,
         "reply_to_id": request.reply_to_id, "message_id": request.message_id,
         "input_batch": request.input_batch, "mentioned_user_ids": request.mentioned_user_ids,
-        "normalized_parts": request.normalized_parts,
+        "normalized_parts": request.normalized_parts, "cues": request.cues, "cue_revision": request.cue_revision,
         "meme_required": request.meme_required, "meme_send_count": request.meme_send_count,
         "reaction_required": request.reaction_required,
     }
@@ -125,6 +125,7 @@ async def recover_startup() -> None:
                 latest = group[-1]
                 payload = dict(latest.payload)
                 payload["input_batch"] = [item for job in group for item in job.payload["input_batch"]]
+                payload["cues"] = [cue for job in group for cue in job.payload.get("cues", ())]
                 payload["is_tome"] = any(job.payload["is_tome"] for job in group)
                 payload["is_continuous"] = any(job.payload["is_continuous"] for job in group)
                 latest.payload = payload
@@ -159,7 +160,8 @@ def restore(job: GroupReplyJob, bot) -> ReplyRequest:
                         bot_name=data["bot_name"], user_id=data["user_id"], user_name=data["user_name"],
                         is_tome=data["is_tome"], is_continuous=data["is_continuous"], reply_to_id=data["reply_to_id"],
                         message_id=data["message_id"], input_batch=tuple(tuple(x) for x in data["input_batch"]),
-                        mentioned_user_ids=tuple(data["mentioned_user_ids"]),
+                        mentioned_user_ids=tuple(data["mentioned_user_ids"]), cues=tuple(data.get("cues", ())),
+                        cue_revision=data.get("cue_revision"),
                         normalized_parts=tuple(data["normalized_parts"]) if data["normalized_parts"] is not None else None,
                         meme_required=data["meme_required"], meme_send_count=data["meme_send_count"],
                         reaction_required=data["reaction_required"], durable_job_id=job.job_id)

@@ -18,6 +18,14 @@ if TYPE_CHECKING:
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
+MARTLLM_SUNBURST = "openai/gpt-image-2-6-sunburst"
+MARTLLM_SUNBURST_EDIT = MARTLLM_SUNBURST + "-edit"
+
+
+def image_model_for_request(configured_model: str, has_references: bool) -> str:
+    if configured_model in (MARTLLM_SUNBURST, MARTLLM_SUNBURST_EDIT):
+        return MARTLLM_SUNBURST_EDIT if has_references else MARTLLM_SUNBURST
+    return configured_model
 
 
 class ImageGenerationError(ValueError):
@@ -163,7 +171,25 @@ async def request_image(config: "ScopedConfig", prompt: str, references: list[tu
         params["frame_duration_ms"] = frame_duration_ms
     endpoint = "edits" if references else "generations"
     kwargs: dict = {"json": params}
-    if references:
+    model = image_model_for_request(config.image_generation_model, bool(references))
+    if model in (MARTLLM_SUNBURST, MARTLLM_SUNBURST_EDIT):
+        if transparent_background:
+            raise ImageGenerationError("invalid_image_arguments", "当前 MartLLM 绘图接口不支持透明背景。")
+        payload = {"model": model, "prompt": prompt, "n": 1, "response_format": "b64_json"}
+        quality = config.image_generation_quality
+        if quality != "auto":
+            payload["quality"] = "high" if quality in ("xhigh", "max") else quality
+        if references:
+            ratios = {"auto": "auto", "1024x1024": "1:1", "1536x1024": "3:2", "1024x1536": "2:3"}
+            payload["aspect_ratio"] = ratios[size]
+            payload["input_images"] = [
+                f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+                for data, _, mime in references
+            ]
+        elif size != "auto":
+            payload["size"] = size
+        kwargs = {"json": payload}
+    elif references:
         kwargs = {
             "data": {key: str(value) for key, value in params.items()},
             "files": [("image[]", (f"reference-{index}.{suffix}", data, mime)) for index, (data, suffix, mime) in enumerate(references, 1)],

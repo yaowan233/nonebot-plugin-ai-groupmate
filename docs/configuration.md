@@ -35,12 +35,16 @@ plugins = ["nonebot_plugin_ai_groupmate"]
 | 用途 | 配置名 | 预设值 |
 | --- | --- | --- |
 | 聊天、工具调用 | `chat_model` | `qwen3.7-plus` |
-| 快速判断是否接话 | `flash_model` | `qwen-flash` |
+| 快速判断是否接话 | `flash_model` | `deepseek-flash` |
 | 更新群档案 | `summary_model` | `qwen-flash` |
 | 标注图片和表情包 | `tagging_model` | `qwen3-vl-plus` |
 | 备用看图与绘图审核 | `vision_model` | 留空，优先用支持看图的主模型 |
 
 ### 更换服务
+
+**群聊接话**默认使用 `gatekeeper_provider=flash`。给 DeepSeek 设置独立的 `AI_GROUPMATE__FLASH_API_KEY` 即可使用官方接口。也可以显式设置 `AI_GROUPMATE__FLASH_BASE_URL=https://api.deepseek.com`。如果通用接口已经是 DeepSeek，可沿用该接口的通用密钥。只有百炼通用密钥的旧配置继续使用百炼的 `qwen-flash`，不会将百炼密钥转给 DeepSeek。
+
+指定其他 Flash 服务时请同时设置 `flash_model`、`flash_base_url` 和 `flash_api_key`。已显式选择 `decisions` 的实例继续走 GPT-6 Luna，切换时在设置页把「接话判断接口」改为 `flash`。
 
 **只换聊天模型**时，保留其他角色的通用配置，在下面填入同一家服务的地址、密钥和模型名。纯文本模型请把 `CHAT_MULTIMODAL` 改为 `false`。
 
@@ -85,19 +89,29 @@ FastAPI 驱动下默认注册以下页面。修改 `usage_webui_path` 可替换�
 | 关闭定时巡群 | `proactive_observation_enabled=false` |
 | 暂停自主选题，保留已有想法 | `initiative_discovery_enabled=false`。关闭 `initiative_enabled` 还会停止使用便签和相关唤醒。 |
 | 排除其他自动账号 | `initiative_bot_ids` 写为字符串数组，例如 `["10001","10002"]`。这些账号不计入共同兴趣和反馈。 |
+| 不用每句都 @ | `continuous_conversation_minutes` 默认 `5` 分钟。Bot 确认发出文字后，`conversation_thread_minutes` 默认从最近一次交流起再跟进 `30` 分钟，设为 `0` 只用原窗口。前者设为 `0` 会同时关闭两种未点名跟进。 |
 | 合并连续短消息 | `group_message_debounce_seconds` 调整等待时间，`group_message_debounce_max_seconds` 限制最长等待。 |
 | 调整表达学习 | `group_style_learning_enabled` 和 `group_jargon_learning_enabled` 分别控制群表达和黑话学习。 |
 | 限制自动联系或设置联动群 | 见[好友与跨群协作](./usage.md#好友与跨群协作)。 |
 
+**接话判断**　跟进期间，Flash 可以选择接话、记下补充、静默准备或跳过。仅记下补充时不调用主模型。静默准备只允许更新双方约定的下一步，不能发消息或调用其他工具。单独 @ 或仅引用时会检查当前参与者、约定和未完成的请求。真正发出预备内容前还会核对账号、群、成员和本轮状态。
+
+进程内保留最近四轮问答的短摘录。每个账号、群和参与者最多暂存六条补充消息的记录编号，最长 30 分钟。再次使用时从当前群的消息历史读取。判断请求从最近 12 条以内开始追加，最多 32 条，过长时分段缩短。Flash 把处理状态、约定和当前发言者等变化信息放在历史之后。模型服务返回缓存用量时，可在 `Gatekeeper Token` 日志中查看。
+
+**作品复看**　支持看图的主模型可收到 SVG 渲染预览。声音作品默认在本地检查 WAV 时长、声道和分段电平。只有当前主模型支持 OpenAI 兼容的 `input_audio` 输入和工具调用时，才建议设置 `creative_audio_input_enabled=true`。开启后，复看会把成品 WAV 一起发送给该模型，可能增加用量。
+
 ## 联网搜索和绘图
 
-**搜索与自主探索**　按需搜索和后台自主探索分开控制。使用 Tavily 时设置 `tavily_api_key`。使用 DeepSeek 时将 `web_search_provider` 设为 `deepseek` 并配置 `deepseek_search_api_key`。
+**网页搜索**　群聊查资料和自主研究默认使用 OpenAI [Responses API 的网页搜索](https://developers.openai.com/api/docs/guides/tools-web-search)，工具为 `web_search`，模型为 `gpt-6.3-astra`。只向官方接口传入查询及筛选条件，从网页引用中提取最多三条带来源的摘要。日期范围由搜索模型参考，域名还会在本地复核。
 
 ```dotenv
-AI_GROUPMATE__WEB_SEARCH_PROVIDER=tavily
-AI_GROUPMATE__TAVILY_API_KEY=替换为搜索密钥
+AI_GROUPMATE__WEB_SEARCH_PROVIDER=openai
+AI_GROUPMATE__OPENAI_SEARCH_MODEL=gpt-6.3-astra
+AI_GROUPMATE__OPENAI_SEARCH_API_KEY=替换为有该模型权限的OpenAI密钥
 AI_GROUPMATE__INITIATIVE_DISCOVERY_WEB_ENABLED=true
 ```
+
+网页搜索使用单独的 API 密钥，会产生 API 费用。Sound 和 ChatGPT 登录状态不用于搜索。已有实例显式指定的服务继续生效。若此前只填了 Tavily 密钥，升级后要继续用它，请明确设置 `web_search_provider=tavily`。也可选择 `deepseek` 并配置 `deepseek_search_api_key`。图片检索仍使用各自的服务。
 
 仅需要收到请求时才搜索，可省略最后一行。自主探索依赖自主查看、便签和兴趣探索开关，会产生后台请求。默认参考本群话题提取的公开概念，可能将选出的查询交给搜索服务。设置 `initiative_discovery_community_enabled=false` 可关闭群聊主题和分享反馈对公开探索的引导。
 

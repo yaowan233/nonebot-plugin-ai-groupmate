@@ -1,6 +1,8 @@
 """Keep a queued turn attached to its actual speaker and transport message."""
 
 import json
+from functools import lru_cache
+from dataclasses import field, dataclass
 from collections.abc import Sequence
 
 from nonebot.adapters import Event
@@ -86,11 +88,51 @@ def is_one_to_one_exchange(history: Sequence[ChatHistorySchema], user_id: str, *
                 all(str(row.user_id) == str(user_id) for row in after))
 
 
+GATE_HISTORY_LIMIT = 32
+GATE_SEED = 12
+
+
+@dataclass
+class GateWindow:
+    """Only hold a cursor and outcomes. Text always comes from the current scoped DB snapshot."""
+
+    first: int | None = None
+    last: int = -1
+    handling: dict[int, str] = field(default_factory=dict)
+
+    def select(self, rows: list[ChatHistorySchema]) -> list[ChatHistorySchema]:
+        if not rows:
+            return []
+        start = next((i for i, row in enumerate(rows) if row.msg_id == self.first), None)
+        selected = rows[start:] if start is not None else rows[-GATE_SEED:]
+        # Compact in blocks, not by one message on every request. Updating a
+        # queued older turn must not roll the room's live cursor backwards.
+        if (len(selected) > GATE_HISTORY_LIMIT or sum(min(600, len(r.content)) for r in selected) > 9000
+                or (rows[-1].created_at - selected[0].created_at).total_seconds() > 3600):
+            selected = rows[-GATE_SEED:]
+        if rows[-1].msg_id >= self.last:
+            self.first, self.last = selected[0].msg_id, selected[-1].msg_id
+            self.handling = {mid: value for mid, value in self.handling.items() if mid >= self.first}
+        return selected
+
+    def record(self, mid: int, status: str) -> None:
+        if self.first is not None and mid >= self.first:
+            self.handling[mid] = status
+            if len(self.handling) > GATE_HISTORY_LIMIT:
+                self.handling.pop(min(self.handling))
+
+
+@lru_cache(maxsize=512)
+def gate_window(key: tuple[str, str]) -> GateWindow:
+    return GateWindow()
+
+
 def build_turn_context(
     history: Sequence[ChatHistorySchema], *, user_id: str, user_name: str | None,
     current_text: str, message_id: str | None = None,
     continuous: bool = False, observation: bool = False,
-    resolver: TurnHistoryResolver | None = None,
+    resolver: TurnHistoryResolver | None = None, interaction: dict | None = None,
+    window_key: tuple[str, str] | None = None,
 ) -> str:
     """Explicit roles distinguish our Bot from every other conversation party."""
     resolver = resolver or TurnHistoryResolver()
@@ -98,7 +140,8 @@ def build_turn_context(
     if current is not None and not current_text:
         current_text = resolver.metadata(current)[2] if current.content_type == "text" else "[图片或其他媒体]"
     participants = {row.user_id: row.user_name for row in bound[-12:] if row.content_type != "bot"}
-    if continuous and current is not None:
+    window = gate_window(window_key) if window_key else None
+    if continuous and current is not None and (not window or window.first is None):
         current_index = bound.index(current)
         previous = next((i for i in range(current_index - 1, -1, -1) if bound[i].content_type != "bot"), None)
         if previous is not None and previous < current_index - 1 and bound[previous].user_id == user_id:
@@ -108,19 +151,45 @@ def build_turn_context(
             while previous > 0 and bound[previous - 1].user_id == user_id and own_ids and own_ids & resolver.ids(bound[previous - 1]):
                 previous -= 1
             bound = bound[previous:]
-    turns = []
-    for row in bound[-12:]:
+    turns: list[dict] = []
+    for row in (window.select(bound) if window else bound[-GATE_SEED:]):
         own_id, reply_id, body = resolver.metadata(row)
-        turns.append({"message_id": own_id, "speaker_id": row.user_id, "speaker_name": row.user_name,
-                      "role": "self_bot" if row.content_type == "bot" else "other_participant",
-                      "reply_to": reply_id, "text": body[:600] if row.content_type != "image" else "[图片]"})
+        # Each name appears once, even in a long exchange. Anonymous participant
+        # rows carry no redundant role, empty reply ID or duplicate nickname.
+        item = {"message_id": own_id, "speaker_id": row.user_id,
+                "text": body[:600] if row.content_type != "image" else "[图片]"}
+        if row.content_type == "bot":
+            item["role"] = "self_bot"
+        else:
+            participants.setdefault(row.user_id, row.user_name)
+        if reply_id:
+            item["reply_to"] = reply_id
+        turns.append(item)
+        if window and row is not current and row.msg_id in window.handling:
+            turns[-1]["handling"] = window.handling[row.msg_id]
+    if interaction and interaction.get("exchanges"):
+        # A busy room may have pushed the exchange beyond the visible history.
+        # Otherwise a pair of IDs conveys the link without repeating the text.
+        asked = {item["message_id"] for item in turns if item["speaker_id"] == user_id}
+        answered = {item["message_id"] for item in turns if item.get("role") == "self_bot"}
+        pairs = []
+        for pair in interaction["exchanges"]:
+            question, answer = pair.get("question_id"), pair.get("answer_id")
+            if question and answer and question in asked and answer in answered:
+                pairs.append({"question_id": question, "answer_id": answer})
+            else:
+                pairs.append(pair)
+        interaction = {**interaction, "exchanges": pairs}
+    # Keep volatile routing, latest speaker, ages and signals out of the shared prefix.
     return json.dumps({
-        "candidate_reason": "observation" if observation else "recent_conversation" if continuous else "ambient",
-        "participants": participants,
         "recent_messages": turns,
+        "candidate_reason": ("observation" if observation else "signal" if interaction and interaction.get("signal_only")
+                             else "recent_conversation" if continuous else "ambient"),
+        "participants": participants,
+        **({"interaction": interaction} if interaction else {}),
         "latest_message": {"message_id": message_id, "speaker_id": user_id,
                            "speaker_name": user_name or (current.user_name if current else user_id), "text": current_text[:1600]},
-    }, ensure_ascii=False)
+    }, ensure_ascii=False, separators=(",", ": "))
 
 
 def build_current_request_boundary(
@@ -173,7 +242,7 @@ def build_current_request_boundary(
         )
     requester_name = requester_name or "当前触发用户"
 
-    audience_boundary = "" if is_private else "\n【发言对象】这是用户明确开启的连续对话，当前发言是对你说的。\n" if direct_conversation else """
+    audience_boundary = "" if is_private else "\n【发言对象】结合当前对话，当前发言是对你说的。只接本轮，不重复执行历史任务。\n" if direct_conversation else """
 【发言对象】
 - 上面是最新发言，不自动构成给你的请求。先结合对话确认对象；点名或回复其他人、其他Bot且没有邀请你时，调用 finish 保持沉默，不代答、不自我介绍、不反问确认。
 - 输入中发给别人的部分不属于你的任务。之前与你聊过、你刚说过话或这次被调度到，都不能替代当前发言对象的判断。

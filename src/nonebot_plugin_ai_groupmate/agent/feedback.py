@@ -26,7 +26,8 @@ FEEDBACK_WINDOW = timedelta(minutes=10)
 UNWELCOME_PAUSE = timedelta(hours=12)
 RETENTION = timedelta(days=7)
 MAX_LATE_REVIEWS = 3
-PARTICIPATION = {"play": "顺着原话接梗或共同创作", "tried": "实际尝试作品并反馈结果"}
+PARTICIPATION = {"play": "顺着原话接梗或共同创作", "tried": "实际尝试作品并反馈结果",
+                 "request_next": "主动想要新版或续作"}
 MEDIA = {"file": "文件", "voice": "语音", "image": "图片"}
 MODES = {"invite": "主动邀请", "show": "直接展示", "open": "作品中留了能接着玩的一步", "chat": "聊自己的经历"}
 OUTCOMES = {
@@ -541,6 +542,7 @@ def _patterns(history: list[Feedback]) -> dict[str, dict[str, int]]:
         label: {"次数": len(items), "承接": sum(i.outcome == "continued" for i in items),
                 "接着创作": sum(i.participation == "play" for i in items),
                 "动手尝试": sum(i.participation == "tried" for i in items),
+                "主动想看续作": sum(i.participation == "request_next" for i in items),
                 "多人参与": sum(i.participants > 1 for i in items), "聊天继续但没接": sum(i.outcome == "unanswered" for i in items)}
         for label, items in groups.items() if len(items) >= 2
     }
@@ -550,7 +552,7 @@ def _preference(patterns: dict[str, dict[str, int]], label: str) -> int:
     if not (counts := patterns.get(label)):
         return 0
     if counts["承接"] >= 2 and counts["承接"] * 2 >= counts["次数"]:
-        return 2 if counts["接着创作"] + counts["动手尝试"] >= 2 or counts["多人参与"] >= 2 else 1
+        return 2 if counts["接着创作"] + counts["动手尝试"] + counts["主动想看续作"] >= 2 or counts["多人参与"] >= 2 else 1
     return -1 if not counts["承接"] and counts["聊天继续但没接"] >= 2 else 0
 
 
@@ -563,7 +565,10 @@ def proposal_preference(history: list[Feedback], proposal: str) -> int:
     if "同意展示成品" in offer:
         medium = {"svg": "图片", "sound": "语音"}.get(offer.get("格式"), "文件")
     patterns = _patterns(history)
-    return _preference(patterns, medium) + _preference(patterns, MODES[proposal_mode(offer)])
+    latest = next((event for event in history if event.opening and event.title == offer.get("题目")), None)
+    requested = bool(offer.get("版本", 0) > 1 and latest and latest.outcome == "continued"
+                     and latest.participants and latest.participation == "request_next")
+    return int(requested) + _preference(patterns, medium) + _preference(patterns, MODES[proposal_mode(offer)])
 
 
 def caption_budget(history: list[Feedback], median: float | None) -> int:
@@ -592,4 +597,5 @@ def feedback_context(history: list[Feedback], *, with_replies: bool = False) -> 
             "保留自己的兴趣，换个角度或表达方式试试。没人接就多听一阵，别重问，明确叫停就放下。"
             "只回答问题无需追着再问。多人自发参与、有人来回继续时可顺着他们真正感兴趣的部分往下玩。"
             "接梗时给人留接下去的空白，有人亲手试过时优先回应实际体验、修改作品。"
+            "明确索要续作时，看看是哪一版的哪个细节让人还想玩，自己也有兴趣再做，不当成委托或发言许可。"
             "别从一两次反应推断全群喜好，也别照搬成功过的句子。\n" + json.dumps(examples, ensure_ascii=False))

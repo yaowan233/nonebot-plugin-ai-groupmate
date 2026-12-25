@@ -12,7 +12,7 @@
 
 本地核查结果：
 
-- 通用 `search_web` 使用 Tavily basic 搜索，最多返回 3 条结果，每条 `content` 最多保留 1200 字符；当前工具接口没有打开指定 URL、跟进正文链接、分页读取全文的操作。[搜索实现](../src/nonebot_plugin_ai_groupmate/agent/common_tools.py)
+- 通用 `search_web` 默认使用 OpenAI Responses API 的 `web_search` 和 `gpt-6.3-astra`，也支持 Tavily 和 DeepSeek。最多返回 3 条结果，每条摘要保留至多 1200 字符。[搜索实现](../src/nonebot_plugin_ai_groupmate/agent/common_tools.py)
 - 已有图片下载预览及音视频读取工具，但它们面向专门的消息/媒体流程，不是通用 PDF、CSV、Excel、Word 文件的下载与解析工具。[图片工具](../src/nonebot_plugin_ai_groupmate/agent/image_search_tools.py)、[媒体工具](../src/nonebot_plugin_ai_groupmate/agent/media_tools.py)
 - 代码支持可选的千问官方 `web_extractor`，默认工具白名单为空，是否启用取决于部署配置和服务商。这条可选路径不能替代跨模型通用的文件工作区。[配置](../src/nonebot_plugin_ai_groupmate/config.py)
 - 当前千问代码解释器包装接收 `task` 文本并返回文本；本地未见把下载文件、平台附件与解释器产物统一接通的通用文件接口。[解释器包装](../src/nonebot_plugin_ai_groupmate/agent/qwen_responses_tools.py)

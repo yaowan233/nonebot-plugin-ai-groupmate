@@ -4,6 +4,7 @@ import re
 from typing import Any
 
 import httpx
+from nonebot import logger
 
 from ..config import ScopedConfig
 
@@ -56,6 +57,12 @@ async def classify(cfg: ScopedConfig, policy: str, context: str) -> dict[str, An
     )
     response.raise_for_status()
     result = response.json()
+    usage = result.get("usage") if isinstance(result, dict) else None
+    if isinstance(usage, dict) and isinstance(usage.get("input_tokens"), int):
+        details = usage.get("input_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
+        logger.info(f"[Gatekeeper Token] provider=decisions 输入={usage['input_tokens']}"
+                    + (f" 缓存命中={cached}" if isinstance(cached, int) else ""))
     answers = result.get("answers") if isinstance(result, dict) else None
     if not isinstance(answers, list) or len(answers) != 1 or not isinstance(answers[0], dict):
         raise ValueError("Invalid Decisions answer")

@@ -137,7 +137,7 @@ async def test_search_web_reports_missing_configuration_without_calling_provider
         "ok": False,
         "status": "failed",
         "reason_code": "not_configured",
-        "message": "没有配置 Tavily API Key，无法进行联网搜索。",
+        "message": "没有配置 OpenAI API Key，无法进行联网搜索。",
         "retryable": False,
     }
 

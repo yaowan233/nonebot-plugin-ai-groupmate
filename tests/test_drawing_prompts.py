@@ -97,11 +97,15 @@ async def test_technical_hints_follow_the_actual_options(monkeypatch, tmp_path):
     assert animation.kwargs["size"] == "auto"
 
 
-async def test_static_models_only_suggest_available_options(monkeypatch, tmp_path):
-    _, _, _, _, tool, _ = tool_fixture(monkeypatch, tmp_path)
+@pytest.mark.parametrize("martllm", [False, True])
+async def test_static_models_only_suggest_available_options(monkeypatch, tmp_path, martllm):
+    from nonebot_plugin_ai_groupmate.agent.image_generation import MARTLLM_SUNBURST
+
+    kwargs = {"image_generation_model": MARTLLM_SUNBURST} if martllm else {}
+    _, _, _, _, tool, _ = tool_fixture(monkeypatch, tmp_path, **kwargs)
     assert "output_format=gif" not in tool.description
     assert "markup_file_id" not in tool.description
-    assert "transparent_background=true" in tool.description
+    assert ("transparent_background=true" in tool.description) == (not martllm)
 
 
 async def test_guidance_cannot_replace_empty_or_truncate_long_requests(monkeypatch, tmp_path):
