@@ -103,7 +103,9 @@ async def test_static_models_only_suggest_available_options(monkeypatch, tmp_pat
 
     kwargs = {"image_generation_model": MARTLLM_SUNBURST} if martllm else {}
     _, _, _, _, tool, _ = tool_fixture(monkeypatch, tmp_path, **kwargs)
-    assert "output_format=gif" not in tool.description
+    # Still-only providers edit a contact sheet, but cannot generate new animations.
+    assert "编辑已有动图传 output_format=gif 和 base_image=原始 GIF" in tool.description
+    assert "可选 2-16 帧" not in tool.description
     assert "markup_file_id" not in tool.description
     assert ("transparent_background=true" in tool.description) == (not martllm)
 

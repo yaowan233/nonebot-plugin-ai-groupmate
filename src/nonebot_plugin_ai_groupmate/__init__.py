@@ -89,6 +89,7 @@ from .runtime_config import (
     load_runtime_config_overrides,
 )
 from .agent.discovery import discover_interests
+from .agent.originals import attachment_candidate
 from .forward_message import format_forward_reference_markers
 from .group_api_relay import delete_expired_pending_group_configs
 from .message_rollout import message_pilot_enabled
@@ -2539,6 +2540,9 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                 )
             )
             if turn and "quote" in turn.cues and reply_to_id:
+                if plugin_config.agent_file_tools_enabled and not (proactive_reaction_only or proactive_meme_only or proactive_observation):
+                    turn = replace(turn, attachment=await attachment_candidate(history_session, turn, adapter_name(bot)))
+                    rounds.current.set(turn)
                 quoted = await load_replied_message_histories(history_session, session.scene.id, reply_to_id)
                 if quoted:
                     source = quoted[0]
@@ -2663,6 +2667,11 @@ async def handle_reply_request(request: ReplyRequest) -> None:
             )
             if action == "skip":
                 return
+            if action == "resume":
+                if not turn or not rounds.claim_attachment(scope, turn, _thread_minutes()):
+                    return
+                turn = replace(turn, resuming=True)
+                rounds.current.set(turn)
             direct_conversation = action == "fallback"
             if action == "prepare":
                 if (not turn or not turn.previous or turn.previous.signal == "end"

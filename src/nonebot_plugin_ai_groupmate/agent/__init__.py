@@ -58,6 +58,7 @@ from .delivery import OutboundIdentity
 from .reaction import is_onebot_context, create_reaction_tool
 from .admission import FLASH_POLICY, Action, parse_intent, flash_context, admitted_action
 from .decisions import classify as classify_decisions, close_client as close_decisions_client
+from .originals import open_attachment
 from .tts_tools import wants_voice, create_voice_tool
 from .chat_style import load_group_style_context, build_group_style_context
 from .file_tools import FILE_TOOLS_PROMPT, create_file_tools
@@ -1190,6 +1191,8 @@ async def create_chat_graph(
     resolved_platform = adapter_name(bot) if bot is not None else platform_override or "unknown"
     chat_config = _turn_chat_config(session_id, str(user_id), is_private, plan)
     incoming_turn = current_turn.get()
+    continuation = (incoming_turn.attachment if incoming_turn and incoming_turn.resuming and incoming_turn.signal_only
+                    and incoming_turn.key == (str(bot_id), session_id, str(user_id)) and not is_private and not proactive_observation else None)
     if incoming_turn and incoming_turn.prepare_only:
         # No delivery, external actions, plugins, or side-effect metadata in this graph.
         # Even a model that emits prose or hallucinates a sender cannot publish it.
@@ -1477,6 +1480,8 @@ async def create_chat_graph(
             current_request_text = ""
     if len(current_input_batch.get()) > 1:
         current_request_text = "\n".join(text for _, text in current_input_batch.get() if text)
+    if continuation:
+        current_request_text = continuation.request
     explicit_web_image_search = is_explicit_web_image_search_request(
         current_request_text, has_image_context=bool(reply_to_id)
     )
@@ -1862,7 +1867,8 @@ async def create_chat_graph(
     file_tools = (
         create_file_tools(
             db_session, session_id, request_id,
-            root=plugin_data_dir / "agent_files",
+            root=plugin_data_dir / "agent_files", pic_dir=pic_dir,
+            platform=resolved_platform if message_pilot else "", continuation=continuation,
             user_id=str(user_id), bot_id=str(bot_id or plugin_config.bot_name),
             is_private=is_private, bot_name=plugin_config.bot_name, send_target=send_target,
             group_members=member_snapshot,
@@ -1877,7 +1883,7 @@ async def create_chat_graph(
         else []
     )
     file_delivery_tools = [item for item in file_tools if item.name == "send_file"]
-    deferred_file_tools = [item for item in file_tools if item.name != "send_file"]
+    deferred_file_tools = [item for item in file_tools if item.name not in {"send_file", "get_original", "transform_gif"}]
     ordered_reply_tools = (create_ordered_reply_tool(
         db_session, session_id, request_id, workspace=pilot_workspace, pic_dir=pic_dir,
         approved_meme_ids=approved_meme_ids, send_target=send_target, bot_name=plugin_config.bot_name,
@@ -1909,7 +1915,7 @@ async def create_chat_graph(
         image_generation_tools = [create_image_generation_tool(
             db_session, session_id, request_id, config=plugin_config,
             reviewer=ReviewModel(chat_config, model),
-            workspace=drawing_workspace, artworks=artworks,
+            workspace=drawing_workspace, artworks=artworks, continuation=continuation,
             pic_dir=pic_dir,
             current_user_id=str(user_id), group_members=member_snapshot, interface=interface if not is_private else None,
             background=background_drawing, bot_id=str(bot_id or ""), bot_name=plugin_config.bot_name,
@@ -1953,6 +1959,10 @@ async def create_chat_graph(
             config=plugin_config, platform=resolved_platform, is_private=is_private, artworks=artworks,
         )
         system_prompt += "\n需要查看历史图片时，用 view_history_image 读取近期消息引用中的消息 ID 或历史查询的 msg_id。"
+        if file_tools:
+            system_prompt += ("\n改文件、加工图片或动图需要原件时直接用 get_original，recent 查候选，replied 取引用，current 取本条；"
+                              "更多文件操作见 file_tools。必须实际查找或读取后才判断能否处理。不要把预览、登记、没加载技能当成原件不可用。"
+                              "有多种明确来源可以交叉核对，确认都不可用才请对方补发。")
     contact_tools = []
     if task_tools and bot is not None and interface is not None:
         contact_tools = create_contact_tools(db_session, session_id, request_id, str(user_id), interface, bot,
@@ -2018,6 +2028,7 @@ async def create_chat_graph(
             structured_messages=structured_messages,
         ),
         *file_delivery_tools,
+        *(item for item in file_tools if item.name in {"get_original", "transform_gif"}),
         *sound_tools,
         *image_generation_tools,
         *drawing_management_tools,
@@ -2083,7 +2094,14 @@ async def create_chat_graph(
     if has_admin_permission:
         tools_by_skill["moderation_tools"] = [mute_tool]
 
-    if proactive_observation or (incoming_turn and incoming_turn.signal_only):
+    original_context = (await open_attachment(continuation, next(item for item in file_tools if item.name == "get_original"))
+                        if continuation and file_tools else "")
+    if continuation and file_tools:
+        # A verified supply is narrowly scoped. No code, deletion, web, scheduler, contacts or skill loader.
+        base_agent_tools = [reply_tool, finish, *file_tools, *image_generation_tools]
+        tools_by_skill = {}
+        direct_responses_builtin_tools = []
+    elif proactive_observation or (incoming_turn and incoming_turn.signal_only):
         # A look or a bare signal cannot authorize commands from old chat,
         # schedule follow-up checks, or acquire unrelated tools in this mode.
         base_agent_tools = [reply_tool, finish]
@@ -2154,7 +2172,7 @@ async def create_chat_graph(
             kept_dynamic_context_parts.append(public_notes)
     dynamic_context = "\n\n".join(kept_dynamic_context_parts)
     dynamic_context = "\n\n".join(part for part in (dynamic_context, memory_context, task_context, review_context, jargon_context,
-                                                   artwork_context(artworks), round_context) if part)
+                                                   artwork_context(artworks), round_context, original_context) if part)
     system_messages = build_system_messages(
         stable_system_prompt,
         use_cache_control=_use_explicit_prompt_cache(chat_config),

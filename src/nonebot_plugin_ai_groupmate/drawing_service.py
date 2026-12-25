@@ -14,10 +14,11 @@ from .config import ScopedConfig
 from .participation import delivery_context
 from .agent.delivery import PublishedImage, OutboundIdentity, send_and_finalize
 from .drawing_runner import DrawingDelivery, DrawingPreflightFailed, DrawingGenerationRejected, DrawingCancelledBeforeProvider, DrawingDeliveryPreflightFailed
+from .agent.animation import make_edit, reassemble
 from .message_metadata import is_reliable_platform_id
 from .agent.reply_tools import image_reply_rows, compose_image_reply
 from .agent.file_workspace import FileTaskError, FileWorkspace
-from .agent.image_generation import ImageGenerationError, request_image, prepare_markup, prepare_reference, resolve_image_credentials
+from .agent.image_generation import GeneratedImage, ImageGenerationError, request_image, prepare_markup, prepare_reference, resolve_image_credentials
 
 
 def endpoint_hash(endpoint: str) -> str:
@@ -43,9 +44,16 @@ async def generate_job(job: DrawingJob, *, root: Path, config: ScopedConfig) -> 
     workspace = workspace_for_job(root, job)
     references = []
     options = dict(job.image_options or {})
+    animation = None
+    edit_gif = options.pop("animation_edit", False)
+    if edit_gif and not job.reference_file_ids:
+        raise DrawingPreflightFailed("reference_unavailable")
     try:
         for file_id in job.reference_file_ids:
             data = await asyncio.to_thread(workspace.read, file_id)
+            if edit_gif and not references:
+                animation = await asyncio.to_thread(make_edit, data)
+                data = animation.sheet
             references.append(await asyncio.to_thread(prepare_reference, data))
         markup_file_id = options.pop("markup_file_id", None)
         if markup_file_id:
@@ -84,7 +92,11 @@ async def generate_job(job: DrawingJob, *, root: Path, config: ScopedConfig) -> 
                 raise DrawingGenerationRejected(error.code) from error
             raise
     try:
+        if animation:
+            generated = GeneratedImage(await asyncio.to_thread(reassemble, animation, generated.data), generated.usage, "gif")
         await drawing_safety.review_result(cfg, generated, primary=primary)
+    except FileTaskError as error:
+        raise DrawingGenerationRejected(error.code) from error
     except drawing_safety.DrawingReviewError as error:
         raise DrawingGenerationRejected(error.code) from error
     try:
@@ -133,8 +145,12 @@ async def deliver_failure_notice(job: DrawingJob) -> DrawingDelivery:
     if job.status == "notifying_failed":
         if job.error_code in drawing_safety.MESSAGES:
             content = drawing_safety.MESSAGES[job.error_code]
+        elif job.error_code == "animation_grid_invalid":
+            content = "重绘后的关键帧顺序或排版对不上，我没法可靠地拼回动图。这次没发图，也不会自动重画。"
+        elif job.error_code == "animation_edit_failed":
+            content = "收到了重绘结果，但合成 GIF 失败了。这次没有发图，我不会自动重画。"
         elif job.error_code == "reference_unavailable":
-            content = "参考图现在读不到了，可以重新发一下吗？"
+            content = "后台没能读取这次保存的参考图。原消息或工作区可能还有原件，可以继续从那里找。"
         elif job.error_code == "workspace_full":
             content = "图画好了，但工作区满了，能自动清理的旧文件不够，没能保存。我不会自动重画。"
         elif job.error_code == "file_too_large":

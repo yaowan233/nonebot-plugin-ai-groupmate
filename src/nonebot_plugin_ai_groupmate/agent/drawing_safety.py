@@ -15,6 +15,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_community.callbacks.manager import openai_callback_var
 
 from ..config import ScopedConfig
+from .animation import MAX_FRAMES
 from .chatgpt_plan import ChatGPTPlan, background_plan, simulation_plan
 from .image_generation import MAX_IMAGE_PIXELS, GeneratedImage, ImageGenerationError
 from ..group_model_config import resolve_session_chat_config
@@ -86,28 +87,35 @@ def reject_obvious_request(*texts: str) -> None:
         raise DrawingReviewError("drawing_request_blocked")
 
 
-def _preview(data: bytes) -> str:
-    """Strip metadata. Include every frame of a generated GIF in a bounded contact sheet."""
+def _previews(data: bytes) -> list[str]:
+    """Show every output frame to the reviewer, at most 16 frames per sheet."""
+    pages = []
     with Image.open(io.BytesIO(data)) as source:
         frames = getattr(source, "n_frames", 1)
-        if frames > 16 or source.width * source.height * frames > MAX_IMAGE_PIXELS:
+        if frames > MAX_FRAMES or source.width * source.height * frames > MAX_IMAGE_PIXELS:
             raise ValueError("unsupported review image")
-        cols = min(4, frames)
+        size = source.size
         side = 896 if frames == 1 else 384
-        canvas = None
-        for i in range(frames):
-            source.seek(i)
-            frame = ImageOps.exif_transpose(source)
-            frame.thumbnail((side, side))
-            frame = frame.convert("RGBA")
+        for start in range(0, frames, 16):
+            count = min(16, frames - start)
+            cols = min(4, count)
+            canvas = None
+            for i in range(count):
+                source.seek(start + i)
+                if source.size != size:
+                    raise ValueError("inconsistent animation dimensions")
+                frame = ImageOps.exif_transpose(source)
+                frame.thumbnail((side, side))
+                frame = frame.convert("RGBA")
+                if canvas is None:
+                    canvas = Image.new("RGB", (cols * frame.width, ((count + cols - 1) // cols) * frame.height), "white")
+                canvas.paste(frame, ((i % cols) * frame.width, (i // cols) * frame.height), frame)
             if canvas is None:
-                canvas = Image.new("RGB", (cols * frame.width, ((frames + cols - 1) // cols) * frame.height), "white")
-            canvas.paste(frame, ((i % cols) * frame.width, (i // cols) * frame.height), frame)
-        if canvas is None:
-            raise ValueError("empty image")
-        buf = io.BytesIO()
-        canvas.save(buf, "JPEG", quality=87)
-        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+                raise ValueError("empty image")
+            buf = io.BytesIO()
+            canvas.save(buf, "JPEG", quality=87)
+            pages.append("data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"))
+    return pages
 
 
 @dataclass(frozen=True, repr=False)
@@ -172,7 +180,8 @@ async def _review(config: ScopedConfig, description: str, images: list[bytes], *
     try:
         blocks: list[str | dict[str, Any]] = [{"type": "text", "text": description}]
         for data in images:
-            blocks.append({"type": "image_url", "image_url": {"url": await asyncio.to_thread(_preview, data)}})
+            for uri in await asyncio.to_thread(_previews, data):
+                blocks.append({"type": "image_url", "image_url": {"url": uri}})
         messages: list[SystemMessage | HumanMessage] = [
             SystemMessage(content=_POLICY + "\n" + (_OUTPUT if output else _INPUT)), HumanMessage(content=blocks),
         ]

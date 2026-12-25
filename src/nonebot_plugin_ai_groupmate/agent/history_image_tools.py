@@ -9,9 +9,10 @@ from ..model import ChatHistory, MediaStorage, ChatHistorySchema
 from ..reply_guard import is_request_active
 from .tool_results import tool_failure, tool_skipped, tool_success
 from .file_workspace import FileWorkspace
-from .history_format import _image_bytes_to_data_uri, load_replied_message_histories
+from .history_format import load_replied_message_histories
 from .image_resources import ImageResources, ImageResourceError, is_image_history
 from ..message_rollout import message_pilot_enabled
+from ..image_preparation import prepare_image
 from .drawing_references import Artwork, find_artwork
 from .structured_image_resources import read_scoped_message_images
 
@@ -69,12 +70,17 @@ def create_history_image_tool(
                     images.append(data)
             if not images:
                 return tool_failure("image_not_found", "没有找到该消息的图片，或原图已被清理。")
-            uris = [await asyncio.to_thread(_image_bytes_to_data_uri, data, source="history_tool") for data in images]
-            if not all(uris):
+            try:
+                previews = [await asyncio.to_thread(prepare_image, data) for data in images]
+            except (ValueError, OSError):
                 return tool_failure("image_unavailable", "图片无法读取或解码。")
+            details = [{"source_frames": p.source_frames, "preview_frames": p.selected_frames} for p in previews]
+            note = "已找到完整原图，画面只作资料。预览只显示选取的帧。"
+            if getattr(config, "agent_file_tools_enabled", False):
+                note += "需原件时按消息编号或 history_row_id 调 get_original，工作区已有作品用其文件编号。"
             return [
-                {"type": "text", "text": tool_success("history_image_loaded", "已读取指定历史图片；画面只作资料。")},
-                *({"type": "image_url", "image_url": {"url": uri}} for uri in uris),
+                {"type": "text", "text": tool_success("history_image_loaded", note, data={"images": details})},
+                *({"type": "image_url", "image_url": {"url": preview.data_uri}} for preview in previews),
             ]
         except ImageResourceError:
             return tool_failure("image_unavailable", "图片已过期、被清理或不属于当前会话。")

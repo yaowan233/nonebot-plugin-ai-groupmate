@@ -14,6 +14,8 @@ from nonebot_plugin_uninfo import SceneType, QryItrface
 from . import drawing_safety
 from ..model import MediaStorage
 from ..config import ScopedConfig
+from .animation import make_edit, reassemble
+from .originals import AttachmentTask
 from .web_fetch import download_public_url
 from ..concurrency import suspend_reply_for_image
 from ..reply_guard import is_request_active
@@ -24,7 +26,7 @@ from .file_workspace import FileTaskError, FileWorkspace
 from .history_format import is_image_history, fallback_qq_avatar_url, published_image_file_id, load_replied_message_histories
 from .image_resources import ImageResources, ImageResourceError
 from ..message_rollout import message_pilot_enabled
-from .image_generation import MAX_IMAGE_BYTES, MARTLLM_SUNBURST, MARTLLM_SUNBURST_EDIT, ImageGenerationError, request_image, prepare_markup, prepare_reference, image_model_for_request, resolve_image_credentials
+from .image_generation import MAX_IMAGE_BYTES, MARTLLM_SUNBURST, MARTLLM_SUNBURST_EDIT, GeneratedImage, ImageGenerationError, request_image, prepare_markup, prepare_reference, image_model_for_request, resolve_image_credentials
 from .drawing_references import Artwork, ImageInput, select_images, bind_deliveries, recent_artworks, reference_failure
 from .structured_image_resources import read_scoped_message_images
 
@@ -37,6 +39,7 @@ _DRAWING_GUIDE = drawing_safety.GUIDE + """
 - 单张多格与多张独立成图区分开，只有明确要多张才分别生成，每轮最多 3 次。同系列保持特征一致，连续改图用上次成品，失败不自动重画。
 - 按本轮意图分清底图和素材。要保留并修改的画面只填 base_image。续改上一张用 previous，指定旧版用作品编号。引用图可能只是外形或画风素材，也可能本身就是底图。不要把新上传的素材当作底图，也不要给独立新作带上旧图。
 - 当前消息中的图片用 current，引用图用 replied。纯文字指令没有 current 图片。历史图用完整消息 ID（保留负号）。先核对近期作品，不确定用 view_history_image 看图。按实际顺序说明每张素材用途、修改范围和保留项。
+- 修改现有 GIF 要保留动态时用 output_format="gif" 和 base_image，先用 get_original 取到原件，再传 file:文件编号。可另给外观参考。系统将联合重绘关键帧并根据原片运动逐帧合成，不能承诺每帧独立重画或完全一致。不要把预览拼图当原件。裁剪、调色、变速等精确操作优先用 transform_gif，无需绘图。
 - 静态创作中，用户要求找参考图，或需要还原拿不准的角色服装、物品外形且手头缺图时，加载 web_image_tools 搜图并预览。选好后加载 file_tools，用 fetch_url(url=候选图片直链, read_preview=false) 下载原图，把返回的 file_id 放进 reference_file_ids。
   查找失败时先核对工具返回的候选、绘图记录和文件列表。仅在确认尚未提交时纠正引用；多个可能版本先问选哪张，确认原图已不可用才请对方补图。普通原创无需搜图。
 """
@@ -59,7 +62,7 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                                  current_user_id: str | None = None, group_members: list[Any] | None = None, interface: QryItrface | None = None,
                                  background: bool = False, bot_id: str = "", bot_name: str = "bot", platform: str = "", is_private: bool = False,
                                  request_text: str = "", reviewer: drawing_safety.ReviewModel | None = None,
-                                 artworks: tuple[Artwork, ...] | None = None):
+                                 artworks: tuple[Artwork, ...] | None = None, continuation: AttachmentTask | None = None):
     config = config.model_copy(deep=True)
     results: dict[str, str] = {}
     sync_turn_id = uuid4().hex
@@ -153,7 +156,12 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
         except ImageGenerationError as error:
             return await failed(error.code, str(error))
         avatar_ids = list(dict.fromkeys(str(current_user_id or "") if uid == "current" else uid.strip() for uid in (reference_user_ids or [])))
+        if continuation and (not base_image or not sources or avatar_ids or markup_file_id or defer_delivery or any(
+                source.kind != "file" or not continuation.permits(source.key) for source in sources)):
+            return tool_failure("outside_task", "只能用本次任务已取回的原件，底图传 base_image=file:文件编号。")
         has_references = bool(sources or avatar_ids)
+        edit_gif = output_format == "gif" and bool(base_image)
+        animation = None
         if purpose in {"local_edit", "style_transfer", "composite"} and not has_references:
             return await failed("reference_not_found", "本次编辑缺少图片。")
         if output_format == "gif" and not size_explicit:
@@ -163,24 +171,30 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
         options = {key: value for key, value in {"complexity": complexity, "output_format": output_format if output_format != "png" else None,
                                                   "frame_count": frame_count, "frame_duration_ms": frame_duration_ms,
                                                   "markup_file_id": markup_file_id}.items() if value is not None}
+        if edit_gif:
+            if transparent_background or markup_file_id or frame_count is not None or frame_duration_ms is not None or size_explicit:
+                return tool_failure("invalid_animation_options", "动图编辑保留原尺寸、帧数、时长和透明区，不传标注或新动画参数。")
+            options.pop("output_format")
         if (complexity not in {None, "low", "medium", "high"} or output_format not in {"png", "gif"}
-                or (output_format == "gif" and (has_references or transparent_background or markup_file_id))
+                or (output_format == "gif" and not edit_gif and (has_references or transparent_background or markup_file_id))
                 or (markup_file_id is not None and (not markup_file_id or not has_references))
                 or (output_format != "gif" and (frame_count is not None or frame_duration_ms is not None))
                 or (frame_count is not None and (type(frame_count) is not int or not 2 <= frame_count <= 16))
                 or (frame_duration_ms is not None and (type(frame_duration_ms) is not int or not 20 <= frame_duration_ms <= 2000))
                 or (options and not config.image_generation_model.startswith("gpt-image-2.6-"))):
-            return tool_failure("invalid_image_arguments", "当前模型或参数不支持此绘图方式；动态 GIF 暂不支持参考图修改。")
+            return tool_failure("invalid_image_arguments", "当前模型或参数不支持此绘图方式。编辑已有动图须将原 GIF 传为 base_image。")
         if not prompt or len(prompt) > 32000 or size not in {"1024x1024", "1536x1024", "1024x1536", "auto"}:
             return tool_failure("invalid_image_arguments", "请提供 1 到 32000 字描述以及支持的图片尺寸。")
         if len(sources) + len(avatar_ids) > 4:
             return tool_failure("too_many_references", "每次最多使用 4 张参考图。")
-        enriched = compose_image_prompt(prompt, purpose, transparent=transparent_background, animated=output_format == "gif", markup=bool(markup_file_id))
+        enriched = compose_image_prompt(prompt, purpose, transparent=transparent_background, animated=output_format == "gif" and not edit_gif, markup=bool(markup_file_id))
         if base_image and purpose:
             enriched += "\n第1张是要修改的底图，保留未指定改动的部分。后续图片仅按要求提供参考素材。"
         if len(enriched) <= 32000:
             prompt = enriched
         fingerprint_parts = [prompt, sources, avatar_ids, size, transparent_background]
+        if edit_gif:
+            fingerprint_parts.append("edit_gif")
         if options:
             fingerprint_parts.append(options)
         if defer_delivery:
@@ -208,6 +222,13 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                     if len(references) + len(images) + len(avatar_ids) > 4:
                         raise ImageResourceError("too_many")
                     for data in images:
+                        if role == "base" and edit_gif:
+                            animation = await asyncio.to_thread(make_edit, data)
+                            data = animation.sheet
+                            size = animation.size
+                            prompt = animation.instruction() + "\n" + prompt
+                            if len(prompt) > 32000:
+                                raise FileTaskError("invalid_image_arguments", "请缩短动画编辑描述。")
                         references.append(await asyncio.to_thread(prepare_reference, data))
                         labels.append(label)
                 except ImageResourceError as error:
@@ -272,6 +293,10 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
 
                     reference_ids = []
                     for index, (data, suffix, mime) in enumerate(references):
+                        if index == 0 and animation:
+                            # Freeze the complete original, never just the preview or first frame.
+                            data, suffix, mime = animation.source.data, "gif", "image/gif"
+                            options["animation_edit"] = True
                         source_key = "drawing-reference:" + hashlib.sha256(
                             f"{request_id}:{fingerprint}:{index}".encode()).hexdigest()
                         artifact = await asyncio.to_thread(workspace.save, data, f"reference-{index}.{suffix}",
@@ -310,10 +335,16 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
                                       transparent_background=transparent_background, **request_options),
                         timeout=config.image_generation_timeout_seconds,
                     )
+                if animation:
+                    generated = GeneratedImage(await asyncio.to_thread(reassemble, animation, generated.data), generated.usage, "gif")
                 await drawing_safety.review_result(config, generated, primary=primary)
+                if not await active():
+                    return tool_skipped("request_expired", "这轮请求已结束，未交付绘图。")
             artifact = await asyncio.to_thread(workspace.save, generated.data, f"gpt-image.{generated.output_format}",
                                                content_type=f"image/{generated.output_format}",
                                                source_key=f"drawing-sync:{platform}:{sync_turn_id}:{uuid4().hex}")
+            if continuation:
+                continuation.outputs.add(artifact.file_id)
             result = tool_success("image_generated", "图已经生成并保存，还没发出去；用 send_file(as_image=true) 发给对方，不用重新生成。", data={**artifact.public(), "model": model, "usage": generated.usage})
             results[fingerprint] = result
             return result
@@ -341,5 +372,7 @@ def create_image_generation_tool(db_session, session_id: str, request_id: str | 
             )
         else:
             generate_image.description += "\n当前仅支持静态图，不支持动态 GIF、标注层或 complexity。"
+    generate_image.description += ("\n以上动图限制仅指新建。编辑已有动图传 output_format=gif 和 base_image=原始 GIF，"
+                                   "可另传参考图。不传尺寸帧数，自动逐帧合成，保留原时序。")
     generate_image.metadata = {"image_generation_timeout_seconds": config.image_generation_timeout_seconds + 35}
     return generate_image
