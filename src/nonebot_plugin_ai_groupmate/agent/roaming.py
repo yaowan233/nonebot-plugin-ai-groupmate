@@ -71,6 +71,7 @@ async def perceive(blocks: list[dict]) -> str:
     """An isolated multimodal read, with no tools, account identity, memory or room context."""
     from . import get_chat_model, get_vision_model
     from .media_tools import _response_text
+    from .chatgpt_plan import ChatGPTPlan
 
     speech = blocks[0]["type"] == "input_audio"
     instruction = ("只转写能听清的讲话，不输出歌词或猜声音来源。" if speech else
@@ -81,7 +82,9 @@ async def perceive(blocks: list[dict]) -> str:
         try:
             model = factory()
             if model is not None:
-                result = await asyncio.wait_for(model.ainvoke(messages, max_tokens=420), 18)
+                # The subscription client only accepts messages. API clients also accept an output limit.
+                request = model.ainvoke(messages) if isinstance(model, ChatGPTPlan) else model.ainvoke(messages, max_tokens=420)
+                result = await asyncio.wait_for(request, 18)
                 if text := _response_text(result):
                     return text
         except Exception:

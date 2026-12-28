@@ -252,6 +252,27 @@ async def test_media_attempts_are_bounded_including_failure_and_do_not_require_p
     assert fetch.await_count == 3
 
 
+async def test_public_preview_uses_chatgpt_plan_before_optional_vision_model(monkeypatch):
+    from langchain_core.messages import AIMessage
+
+    from nonebot_plugin_ai_groupmate import agent
+    from nonebot_plugin_ai_groupmate.agent.roaming import perceive
+    from nonebot_plugin_ai_groupmate.agent.chatgpt_plan import ChatGPTPlan
+
+    block = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AQ=="}}
+    seen = []
+
+    async def recognize(self, messages):
+        seen.append(messages[0].content[-1])
+        return AIMessage(content="画面里只有一座桥")
+
+    monkeypatch.setattr(ChatGPTPlan, "ainvoke", recognize)
+    monkeypatch.setattr(agent, "get_chat_model", lambda: ChatGPTPlan("test"))
+    monkeypatch.setattr(agent, "get_vision_model", lambda: pytest.fail("unexpected fallback"))
+    assert await perceive([block]) == "画面里只有一座桥"
+    assert seen == [block]
+
+
 async def test_visual_model_fallback_only_gets_media_without_private_context(monkeypatch):
     from types import SimpleNamespace
 
