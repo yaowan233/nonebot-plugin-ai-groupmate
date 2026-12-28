@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessage
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
 
 class Explorer:
@@ -13,6 +14,7 @@ class Explorer:
         self.schemas = []
 
     def bind_tools(self, tools):
+        tools = [t if isinstance(t, dict) else convert_to_openai_tool(t) for t in tools]
         self.tools.append({t["function"]["name"] for t in tools})
         self.schemas.append({t["function"]["name"]: t["function"]["parameters"] for t in tools})
         return self

@@ -2,7 +2,7 @@
 
 import time
 import asyncio
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import field, replace, dataclass
@@ -12,6 +12,9 @@ from nonebot_plugin_uninfo import Uninfo, QryItrface
 
 from .message_batching import current_input_batch
 from .message_metadata import is_reliable_platform_id
+
+if TYPE_CHECKING:
+    from .agent.sharing import Opening
 
 current_transport_message_id: ContextVar[str | None] = ContextVar("current_transport_message_id", default=None)
 
@@ -57,6 +60,7 @@ class ReplyRequest:
     continuation_of: float | None = None
     cues: tuple[Literal["mention", "quote", "poke"], ...] = ()
     cue_revision: str | None = None
+    opening: "Opening | None" = None
 
 
 @dataclass

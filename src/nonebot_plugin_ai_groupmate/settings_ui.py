@@ -18,6 +18,12 @@ SETTING_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             "reply_probability",
             "proactive_observation_enabled",
             "initiative_enabled",
+            "exploration_mode",
+            "exploration_daily_sessions",
+            "exploration_daily_media",
+            "exploration_max_sources",
+            "exploration_daily_shares",
+            "exploration_profile",
             "initiative_bot_ids",
             "agent_event_decisions_enabled",
             "cross_group_proactive_enabled",
@@ -250,6 +256,12 @@ _DIRECT_LABELS = {
     "reply_probability": "主动接话抽样概率（0 关闭）",
     "proactive_observation_enabled": "偶尔主动查看群聊",
     "initiative_enabled": "聊天时参考本群便签和接话反馈",
+    "exploration_mode": "自主浏览与分享",
+    "exploration_daily_sessions": "每账号每天最多浏览轮数",
+    "exploration_daily_media": "每天最多深入查看媒体次数",
+    "exploration_max_sources": "每账号最多关注的来源数",
+    "exploration_daily_shares": "每账号每天最多主动分享次数",
+    "exploration_profile": "可公开的个人兴趣起点（选填）",
     "initiative_bot_ids": "不计入接话反馈的自动账号",
     "agent_event_decisions_enabled": "允许 Agent 自主处理外部事件（含未邀约的好友申请）",
     "cross_group_proactive_enabled": "旧版跨群话题主动推送（已停用）",
@@ -352,6 +364,10 @@ _DIRECT_LABELS = {
     "qwen_token": "旧版 Qwen Token",
 }
 _FIELD_HINTS = {
+    "exploration_mode": "off 关闭。preview 允许联网探索和判断时机，只记录结果。share 还允许在适合的群开启话题。探索使用判断模型和搜索服务，可能计费。",
+    "exploration_daily_media": "每账号每天默认 2 次，每轮最多一次，失败也计入。0 关闭。图片、抽帧或语音可能调用主模型，图片和抽帧可回退到视觉模型。",
+    "exploration_max_sources": "1 到 48，默认 12。包括话题、网页和订阅源。调低后保留已有关注，超额时暂停新增。话题复查计入每日浏览轮数。",
+    "exploration_profile": "只填写可公开的兴趣或偏好，可能用于联网搜索。不要填个人信息、密码或群聊原文。",
     "gatekeeper_provider": "默认使用 Flash 判断接话时机。配置独立密钥后使用 deepseek-flash，也可选择 Decisions 使用 gpt-6-luna。",
     "flash_base_url": "deepseek-flash 使用独立密钥时可留空，自动连接 DeepSeek 官方接口。其他兼容服务请填写对应地址。",
     "decisions_api_key": "留空时复用 OpenAI 官方主模型密钥；主聊天使用其他供应商时需单独配置。",
@@ -468,6 +484,10 @@ def _render_field(
             f'<label class="clear-secret"><input type="checkbox" '
             f'data-clear-secret="{key}" /> 清除此密钥</label>'
         )
+    elif field_name == "exploration_mode":
+        choices = (("off", "关闭"), ("preview", "只浏览和预演"), ("share", "允许自主分享"))
+        options = "".join(f'<option value="{k}" {"selected" if value == k else ""}>{v}</option>' for k, v in choices)
+        control = f'<select data-setting="{key}">{options}</select>'
     elif isinstance(value, bool):
         control = (
             f'<label class="switch"><input type="checkbox" data-setting="{key}" '
@@ -648,7 +668,7 @@ def render_settings_page(
 <body>
   <header><div class="header-inner">
     <div><h1>配置中心</h1><div class="subtitle">环境变量作为默认值，网页保存值作为覆盖项。</div></div>
-    <nav><a href="{escape(group_models_path)}">群聊 API</a><a href="{escape(dashboard_path)}">运行概览</a><button id="logout" type="button">退出</button></nav>
+    <nav><a href="{escape(settings_path)}/exploration">浏览手记</a><a href="{escape(group_models_path)}">群聊 API</a><a href="{escape(dashboard_path)}">运行概览</a><button id="logout" type="button">退出</button></nav>
   </div></header>
   <main>
     <div class="notice">密钥字段不会回显；留空表示保持原值。WebUI 地址、开关和管理密码仍由环境变量控制。</div>

@@ -133,6 +133,7 @@ def build_turn_context(
     continuous: bool = False, observation: bool = False,
     resolver: TurnHistoryResolver | None = None, interaction: dict | None = None,
     window_key: tuple[str, str] | None = None,
+    jargon: str = "",
 ) -> str:
     """Explicit roles distinguish our Bot from every other conversation party."""
     resolver = resolver or TurnHistoryResolver()
@@ -189,6 +190,7 @@ def build_turn_context(
         **({"interaction": interaction} if interaction else {}),
         "latest_message": {"message_id": message_id, "speaker_id": user_id,
                            "speaker_name": user_name or (current.user_name if current else user_id), "text": current_text[:1600]},
+        **({"jargon": jargon} if observation and jargon else {}),
     }, ensure_ascii=False, separators=(",", ": "))
 
 

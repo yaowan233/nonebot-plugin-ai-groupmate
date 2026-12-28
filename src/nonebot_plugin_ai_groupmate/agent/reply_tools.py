@@ -9,6 +9,7 @@ from nonebot_plugin_alconna import Target, UniMessage
 
 from ..model import ChatHistory
 from .rounds import record_reply
+from .sharing import current_opening
 from .delivery import OutboundIdentity, send_and_finalize
 from .chat_text import plain_chat_text, wants_original_format
 from ..reply_guard import is_request_active
@@ -17,6 +18,7 @@ from .tool_results import tool_failure, tool_skipped, tool_success, parse_tool_r
 from .outbound_plan import compose_segments
 from ..participation import group_delivery_allowed
 from .schedule_tools import _create_task, resolve_promise
+from ..runtime_config import get_runtime_config
 from ..message_metadata import is_reliable_platform_id
 from ..message_repository import find_by_platform_id, structured_id_in_scope
 from ..cross_group_privacy import hide_other_group_ids
@@ -142,6 +144,16 @@ def create_reply_tool(
                 delivery_state="not_attempted",
             )
 
+        opening = current_opening.get()
+        if opening:
+            if (opening.group != session_id or reply_to or next_step != "end" or meme_only or meme_intent
+                    or promise_text or promise_minutes or len(content) > 180 or "@" in content
+                    or re.search(r"https?://|www\.|\[CQ:", content, re.I)):
+                return tool_skipped("opening_scope", "只能在本群另起一条短文字。", delivery_state="not_attempted")
+            body = content.replace("[来源]", "").strip()
+            if not body:
+                return tool_skipped("opening_empty", "不能只发链接。", delivery_state="not_attempted")
+            content = body + ("\n" + opening.note.url if "[来源]" in content else "")
         if repeat_text is not None:
             expected = _normalize_text(repeat_text)
             actual = _normalize_text(content)
@@ -283,6 +295,11 @@ def create_reply_tool(
                 if not task_result or not task_result["ok"]:
                     return scheduled
                 promise_data = {"promise_job_id": task_result["data"]["job_id"]}
+            if opening:
+                config = get_runtime_config()
+                if (config.exploration_mode != "share" or not group_delivery_allowed(session_id)
+                        or not await opening.claim(config.exploration_daily_shares)):
+                    return tool_skipped("opening_expired", "机会已过，保持沉默。", delivery_state="not_attempted")
             attempted_sends.add((normalized_content, quoted_id))
             send_started = True
             options: dict[str, Any] = {"target": send_target} if send_target is not None else {}
@@ -292,6 +309,11 @@ def create_reply_tool(
                                                    recovery_enabled=recovery_enabled, outbound_identity=outbound_identity,
                                                    reply_to_id=quoted_id)
                 confirmed = is_reliable_platform_id(delivery.message_id)
+                if opening and confirmed:
+                    try:
+                        await opening.record("delivered")
+                    except Exception as error:
+                        logger.warning(f"更新分享状态失败 error_type={type(error).__name__}")
             finally:
                 if promise_data:
                     resolved = await resolve_promise(promise_data["promise_job_id"], confirmed)

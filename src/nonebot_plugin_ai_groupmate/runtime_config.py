@@ -16,6 +16,7 @@ BOOTSTRAP_FIELDS = frozenset(
         "usage_webui_enabled",
         "usage_webui_path",
         "usage_webui_token",
+        "exploration_rsshub_url",
         "group_api_relay_url",
         "group_api_relay_registration_token",
         "group_api_local_encryption_key",

@@ -23,6 +23,13 @@ class ScopedConfig(BaseModel):
     reply_probability: float = 0.03
     proactive_observation_enabled: bool = True
     initiative_enabled: bool = True
+    exploration_mode: Literal["off", "preview", "share"] = "off"
+    exploration_daily_sessions: int = Field(default=4, ge=1, le=24)
+    exploration_daily_media: int = Field(default=2, ge=0, le=24)
+    exploration_max_sources: int = Field(default=12, ge=1, le=48)
+    exploration_daily_shares: int = Field(default=2, ge=1, le=8)
+    exploration_profile: str = Field(default="", max_length=500)
+    exploration_rsshub_url: str = ""
     initiative_bot_ids: list[str] = Field(default_factory=list, description="不计入群友反馈的已知自动账号")
     agent_event_decisions_enabled: bool = True
     # Explicit group lists define which groups may share observation summaries.
@@ -235,6 +242,19 @@ class ScopedConfig(BaseModel):
     #   （如硅基流动的 Qwen/Qwen3-Embedding-8B，可指定 1024 等维度）。
     #   若模型不支持 dimensions 参数，启动探测会报配置错误。
     embedding_dimension: int | None = Field(default=None, ge=1)
+
+    @field_validator("exploration_rsshub_url")
+    @classmethod
+    def _feed_origin(cls, value: str) -> str:
+        origin = value.strip().rstrip("/")
+        if not origin:
+            return ""
+        parsed = urlparse(origin)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None
+                or parsed.port == 0 or parsed.path or parsed.query or parsed.fragment or parsed.params
+                or any(c.isspace() or c in "\\?#%" for c in origin)):
+            raise ValueError("RSSHub 仅支持 HTTP(S) 服务根地址，不包含凭据、路径或参数")
+        return origin
 
     @field_validator("embedding_dimension", "chat_reasoning_effort", "chat_max_tokens", mode="before")
     @classmethod

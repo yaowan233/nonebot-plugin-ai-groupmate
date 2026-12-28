@@ -20,6 +20,12 @@ class Download:
     content_type: str
 
 
+class DownloadHTTPError(FileTaskError):
+    def __init__(self, status: int):
+        super().__init__("http_error", f"网页返回 HTTP {status}，未取得文件；可尝试其他公开来源。")
+        self.status = status
+
+
 def public_url(value: str) -> httpx.URL:
     try:
         if len(value) > 4096 or any(ord(char) < 32 for char in value):
@@ -68,7 +74,7 @@ async def _download(value: str) -> Download:
                     url = public_url(str(url.join(location)))
                     continue
                 if response.status_code >= 400:
-                    raise FileTaskError("http_error", f"网页返回 HTTP {response.status_code}，未取得文件；可尝试其他公开来源。")
+                    raise DownloadHTTPError(response.status_code)
                 if response.headers.get("content-encoding", "identity").lower() not in {"", "identity"}:
                     raise FileTaskError("unsupported_encoding", "服务器未按请求返回未压缩内容，无法执行有界下载。请改用文件直链或其他来源。")
                 length = response.headers.get("content-length", "")

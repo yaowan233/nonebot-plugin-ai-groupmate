@@ -54,19 +54,25 @@ def test_style_does_not_invent_group_consensus_from_one_speaker():
 
 
 def test_style_context_is_dynamic_and_not_injected_into_private_chat():
+    from functools import partial
+
     from nonebot_plugin_ai_groupmate.agent.prompts import build_chat_system_prompt
 
-    kwargs = {
-        "bot_name": "bot", "personality_setting": "", "relation_context": "",
-        "group_context": "", "recent_relations_context": "", "permission_status": "",
-        "mute_tool_instruction": "", "reaction_tool_instruction": "",
-        "group_style_context": "unique group style samples",
-    }
-    group = build_chat_system_prompt(is_private=False, **kwargs)
-    private = build_chat_system_prompt(is_private=True, **kwargs)
-    assert kwargs["group_style_context"] in group.system_prompt
-    assert kwargs["group_style_context"] in group.dynamic_context_parts
-    assert kwargs["group_style_context"] not in private.system_prompt
+    samples = "unique group style samples"
+    build = partial(
+        build_chat_system_prompt, bot_name="bot", personality_setting="", relation_context="",
+        group_context="", recent_relations_context="", permission_status="",
+        mute_tool_instruction="", reaction_tool_instruction="", group_style_context=samples,
+    )
+    group = build(is_private=False)
+    private = build(is_private=True)
+    observation = build(is_private=False, proactive_observation=True)
+    assert samples in group.system_prompt
+    assert samples in group.dynamic_context_parts
+    assert samples not in private.system_prompt
+    assert samples not in observation.system_prompt
+    assert samples in observation.dynamic_context_parts
+    assert group.system_prompt.split(samples)[0].strip() in observation.system_prompt
 
 
 def test_style_learns_conversation_instead_of_requests_addressed_to_the_bot():
@@ -91,11 +97,12 @@ def test_style_without_enough_casual_samples_does_not_fill_with_tasks():
 
 
 async def test_style_uses_older_human_chat_when_reply_window_contains_only_images(monkeypatch):
+    from uuid import uuid4
     from datetime import timedelta
     from unittest.mock import AsyncMock
-    from uuid import uuid4
 
     from nonebot_plugin_orm import get_session
+
     from nonebot_plugin_ai_groupmate import agent
     from nonebot_plugin_ai_groupmate.model import ChatHistory, ChatHistorySchema
 
@@ -122,6 +129,7 @@ async def test_style_uses_older_human_chat_when_reply_window_contains_only_image
 
 def test_style_statistics_require_multiple_people_and_dates():
     from datetime import timedelta
+
     from nonebot_plugin_ai_groupmate.agent.chat_style import build_group_style_context
 
     history = [message(i, f"human-{i % 4}", f"这操作我还真没想到{i}（", created_at=datetime(2026, 10, 22) - timedelta(days=i // 12)) for i in range(36)]
@@ -134,11 +142,13 @@ def test_style_statistics_require_multiple_people_and_dates():
 
 
 async def test_style_loader_keeps_groups_separate_and_expires_old_chat():
-    from datetime import timedelta
     from uuid import uuid4
+    from datetime import timedelta
+
     from nonebot_plugin_orm import get_session
-    from nonebot_plugin_ai_groupmate.agent.chat_style import load_group_style_context
+
     from nonebot_plugin_ai_groupmate.model import ChatHistory
+    from nonebot_plugin_ai_groupmate.agent.chat_style import load_group_style_context
 
     group = "style-isolation-" + uuid4().hex
     now = datetime.now()

@@ -16,8 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..model import ChatHistory, ChatHistorySchema
 from .style_learning import contextual_style
-from ..message_metadata import deduplicate_bot_echoes, parse_message_metadata
 from ..message_mentions import format_member_mention
+from ..message_metadata import deduplicate_bot_echoes, parse_message_metadata
 from .structured_context import load_structured_context_safely
 
 STYLE_HISTORY_DAYS = 7
@@ -125,6 +125,20 @@ def _human_expressions(
         counts[message.user_id] += 1
         expressions.append((message, body))
     return expressions
+
+
+def recent_group_speech(
+    history: Sequence[ChatHistorySchema],
+    session_id: str,
+    bot_user_ids: Sequence[str],
+    *,
+    bot_names: Sequence[str] = (),
+) -> str:
+    """Look up local meanings even when there is no current request or enough data to infer a style."""
+    expressions = _human_expressions(
+        history[-40:], session_id, bot_user_ids, bot_names=bot_names, max_length=200,
+    )
+    return "\n".join(body for _, body in reversed(expressions[:20]))
 
 
 def build_group_style_context(

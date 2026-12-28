@@ -630,6 +630,19 @@ def register_usage_webui(
             )
         )
 
+    @app.get(f"{settings_path}/exploration", response_class=HTMLResponse, include_in_schema=False)
+    async def exploration_page(request: Request):
+        headers = {"Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"}
+        if not _settings_token_ok(config, request):
+            return HTMLResponse(render_settings_login(settings_path, auth_configured=bool(config.usage_webui_token)),
+                                headers={"Cache-Control": "no-store"})
+        from . import plugin_data_dir
+        from .exploration_ui import render_exploration
+        from .agent.curiosity import Diary
+
+        reports = await Diary.reports(plugin_data_dir)
+        return HTMLResponse(render_exploration(reports, get_runtime_config(), settings_path), headers=headers)
+
     @app.get(
         group_models_path,
         response_class=HTMLResponse,

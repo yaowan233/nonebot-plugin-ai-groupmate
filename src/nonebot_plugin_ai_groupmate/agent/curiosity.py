@@ -1,0 +1,497 @@
+"""Account-local, read-only exploration. No chat history, outbound tools or recipient here."""
+import re
+import uuid
+import asyncio
+import hashlib
+import sqlite3
+import unicodedata
+from typing import Literal, TypeVar
+from pathlib import Path
+from datetime import datetime, timezone
+from contextlib import closing
+from collections.abc import Callable, Sequence, Awaitable
+
+from pydantic import Field, BaseModel, ConfigDict
+
+from .reading import Page, Fetch, site, alternate
+from .reading_media import Perceive, inspect_media
+from .subscriptions import Search, Source, digest, options, results, video_id, read_item, failure_code
+
+T = TypeVar("T")
+Choose = Callable[[dict], Awaitable[dict]]
+Taste = Literal["like", "mixed", "dislike", "curious"]
+
+
+def terms(value: str) -> set[str]:
+    """Small local index, including bigrams for scripts without word spaces."""
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    words = set(re.findall(r"[a-z0-9][a-z0-9_+-]{2,}", normalized))
+    for token in re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]{2,}", normalized):
+        words.update(token[i:i+2] for i in range(len(token) - 1))
+    return words
+
+
+class Visit(BaseModel):
+    at: int
+    action: str
+    label: str = ""
+    url: str = ""
+
+
+class Note(BaseModel):
+    at: int
+    url: str
+    title: str
+    detail: str
+    reaction: str
+    interest: str
+    share: bool
+    basis: str = "网页正文"
+    taste: Taste = "curious"
+    next_idea: str = ""
+    angle: str = ""
+
+    @property
+    def identity(self) -> str:
+        return hashlib.sha256(f"{self.url}\n{self.detail}".encode()).hexdigest()[:32]
+
+    def public(self) -> dict:
+        return self.model_dump(exclude={"next_idea"})
+
+
+class Review(BaseModel):
+    room: str
+    identity: str
+    at: int
+    action: str
+    after: int
+    topic: str = ""
+    feedback: str = ""
+
+
+class Journal(BaseModel):
+    wake: int = 0
+    next_idea: str = ""
+    lease: str = ""
+    until: int = 0
+    day: int = 0
+    sessions: int = 0
+    media_attempts: int = 0
+    poll_after: dict[str, int] = Field(default_factory=dict)
+    history: list[Visit] = Field(default_factory=list)
+    notes: list[Note] = Field(default_factory=list)
+    sources: list[Source] = Field(default_factory=list)
+    inbox: list[dict] = Field(default_factory=list)
+    reviews: list[Review] = Field(default_factory=list)
+
+    def due_sources(self, now: int) -> list[Source]:
+        """One slot per publisher. All public topic searches share the search slot."""
+        due: dict[str, Source] = {}
+        for source in sorted(self.sources, key=lambda s: s.due):
+            if source.due > now:
+                break
+            host = site(source.url)
+            if self.poll_after.get(host, 0) <= now:
+                due.setdefault(host, source)
+        return list(due.values())[:3]
+
+    def defer_polls(self, source: Source, now: int) -> None:
+        self.poll_after = {host: after for host, after in self.poll_after.items() if after > now}
+        if source.url:
+            self.poll_after[site(source.url)] = now + 1800
+
+    def next_slot(self, daily: int) -> int:
+        if self.sessions >= daily:
+            return (self.day + 1) * 86400
+        # Spread subscriptions over the UTC day, allowing late starts to catch up.
+        return self.day * 86400 + (self.sessions * 86400 // (daily + 1) if self.sources else 0)
+
+    def ready(self, now: int, daily: int) -> bool:
+        return now >= max(self.until, self.next_slot(daily)) and (self.wake <= now or bool(self.due_sources(now)))
+
+    def receive(self, source: Source, entries: list[dict], now: int) -> None:
+        mine = {r["identity"] for r in self.inbox if r["source"] == source.key}
+        videos = {video_id(r["url"]) for r in self.inbox}
+        videos.update(self.recent_videos(now))
+        for entry in entries:
+            bid = video_id(entry["url"])
+            if entry["identity"] not in mine and not (bid and bid in videos):
+                self.inbox.append({**entry, "source": source.key, "received": now, "kind": source.kind})
+                mine.add(entry["identity"])
+                videos.add(bid)
+        if len(self.inbox) > 64:
+            keep = {id(row) for row in alternate(reversed(self.inbox), lambda r: site(r["url"]))[:64]}
+            self.inbox = [r for r in self.inbox if id(r) in keep]
+
+    def recent_videos(self, now: int) -> set[str]:
+        return {bid for v in self.history if v.action in ("read", "revisit") and now - v.at < 7 * 86400
+                and (bid := video_id(v.url))}
+
+    def recent_sites(self, now: int) -> dict[str, list[int]]:
+        times: dict[str, list[int]] = {}
+        for visit in reversed(self.history):
+            if visit.action in ("read", "read_failed", "revisit") and 0 <= now - visit.at < 86400:
+                times.setdefault(site(visit.url), []).append(visit.at)
+        return times
+
+    def available(self, rows: list[dict], now: int) -> list[dict]:
+        sites = self.recent_sites(now)
+        last = next(iter(sites), "")
+        allowed = {host for host, dates in sites.items() if len(dates) < 2 and now - dates[0] >= 7200}
+        choices = [r for r in rows if site(r["url"]) not in sites or site(r["url"]) in allowed]
+        # Save the last platform for later when other options exist.
+        others = [r for r in choices if site(r["url"]) != last]
+        if others and last and now - sites[last][0] < 43200:
+            choices = others
+        return alternate(sorted(choices, key=lambda r: len(sites.get(site(r["url"]), ()))), lambda r: site(r["url"]))
+
+    def pending(self, now: int) -> list[dict]:
+        self.inbox = [r for r in self.inbox if now - r["received"] < 7 * 86400]
+        batch: list[dict] = []
+        counts: dict[str, int] = {}
+        for row in self.available(self.inbox, now):
+            key = row["source"]
+            if counts.get(key, 0) < 6:
+                counts[key] = counts.get(key, 0) + 1
+                batch.append(row)
+            if len(batch) >= 12:
+                break
+        return batch
+
+    def can_review(self, now: int) -> bool:
+        return (not any(r.at > now - 600 for r in self.reviews)
+                and sum(r.at >= now // 86400 * 86400 for r in self.reviews) < 12)
+
+    def taste_history(self, now: int) -> dict[str, dict[int, str]]:
+        days: dict[str, dict[int, str]] = {}
+        for note in self.notes:
+            if 0 <= now - note.at < 90 * 86400 and note.taste != "dislike":
+                days.setdefault(note.interest.casefold(), {})[note.at // 86400] = note.reaction
+        return dict(sorted(days.items(), key=lambda row: -len(row[1]))[:20])
+
+    def tastes(self, now: int) -> dict[str, int]:
+        return {name: len(dates) for name, dates in self.taste_history(now).items()}
+
+    def preferences(self, now: int) -> dict[str, list[str]]:
+        """Recall how a taste changed, even when recent reading has moved on."""
+        return {name: [days[min(days)], days[max(days)]]
+                for name, days in list(self.taste_history(now).items())[:4] if len(days) > 1}
+
+    def impressions(self, now: int) -> list[dict]:
+        latest = {}
+        for note in reversed(self.notes):
+            if 0 <= now - note.at < 90 * 86400:
+                latest.setdefault(note.interest.casefold(), {
+                    "interest": note.interest, "taste": note.taste, "reaction": note.reaction, "detail": note.detail,
+                })
+        return list(latest.values())[:12]
+
+    def leads(self, now: int) -> list[str]:
+        """Resurface unresolved personal ideas without turning them into scheduled work."""
+        ideas: dict[str, str] = {}
+        for note in reversed(self.notes):
+            if 0 <= now - note.at < 30 * 86400:
+                ideas.setdefault(note.interest.casefold(), note.next_idea)
+        pool = list(dict.fromkeys(filter(None, ideas.values())))
+        if len(pool) <= 4:
+            return pool
+        offset = (now // 86400 + self.sessions) % len(pool)
+        return (pool + pool)[offset:offset+4]
+
+    def pick(self, queries: list[str], hints: Sequence[str], now: int) -> str:
+        # Only reorder independently proposed public queries. Never concatenate
+        # room evidence into search requests or send it to the exploration model.
+        recent = {v.label for v in self.history if v.action == "search" and now - v.at < 86400}
+        options = [q.strip() for q in queries if 2 <= len(q.strip()) <= 100 and q.strip() not in recent
+                   and not re.search(r"@|://|www\.|\[CQ:|\d{8,}|[\x00-\x1f]|(?:token|password|key)\s*=",
+                                     unicodedata.normalize("NFKC", q), re.I)]
+        local = terms(" ".join(hints))
+        tastes = [(terms(name), weight) for name, weight in self.tastes(now).items()]
+        avoid = [terms(i["interest"]) for i in self.impressions(now) if i["taste"] == "dislike"]
+
+        def priority(q: str) -> float:
+            tokens = terms(q)
+            fit = len(tokens & local) / max(1, len(tokens))
+            familiar = max((min(days, 4) for topic, days in tastes if topic & tokens), default=0)
+            # Reserve a fraction of visits for less familiar interests.
+            novelty = self.sessions % 4 == 0
+            return fit + (-familiar if novelty else familiar / 3) - 2 * any(t & tokens for t in avoid)
+
+        return max(options, key=priority, default="")
+
+    def log(self, now: int, action: str, label: str = "", url: str = "") -> None:
+        self.history = self.history[-199:] + [Visit(at=now, action=action, label=label[:160], url=url)]
+
+
+class Diary:
+    """Bounded private state. Commit a claim before any network call, never hold a lock over I/O."""
+    def __init__(self, root: Path, owner: str):
+        self.owner = owner
+        self.path = root / "exploration.sqlite3"
+
+    def _access(self, change: Callable[[Journal], T]) -> T:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS diaries(owner TEXT PRIMARY KEY, data TEXT NOT NULL)")
+            row = db.execute("SELECT data FROM diaries WHERE owner=?", (self.owner,)).fetchone()
+            state = Journal.model_validate_json(row[0]) if row else Journal()
+            result = change(state)
+            data = state.model_dump_json()
+            if not row or row[0] != data:
+                db.execute("INSERT OR REPLACE INTO diaries VALUES(?,?)", (self.owner, data))
+            return result
+
+    async def edit(self, change: Callable[[Journal], T]) -> T:
+        return await asyncio.to_thread(self._access, change)
+
+    async def read(self) -> Journal:
+        reports = await self.reports(self.path.parent, self.owner)
+        return reports[0][1] if reports else Journal()
+
+    @staticmethod
+    async def reports(root: Path, owner: str | None = None) -> list[tuple[str, Journal]]:
+        def load() -> list[tuple[str, Journal]]:
+            path = root / "exploration.sqlite3"
+            if not path.is_file():
+                return []
+            with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=3)) as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='diaries'").fetchone():
+                    return []
+                sql = "SELECT owner, data FROM diaries"
+                rows = (db.execute(sql + " WHERE owner=?", (owner,)) if owner is not None
+                        else db.execute(sql + " ORDER BY owner"))
+                return [(row[0], Journal.model_validate_json(row[1])) for row in rows]
+
+        return await asyncio.to_thread(load)
+
+    async def reserve(self, room: str, note: Note, now: int, limit: int, *, review_at: int | None = None) -> bool:
+        """Spend a slot before transport. Even a lost receipt must not prompt another send."""
+        def lock() -> bool:
+            with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT data FROM diaries WHERE owner=?", (self.owner,)).fetchone()
+                book = Journal.model_validate_json(row[0]) if row else Journal()
+                if note not in book.notes or not note.share:
+                    return False
+                if review_at is not None and not any(
+                    r.at == review_at and r.identity == note.identity and r.room == room and r.action == "open"
+                    for r in book.reviews
+                ):
+                    return False
+                db.execute("CREATE TABLE IF NOT EXISTS sent(owner TEXT, room TEXT, url TEXT, at INTEGER)")
+                db.execute("DELETE FROM sent WHERE at < ?", (now - 30 * 86400,))
+                used, = db.execute("SELECT COUNT(*) FROM sent WHERE owner=? AND at>=?",
+                                   (self.owner, now // 86400 * 86400)).fetchone()
+                if used >= limit or db.execute(
+                    "SELECT 1 FROM sent WHERE url=? OR (room=? AND at>?) OR (owner=? AND at>?) LIMIT 1",
+                    (note.url, room, now - 86400, self.owner, now - 3600),
+                ).fetchone():
+                    return False
+                db.execute("INSERT INTO sent VALUES(?,?,?,?)", (self.owner, room, note.url, now))
+                return True
+
+        return await asyncio.to_thread(lock)
+
+
+class Decision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    action: Literal["search", "read", "original", "inspect", "revisit", "follow", "unfollow", "reschedule", "save", "private", "rest"]
+    queries: list[str] = Field(default_factory=list, max_length=4)
+    item: int = 0
+    interest: str = Field(default="", max_length=40)
+    detail: str = Field(default="", max_length=140)
+    reaction: str = Field(default="", max_length=140)
+    taste: Taste = "curious"
+    angle: str = Field(default="", max_length=120)
+    share: bool = False
+    minutes: int = Field(default=180, ge=30, le=4320)
+    next_idea: str = Field(default="", max_length=140)
+
+
+async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fetch: Fetch,
+                  hints: Sequence[str] = (), rsshub: str = "", max_sources: int = 12,
+                  perceive: Perceive | None = None, daily_media: int = 2,
+                  daily: int = 4, allowed: Callable[[], bool] = lambda: True) -> bool:
+    token = uuid.uuid4().hex
+
+    def claim(state: Journal) -> Journal | None:
+        if not state.ready(now, daily):
+            return None
+        if state.day != now // 86400:
+            state.day, state.sessions, state.media_attempts = now // 86400, 0, 0
+        state.lease, state.until = token, now + 240
+        state.sessions += 1
+        return state
+
+    if not allowed() or (book := await diary.edit(claim)) is None:
+        return False
+
+    async def run() -> None:
+        searches = 0
+        for source in book.due_sources(now):
+            if not allowed():
+                break
+            if source.kind == "topic":
+                searches += 1
+            book.defer_polls(source, now)
+            try:
+                updates = await source.poll(fetch, now, search=search, rsshub=rsshub)
+                book.receive(source, updates, now)
+                book.log(now, "poll", str(len(updates)), source.label)
+            except Exception as error:
+                source.failed(now, error)
+                book.log(now, "feed_failed", source.error, source.label)
+        items = book.pending(now)
+        if not items and book.wake > now:
+            if not searches:
+                book.sessions -= 1
+            return
+        book.wake = now + 10800
+        page: Page | None = None
+        topic: Source | None = None
+        can_inspect = perceive is not None and book.media_attempts < daily_media
+        for remaining in range(6, 0, -1):
+            if not allowed():
+                return
+            follows = options(page, items, topic, book.sources)
+            observation = {
+                "now_utc": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                "remaining": remaining, "next_idea": book.next_idea,
+                "sources": [s.describe() for s in book.sources],
+                "slots": max(0, max_sources - len(book.sources)),
+                "follows": [s.describe() for s in follows], "searches_left": 2 - searches,
+                "tastes": book.tastes(now), "preferences": book.preferences(now),
+                "recent_sites": {k: len(v) for k, v in book.recent_sites(now).items()},
+                "impressions": book.impressions(now), "leads": book.leads(now),
+                "notes": [n.model_dump() for n in book.notes[-6:]],
+                "recent": [v.model_dump() for v in book.history[-8:]],
+                "items": [{k: v for k, v in row.items() if k not in ("excerpt", "source")} for row in items],
+                "page": {**vars(page), "media": [{"kind": m.kind, "label": m.label}
+                                                 for m in page.media if can_inspect]} if page else None,
+            }
+            decision = Decision.model_validate(await choose(observation))
+            if not allowed():
+                return
+            if remaining == 6 and items:
+                # Acknowledge this batch only after a valid response from the reader.
+                book.inbox = [row for row in book.inbox if row not in items]
+            action = decision.action
+            if action == "rest":
+                book.wake = now + decision.minutes * 60
+                book.next_idea = decision.next_idea
+                book.log(now, action, decision.next_idea)
+                return
+            if action == "search" and searches < 2 and decision.queries:
+                query = book.pick(decision.queries, hints, now)
+                if not query:
+                    book.log(now, "rejected", "duplicate or invalid query")
+                    continue
+                searches += 1
+                found = results(await search(query))
+                seen = book.recent_videos(now)
+                items = book.available([r for r in found if video_id(r["url"]) not in seen], now)
+                topic = Source(kind="topic", query=query, minutes=1440, seen=[digest(i["url"]) for i in found])
+                book.log(now, action, query)
+                page = None
+            elif ((action == "read" and 1 <= decision.item <= len(items))
+                  or (action == "revisit" and 1 <= decision.item <= len(observation["notes"]))):
+                selected = items if action == "read" else observation["notes"]
+                item = selected[decision.item - 1]
+                url = item["url"]
+                if not book.available([item], now):
+                    book.log(now, "deferred", site(url))
+                    continue
+                page = None
+                try:
+                    if item.get("excerpt") and not video_id(url):
+                        page = Page(url, item["title"], item["excerpt"], basis=item["basis"],
+                                    original=item["basis"] == "订阅正文")
+                    else:
+                        page = await read_item(url, fetch)
+                except Exception as error:
+                    book.log(now, "read_failed", failure_code(error), url)
+                    continue
+                book.log(now, action, page.title, page.url)
+                if bid := video_id(page.url):
+                    book.inbox = [r for r in book.inbox if video_id(r["url"]) != bid]
+                items = book.available([{"url": url} for url in dict.fromkeys(page.authors + page.links)], now)
+            elif action == "original" and page and page.original:
+                page.original = False
+                try:
+                    page = await read_item(page.url, fetch)
+                    items = book.available([{"url": url} for url in dict.fromkeys(page.authors + page.links)], now)
+                    book.log(now, "original", page.title, page.url)
+                except Exception as error:
+                    book.log(now, "original_failed", failure_code(error), page.url)
+            elif (action == "inspect" and page and can_inspect and perceive is not None
+                  and 1 <= decision.item <= len(page.media)):
+                can_inspect = False
+                book.media_attempts += 1
+                try:
+                    viewed = await asyncio.wait_for(
+                        inspect_media(page, page.media[decision.item - 1], fetch, perceive, rsshub, allowed), 45)
+                    if not allowed():
+                        return
+                    page = viewed
+                    book.log(now, "inspect", page.basis, page.url)
+                except Exception as error:
+                    book.log(now, "media_failed", failure_code(error), page.url)
+            elif action == "private" and 1 <= decision.item <= len(observation["notes"]):
+                note = book.notes[-6:][decision.item - 1]
+                note.share = False
+                book.log(now, action, note.interest, note.url)
+            elif action == "follow" and 1 <= decision.item <= len(follows) and len(book.sources) < max_sources:
+                subscription = follows[decision.item - 1]
+                interval = decision.minutes if "minutes" in decision.model_fields_set else subscription.minutes
+                subscription.schedule(now, interval)
+                if subscription.kind not in ("topic", "page"):
+                    subscription.needs_baseline = True
+                    after = book.poll_after.get(site(subscription.url), 0)
+                    if after > now:
+                        subscription.due = after
+                    else:
+                        book.defer_polls(subscription, now)
+                        try:
+                            await subscription.poll(fetch, now, search=search, rsshub=rsshub)
+                        except Exception as error:
+                            subscription.failed(now, error)
+                            book.log(now, "feed_failed", subscription.error, subscription.label)
+                book.sources.append(subscription)
+                book.log(now, action, subscription.kind, subscription.label)
+            elif action == "reschedule" and 1 <= decision.item <= len(book.sources):
+                target = book.sources[decision.item - 1]
+                target.schedule(now, decision.minutes)
+                book.log(now, action, str(target.minutes), target.label)
+            elif action == "unfollow" and 1 <= decision.item <= len(book.sources):
+                old = book.sources.pop(decision.item - 1)
+                book.inbox = [r for r in book.inbox if r["source"] != old.key]
+                book.log(now, action, old.kind, old.label)
+            elif (action == "save" and page and decision.interest and decision.reaction
+                  and len(decision.detail) >= 4 and decision.detail in page.text):
+                note = Note(at=now, url=page.url, title=page.title, detail=decision.detail, basis=page.basis,
+                            interest=decision.interest, reaction=decision.reaction, share=decision.share,
+                            taste=decision.taste, next_idea=decision.next_idea, angle=decision.angle)
+                book.notes = [n for n in book.notes if n.identity != note.identity][-79:] + [note]
+                book.log(now, action, note.interest, note.url)
+            else:
+                book.log(now, "rejected", action)
+
+    def finish(state: Journal) -> None:
+        if state.lease == token:
+            state.lease, state.until = "", 0
+            state.notes, state.history = book.notes, book.history
+            state.inbox = book.inbox
+            state.sources, state.sessions = book.sources, book.sessions
+            state.poll_after, state.media_attempts = book.poll_after, book.media_attempts
+            state.wake = min(book.wake, now + 3600) if book.available(book.inbox, now + 3600) else book.wake
+            state.next_idea = book.next_idea
+
+    try:
+        await asyncio.wait_for(run(), 150)
+    except Exception as error:
+        book.log(now, "paused", type(error).__name__)
+        book.wake = max(book.wake, now + 3600)
+    finally:
+        await diary.edit(finish)
+    return True

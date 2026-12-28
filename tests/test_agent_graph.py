@@ -2378,8 +2378,9 @@ def test_progress_guard_allows_results_limitations_and_quotes(text):
 
 
 @pytest.mark.asyncio
-async def test_repeated_progress_promises_stop_with_honest_fallback():
-    from nonebot_plugin_ai_groupmate.agent.graph import INCOMPLETE_REPLY_FALLBACK, build_chat_graph
+@pytest.mark.parametrize("observation", [False, True])
+async def test_progress_promise_requires_a_result_only_for_requested_work(observation):
+    from nonebot_plugin_ai_groupmate.agent.graph import COMPLETION_RULE, INCOMPLETE_REPLY_FALLBACK, build_chat_graph
     replies = []
 
     @tool("reply_user")
@@ -2389,9 +2390,11 @@ async def test_repeated_progress_promises_stop_with_honest_fallback():
         return "sent"
 
     model = _ToolSpyModel([AIMessage(content="还在推 这递归套娃套得我头疼")] * 2)
-    await build_chat_graph(model, [reply_user], "system").ainvoke(_state(AIMessage(content="question")))
-    assert replies == [INCOMPLETE_REPLY_FALLBACK]
-    assert model.invoke_count == 2
+    graph = build_chat_graph(model, [reply_user], "system", proactive_observation=observation)
+    await graph.ainvoke(_state(AIMessage(content="question")))
+    assert replies == ([] if observation else [INCOMPLETE_REPLY_FALLBACK])
+    assert model.invoke_count == (1 if observation else 2)
+    assert (COMPLETION_RULE in str(model.invoke_messages)) is not observation
 
 
 def test_confirmed_schedule_can_promise_later_reply():

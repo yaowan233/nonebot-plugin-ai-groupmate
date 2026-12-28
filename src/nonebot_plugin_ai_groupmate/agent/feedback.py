@@ -41,15 +41,22 @@ class Feedback:
     text: str
     outcome: str
     response: str = ""
+    topic: str = ""
 
 
 async def record_post(key: GroupKey, platform: str, message_id: str, text: str, *, now: datetime) -> None:
     if not is_reliable_platform_id(message_id) or not text.strip():
         return
+    from .sharing import current_opening
+
     sent = participation.state(key).last_sent
+    opening = current_opening.get()
+    topic = ""
+    if opening and (opening.diary.owner, opening.group, opening.platform) == (*key, platform):
+        topic = opening.note.interest[:40]
     async with get_session() as db:
         db.add(InitiativePost(platform=platform, bot_id=key[0], session_id=key[1], message_id=message_id,
-                              title="", excerpt=text.strip()[:180], opening=False, created_at=now))
+                              title=topic, excerpt=text.strip()[:180], opening=False, created_at=now))
         try:
             await db.commit()
         except IntegrityError:
@@ -122,21 +129,26 @@ async def interjection_paused(key: GroupKey, platform: str, now: datetime) -> bo
         ).limit(1)))
 
 
-async def recent_feedback(key: GroupKey, platform: str, *, now: datetime | None = None) -> list[Feedback]:
+async def recent_feedback(key: GroupKey, platform: str, *, now: datetime | None = None,
+                          shares_only: bool = False) -> list[Feedback]:
     """Use visible human replies and accepted continuations without a background model turn."""
     now = now or utcnow()
     results = []
     async with get_session() as db:
-        posts = (await db.scalars(select(InitiativePost).where(
+        query = select(InitiativePost).where(
             InitiativePost.bot_id == key[0], InitiativePost.session_id == key[1], InitiativePost.platform == platform,
             InitiativePost.created_at > now - RETENTION, InitiativePost.created_at <= now, InitiativePost.opening.is_(False),
-        ).order_by(InitiativePost.created_at.desc()).limit(5))).all()
+        )
+        if shares_only:
+            query = query.where(InitiativePost.title != "")
+        posts = (await db.scalars(query.order_by(InitiativePost.created_at.desc()).limit(7 if shares_only else 5))).all()
         if not posts:
             return []
         excluded = await excluded_senders(db, key, platform, _local(now))
         for post in posts:
             if post.stopped or post.reaction == "unwelcome":
-                results.append(Feedback(post.created_at, post.excerpt, "stopped" if post.stopped else "unwelcome"))
+                results.append(Feedback(post.created_at, post.excerpt, "stopped" if post.stopped else "unwelcome",
+                                        topic=post.title))
                 continue
             end = post.created_at + FEEDBACK_WINDOW
             m = StructuredMessage
@@ -174,7 +186,7 @@ async def recent_feedback(key: GroupKey, platform: str, *, now: datetime | None 
                     outcome = "echo"
                 elif now >= end and other >= 5:
                     outcome = "unanswered"
-            results.append(Feedback(post.created_at, post.excerpt, outcome, response))
+            results.append(Feedback(post.created_at, post.excerpt, outcome, response, post.title))
     return results
 
 

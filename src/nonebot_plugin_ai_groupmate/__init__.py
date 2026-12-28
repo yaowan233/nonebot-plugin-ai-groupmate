@@ -70,6 +70,7 @@ from .concurrency import agent_run_gate, maintenance_gate, background_image_gate
 from .observation import RECENT_PARTICIPATION_SECONDS, ObservationSchedule
 from .drawing_poll import poll_drawing_jobs, stop_drawing_jobs, start_drawing_jobs
 from .shared_cards import MAX_CARD_TEXT, save_card_links, parse_shared_segment
+from .agent.sharing import Opening, current_opening
 from .database_poll import guard_database_poll
 from .media_message import format_media_markers
 from .message_trace import trace_id
@@ -120,7 +121,7 @@ from .image_preparation import (
 )
 from .agent.agent_events import poll_agent_events
 from .agent.chatgpt_plan import background_plan, simulation_plan
-from .agent.turn_context import GATE_HISTORY_LIMIT, TurnHistoryResolver, gate_window, bind_turn_history, build_turn_context, is_one_to_one_exchange
+from .agent.turn_context import GATE_SEED, GATE_HISTORY_LIMIT, TurnHistoryResolver, gate_window, bind_turn_history, build_turn_context, is_one_to_one_exchange
 from .brain.observations import record_message, configured_space, poll_observations, prune_observations, record_interaction
 from .group_model_config import (
     LOCAL_ENCRYPTION_KEY_FILENAME,
@@ -139,6 +140,7 @@ from .agent.history_format import load_replied_message_histories
 from .relation_maintenance import count_negative_relations, reset_negative_relations
 from .agent.chat_file_inbox import cleanup_chat_file_inbox, register_chat_file_markers, register_chat_file_resources
 from .agent.explicit_memory import cleanup_explicit_memories
+from .agent.jargon_learning import chat_jargon_context
 from .group_reply_scheduler import GroupReplyScheduler
 from .agent.command_delivery import send_command_image
 from .agent.web_image_search import is_explicit_web_image_search_request
@@ -480,6 +482,108 @@ def _observation_allowed(key: tuple[str, str]) -> bool:
     )
 
 
+def _exploration_allowed(owner: str) -> bool:
+    return (plugin_config.exploration_mode != "off" and plugin_config.initiative_enabled
+            and owner in get_bots())
+
+
+@scheduler.scheduled_job("interval", minutes=5, max_instances=1, coalesce=True, id="ai_groupmate_read_public_sources")
+async def _explore_public_sources() -> None:
+    if plugin_config.exploration_mode == "off":
+        return
+    from .agent.roaming import browse
+    from .agent.curiosity import Diary
+
+    for owner in list(get_bots()):
+        if not _exploration_allowed(owner):
+            continue
+        async with maintenance_gate.slot(wait=False) as granted:
+            if not granted:
+                return
+            try:
+                await browse(Diary(plugin_data_dir, owner), plugin_config, now=int(time.time()),
+                             allowed=lambda owner=owner: _exploration_allowed(owner),
+                             room_allowed=lambda group: resolve_group_reply_probability(group) > 0)
+            except Exception as error:
+                logger.warning(f"自主浏览暂缓 error_type={type(error).__name__}")
+
+
+def _group_look(request: ReplyRequest, opening: Opening | None = None) -> ReplyRequest:
+    return replace(
+        request, request_id=f"observation:{request.session.scene.id}:{time.monotonic()}",
+        event=None, is_tome=False, is_continuous=False, reply_to_id=None,
+        proactive_meme_only=False, meme_required=False, meme_send_count=1,
+        proactive_reaction_only=False, reaction_required=False, repeat_text=None,
+        proactive_observation=True, created_monotonic=time.monotonic(),
+        message_id=None, input_batch=(), mentioned_user_ids=(), normalized_parts=None, continuation_of=None,
+        user_id="__group__", user_name=None, cues=(), cue_revision=None, durable_job_id=None, opening=opening,
+    )
+
+
+@scheduler.scheduled_job("interval", minutes=3, max_instances=1, coalesce=True, id="ai_groupmate_consider_openings")
+async def _look_for_openings() -> None:
+    """The reader cannot publish. Let a recently active room consider a private finding."""
+    if plugin_config.exploration_mode == "off" or not plugin_config.proactive_observation_enabled:
+        return
+    from .agent.roaming import decide
+    from .agent.sharing import TIMING, Candidate, consider, match_room
+    from .agent.curiosity import Diary, Journal
+
+    now = int(time.time())
+    snapshots: dict[str, Journal] = {}
+    candidates: list[tuple[Candidate, ReplyRequest]] = []
+    checked = 0
+    watches = list(_observation_schedule.watches.items())
+    random.shuffle(watches)
+    for key, watch in watches:
+        owner, group = key
+        gap = _observation_schedule.clock() - watch.last_activity
+        if not (60 <= gap <= 7200 and _exploration_allowed(owner) and _observation_allowed(key)):
+            continue
+        if _is_continuous_conversation(group, owner):
+            continue
+        request = watch.payload
+        platform = adapter_name(request.bot)
+        try:
+            diary = Diary(plugin_data_dir, owner)
+            if owner not in snapshots:
+                snapshots[owner] = await diary.read()
+            snapshot = snapshots[owner]
+            if not snapshot.can_review(now) or not any(n.share for n in snapshot.notes):
+                continue
+            if checked >= 6:
+                break
+            checked += 1
+
+            def unchanged(key=key, request=request) -> bool:
+                current = _observation_schedule.watches.get(key)
+                return current is not None and current.payload is request and not current.paused
+
+            match = await match_room(diary, group, platform, now=now, book=snapshot, unchanged=unchanged,
+                                     limit=plugin_config.exploration_daily_shares)
+            if match:
+                candidates.append((match, request))
+        except Exception as error:
+            logger.warning(f"跳过读取本群分享依据 error_type={type(error).__name__}")
+    if not candidates:
+        return
+    candidate, request = max(candidates, key=lambda item: item[0].score)
+    owner, group = candidate.opening.diary.owner, candidate.opening.group
+    if not (_exploration_allowed(owner) and _observation_allowed((owner, group))):
+        return
+    try:
+        opening = await consider(candidate, lambda data: decide(TIMING, data))
+        if not opening or not _observation_allowed((owner, group)):
+            return
+        if plugin_config.exploration_mode == "preview":
+            await opening.record("preview", 86400)
+        elif plugin_config.exploration_mode == "share" and _exploration_allowed(owner):
+            if not await _queue_group_reply_request(group, _group_look(request, opening)):
+                await opening.record("wait")
+    except Exception as error:
+        logger.warning(f"暂缓评估分享时机 error_type={type(error).__name__}")
+
+
 @scheduler.scheduled_job("interval", minutes=1, max_instances=1, coalesce=True, id="ai_groupmate_observe_groups")
 async def _occasionally_observe_groups() -> None:
     if not plugin_config.proactive_observation_enabled:
@@ -488,15 +592,7 @@ async def _occasionally_observe_groups() -> None:
     request = _observation_schedule.take_due(_observation_allowed)
     if request is not None:
         try:
-            await _queue_group_reply_request(request.session.scene.id, replace(
-                request, request_id=f"observation:{request.session.scene.id}:{time.monotonic()}",
-                is_tome=False, is_continuous=False, reply_to_id=None,
-                proactive_meme_only=False, meme_required=False, meme_send_count=1,
-                proactive_reaction_only=False, reaction_required=False, repeat_text=None,
-                proactive_observation=True, created_monotonic=time.monotonic(),
-                message_id=None, input_batch=(), mentioned_user_ids=(), normalized_parts=None, continuation_of=None,
-                user_id="__group__", user_name=None,
-            ))
+            await _queue_group_reply_request(request.session.scene.id, _group_look(request))
         except Exception:
             logger.exception("主动查看群聊未能入队，等待下次机会")
 
@@ -2166,6 +2262,11 @@ async def _judge_turn(
         if continuation_of is None:
             participation.engaged(participation_key, expected_sent=observed_sent)
 
+    jargon = ""
+    if proactive_observation and not is_private:
+        jargon = await chat_jargon_context(
+            plugin_data_dir, request.session.scene.id, str(request.session.self_id), recent_msgs[-GATE_SEED:],
+        )
     should_reply = await check_if_should_reply(
         history_summary,
         gatekeeper_msg_text,
@@ -2184,6 +2285,7 @@ async def _judge_turn(
             continuous=is_continuous, observation=proactive_observation,
             resolver=recent_resolver, interaction=interaction,
             window_key=participation_key if gate_row is not None else None,
+            jargon=jargon,
         ) if not is_private else "",
         is_continuous=is_continuous,
         proactive_observation=proactive_observation,
@@ -2222,12 +2324,24 @@ async def handle_reply_request(request: ReplyRequest) -> None:
     is_private = session.scene.type == SceneType.PRIVATE
     participation_key = (str(session.self_id), session.scene.id)
     autonomous = not is_private and not is_tome and not is_continuous and repeat_text is None
+    opening = request.opening
+    if opening and not (
+        proactive_observation and autonomous and plugin_config.exploration_mode == "share"
+        and _exploration_allowed(participation_key[0])
+        and (opening.diary.owner, opening.group) == participation_key and opening.platform == adapter_name(bot)
+        and not _is_continuous_conversation(session.scene.id, participation_key[0])
+        and await opening.still_fits()
+    ):
+        return
     continuation_of = request.continuation_of if autonomous and not proactive_observation else None
     delivery_token = delivery_context.set(
         None if is_private else (participation_key, autonomous)
     )
     observation_token = observation_guard.set(
-        (lambda: _observation_enabled(participation_key))
+        (lambda: _observation_enabled(participation_key) and (opening is None or (
+            plugin_config.exploration_mode == "share" and _exploration_allowed(participation_key[0])
+            and not _is_continuous_conversation(session.scene.id, participation_key[0])
+        )))
         if proactive_observation else None
     )
     delivered = [False]
@@ -2236,6 +2350,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
         adapter_name(bot) if autonomous and proactive_observation and plugin_config.initiative_enabled else None
     )
     gate_row: int | None = None
+    opening_token = current_opening.set(opening)
     turn: rounds.Turn | None = None
     signal_only = bool(request.cues and len(request.input_batch) <= len(request.cues))
     scope = _speaker_key(session.scene.id, user_id, str(session.self_id))
@@ -2379,7 +2494,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
             recent_query = Select(ChatHistory).where(ChatHistory.session_id == session.scene.id)
             if proactive_observation:
                 recent_query = recent_query.where(
-                    ChatHistory.created_at >= datetime.datetime.now() - datetime.timedelta(hours=1),
+                    ChatHistory.created_at >= datetime.datetime.now() - datetime.timedelta(hours=2 if opening else 1),
                     ChatHistory.content_type.in_(("text", "bot")),
                     ChatHistory.media_id.is_(None),
                 )
@@ -2462,7 +2577,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                 pass
         if signal_only:
             event_text = "[仅引用消息]" if "quote" in request.cues else "[单独@机器人]"
-        if latest_human is None and not event_text:
+        if not opening and latest_human is None and not event_text:
             return
 
         one_to_one = bool(is_continuous and latest_human is not None and not proactive_observation
@@ -2473,10 +2588,10 @@ async def handle_reply_request(request: ReplyRequest) -> None:
         # a correction, a partial message or a question directed at someone else.
         direct_conversation = invited and plugin_config.gatekeeper_provider == "decisions"
 
-        if proactive_observation and latest_human is not None and latest_human.created_at < datetime.datetime.now() - datetime.timedelta(minutes=15):
+        if not opening and proactive_observation and latest_human is not None and latest_human.created_at < datetime.datetime.now() - datetime.timedelta(minutes=15):
             return
         # === Gatekeeper 判断 ===
-        if (not is_tome or signal_only) and repeat_text is None and not direct_conversation:
+        if not opening and (not is_tome or signal_only) and repeat_text is None and not direct_conversation:
             if latest_human and not (is_private or proactive_observation):
                 gate_row = latest_human.msg_id
             action, continued = await _judge_turn(
@@ -2675,6 +2790,11 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                 )
 
         logger.info(f"Agent决策结果: {strategy}")
+        if opening and not delivered[0]:
+            try:
+                await opening.record("silent", 6 * 3600)
+            except Exception as error:
+                logger.warning(f"记录本次未分享失败 error_type={type(error).__name__}")
 
     except Exception as e:
         logger.error(f"回复逻辑执行失败: {e}")
@@ -2701,6 +2821,7 @@ async def handle_reply_request(request: ReplyRequest) -> None:
                 participation.engaged(participation_key)
         observation_guard.reset(observation_token)
         delivery_context.reset(delivery_token)
+        current_opening.reset(opening_token)
 
 
 def _build_wordcloud_image(words: str) -> BytesIO:

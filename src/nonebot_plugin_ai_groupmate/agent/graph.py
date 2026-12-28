@@ -798,6 +798,8 @@ def _make_agent_node(
     request_kwargs_factory: Callable[[str], dict[str, Any]] | None = None,
     builtin_tools: Sequence[dict[str, Any]] = (),
     terminal_metadata: Sequence[TerminalMetadata] = (),
+    *,
+    proactive_observation: bool = False,
 ) -> Any:
     system_messages = normalize_system_messages(system_prompt)
     bound_models: dict[tuple[str, ...], Any] = {}
@@ -823,7 +825,8 @@ def _make_agent_node(
             # local tool node.
             bound_model = _bind_model_tools(model, visible_tools, builtin_tools if image_search_tools is None else (), terminal_metadata)
             bound_models[tool_names] = bound_model
-        delivery_rule = [HumanMessage(content=COMPLETION_RULE)] if "reply_user" in tool_names else []
+        require_delivery = "reply_user" in tool_names and not proactive_observation
+        delivery_rule = [HumanMessage(content=COMPLETION_RULE)] if require_delivery else []
         full: list[BaseMessage] = [*system_messages, *delivery_rule, *state["messages"]]
         if image_search_tools is not None:
             verification_hint = (
@@ -927,6 +930,10 @@ def _make_agent_node(
                 logger.info(f"[AgentTrace] recovered_finish_control session={state['session_id']}")
 
             if _has_unfinished_reply(response, full):
+                if proactive_observation:
+                    # Nobody requested work. Drop an empty promise instead of demanding a deliverable.
+                    response = AIMessage(content="")
+                    break
                 rejected_progress_replies += 1
                 logger.warning(
                     f"[AgentTrace] unfinished_reply_blocked session={state['session_id']} "
@@ -2050,6 +2057,7 @@ def build_chat_graph(
     terminal_metadata: TerminalMetadata | None = None,
     initiative_metadata: TerminalMetadata | None = None,
     round_metadata: TerminalMetadata | None = None,
+    proactive_observation: bool = False,
 ) -> Any:
     # Arm the next signal promptly, before optional background memory updates.
     private_fields = tuple(item for item in (round_metadata, terminal_metadata, initiative_metadata) if item is not None)
@@ -2070,6 +2078,7 @@ def build_chat_graph(
             request_kwargs_factory,
             builtin_tools,
             private_fields,
+            proactive_observation=proactive_observation,
         ),
     )
     builder.add_node(

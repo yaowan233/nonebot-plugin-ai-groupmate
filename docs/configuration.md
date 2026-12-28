@@ -111,7 +111,36 @@ AI_GROUPMATE__OPENAI_SEARCH_API_KEY=替换为有该模型权限的OpenAI密钥
 
 网页搜索使用单独的 API 密钥，会产生 API 费用。Sound 和 ChatGPT 登录状态不用于搜索。已有实例显式指定的服务继续生效。若此前只填了 Tavily 密钥，升级后要继续用它，请明确设置 `web_search_provider=tavily`。也可选择 `deepseek` 并配置 `deepseek_search_api_key`。图片检索仍使用各自的服务。
 
-旧版的自主选题、定时研究和作品推送流程已经移除，旧开关不再生效。已有项目和公开笔记无需迁移，详见[自主行为说明](./agent-autonomy-plan.md)。
+**自主浏览与分享**　默认关闭。配置中心 → 基础行为可热切换。使用已配置的 Flash 判断模型和网页搜索服务，可能产生额外费用。首次可用以下配置只观察结果。
+
+```dotenv
+AI_GROUPMATE__EXPLORATION_MODE=preview
+AI_GROUPMATE__EXPLORATION_DAILY_SESSIONS=4
+AI_GROUPMATE__EXPLORATION_DAILY_MEDIA=2
+AI_GROUPMATE__EXPLORATION_MAX_SOURCES=12
+AI_GROUPMATE__EXPLORATION_DAILY_SHARES=2
+```
+
+| 配置 | 行为 |
+| --- | --- |
+| `exploration_mode` | `off` 关闭，`preview` 浏览并预演时机，`share` 允许在合适的群里开场。 |
+| `exploration_daily_sessions` | 每账号每天最多浏览轮数，1 到 24，默认 4。 |
+| `exploration_daily_media` | 每账号每天最多深入查看媒体的次数，0 到 24，默认 2。设为 0 时只读文字。每轮至多一次，失败也计入。 |
+| `exploration_max_sources` | 每账号的关注上限，1 到 48，默认 12。调低后保留原有关注，满额后暂停新增。 |
+| `exploration_daily_shares` | 每账号每天最多主动分享次数，1 到 8，默认 2。额度按 UTC 日重置。 |
+| `exploration_profile` | 可选，最多 500 字。只填可用于公开搜索的兴趣偏好，勿填群聊原文或隐私。 |
+
+浏览需开启 `initiative_enabled`。评估和开场还需要 `proactive_observation_enabled`、本群结构化消息及正数回复概率。管理员登录配置中心后，点击「浏览手记」查看活动。旧版定时研究和作品推送保持移除，旧项目和公开笔记无需迁移。详见[自主行为说明](./agent-autonomy-plan.md)。
+
+查看配图、视频抽帧或语音片段会把选中的素材发送给配置的主模型，图片和抽帧还可使用备用视觉模型。预演模式也可能产生费用。字幕无需额外的多模态模型。普通网页视频和语音需要运行环境提供 `ffmpeg` 和相应的模型能力。缺少时仍可读文字、字幕、配图和公开预览帧。
+
+**可选的自建 RSSHub**　默认直连读取公开信息。B 站或微博有时会限制访问。已有可信 RSSHub 服务时，可在 Bot 环境变量里指定服务根地址并重启。例如，同一 Docker 网络中的服务名为 `rsshub`、端口为 `1200` 时，可以填写
+
+```dotenv
+AI_GROUPMATE__EXPLORATION_RSSHUB_URL=http://rsshub:1200
+```
+
+此项只从运行环境读取。配置后，B 站[投稿](https://github.com/DIYgod/RSSHub/blob/master/lib/routes/bilibili/video.ts)、[动态](https://github.com/DIYgod/RSSHub/blob/master/lib/routes/bilibili/dynamic.ts)及[微博用户](https://github.com/DIYgod/RSSHub/blob/master/lib/routes/weibo/user.ts)三个列表使用 RSSHub。只接受 HTTP(S) 根地址，不带凭据、路径或查询参数。请求路径由程序根据固定路由和数字账号组成，禁止重定向。视频详情仍通过 B 站读取。插件不会安装 RSSHub、向它转交用户 Cookie 或自动切换公共实例。各路由能否返回内容取决于实例和上游服务。
 
 **绘图与改图**　需要开启文件工具和支持 Images API 的服务。使用独立服务时填写以下配置，地址应使用 HTTPS。
 
