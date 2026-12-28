@@ -23,10 +23,7 @@ class ScopedConfig(BaseModel):
     reply_probability: float = 0.03
     proactive_observation_enabled: bool = True
     initiative_enabled: bool = True
-    initiative_discovery_enabled: bool = True
-    initiative_discovery_web_enabled: bool = False
-    initiative_discovery_community_enabled: bool = True
-    initiative_bot_ids: list[str] = Field(default_factory=list, description="不计入群友反馈和共同兴趣的已知自动账号")
+    initiative_bot_ids: list[str] = Field(default_factory=list, description="不计入群友反馈的已知自动账号")
     agent_event_decisions_enabled: bool = True
     # Explicit group lists define which groups may share observation summaries.
     cross_group_spaces: dict[str, list[str]] = Field(default_factory=dict)
@@ -51,7 +48,7 @@ class ScopedConfig(BaseModel):
     proactive_friend_request: bool = True
     native_friend_request_enabled: bool = False
     proactive_private_message: bool = True
-    continuous_conversation_minutes: float = 5.0
+    continuous_conversation_minutes: float = Field(default=5.0, description="有人明确呼叫 Bot 后，全群都可以直接接话。模型按上下文判断是否回复。设为 0 同时关闭个人问答跟进。")
     conversation_thread_minutes: float = Field(default=30, ge=0, le=180, description="同一群友和 Bot 实际交流后，按上下文判断后续消息的空闲时长。连续对话关闭时无效。")
     group_style_learning_enabled: bool = True
     group_jargon_learning_enabled: bool = True
@@ -132,7 +129,6 @@ class ScopedConfig(BaseModel):
         default=32768, ge=1, description="主模型单次输出上限；留空使用供应商默认，推理是否计入由供应商决定",
     )
     chat_api_format: Literal["openai", "anthropic", "vertex", "chatgpt"] = "openai"
-    creative_audio_input_enabled: bool = False  # 仅支持 input_audio 的 OpenAI 兼容模型可开启
     chat_multimodal: bool = True  # 主聊天模型是否支持图片输入
     chat_responses_builtin_tools: list[
         Literal[

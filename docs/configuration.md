@@ -87,9 +87,10 @@ FastAPI 驱动下默认注册以下页面。修改 `usage_webui_path` 可替换�
 | 调整称呼和性格 | `bot_name` 设置名字，`personality_setting` 设置表达习惯和兴趣。群聊、私聊共用，不要填入秘密。 |
 | 降低插话频率 | `reply_probability` 默认 `0.03`。有效值为 `0` 时也会暂停该群的自主查看。群级配置可覆盖全局概率。 |
 | 关闭定时巡群 | `proactive_observation_enabled=false` |
-| 暂停自主选题，保留已有想法 | `initiative_discovery_enabled=false`。关闭 `initiative_enabled` 还会停止使用便签和相关唤醒。 |
-| 排除其他自动账号 | `initiative_bot_ids` 写为字符串数组，例如 `["10001","10002"]`。这些账号不计入共同兴趣和反馈。 |
-| 不用每句都 @ | `continuous_conversation_minutes` 默认 `5` 分钟。Bot 确认发出文字后，`conversation_thread_minutes` 默认从最近一次交流起再跟进 `30` 分钟，设为 `0` 只用原窗口。前者设为 `0` 会同时关闭两种未点名跟进。 |
+| 停用群聊便签和插话反馈 | `initiative_enabled=false`。便签本身不会触发后台任务。 |
+| 排除其他自动账号 | `initiative_bot_ids` 写为字符串数组，例如 `["10001","10002"]`。这些账号不计入接话反馈。 |
+| 全群连续对话 | `continuous_conversation_minutes` 默认 `5` 分钟。有人明确呼叫 Bot 后，同群其他人也能直接接话。判断模型结合群聊上下文决定是否回复，跳过的闲聊不会续期。活跃群的判断调用量可能增加。设为 `0` 同时关闭个人问答跟进。 |
+| 个人问答跟进 | `conversation_thread_minutes` 默认 `30` 分钟。Bot 确认发出文字后，参与问答的群友在全群窗口结束后仍能继续追问。设为 `0` 只保留全群窗口。 |
 | 合并连续短消息 | `group_message_debounce_seconds` 调整等待时间，`group_message_debounce_max_seconds` 限制最长等待。 |
 | 调整表达学习 | `group_style_learning_enabled` 和 `group_jargon_learning_enabled` 分别控制群表达和黑话学习。 |
 | 限制自动联系或设置联动群 | 见[好友与跨群协作](./usage.md#好友与跨群协作)。 |
@@ -98,22 +99,19 @@ FastAPI 驱动下默认注册以下页面。修改 `usage_webui_path` 可替换�
 
 进程内保留最近四轮问答的短摘录。每个账号、群和参与者最多暂存六条补充消息的记录编号，最长 30 分钟。再次使用时从当前群的消息历史读取。判断请求从最近 12 条以内开始追加，最多 32 条，过长时分段缩短。Flash 把处理状态、约定和当前发言者等变化信息放在历史之后。模型服务返回缓存用量时，可在 `Gatekeeper Token` 日志中查看。
 
-**作品复看**　支持看图的主模型可收到 SVG 渲染预览。声音作品默认在本地检查 WAV 时长、声道和分段电平。只有当前主模型支持 OpenAI 兼容的 `input_audio` 输入和工具调用时，才建议设置 `creative_audio_input_enabled=true`。开启后，复看会把成品 WAV 一起发送给该模型，可能增加用量。
-
 ## 联网搜索和绘图
 
-**网页搜索**　群聊查资料和自主研究默认使用 OpenAI [Responses API 的网页搜索](https://developers.openai.com/api/docs/guides/tools-web-search)，工具为 `web_search`，模型为 `gpt-6.3-astra`。只向官方接口传入查询及筛选条件，从网页引用中提取最多三条带来源的摘要。日期范围由搜索模型参考，域名还会在本地复核。
+**网页搜索**　群聊查资料默认使用 OpenAI [Responses API 的网页搜索](https://developers.openai.com/api/docs/guides/tools-web-search)，工具为 `web_search`，模型为 `gpt-6.3-astra`。只向官方接口传入查询及筛选条件，从网页引用中提取最多三条带来源的摘要。日期范围由搜索模型参考，域名还会在本地复核。
 
 ```dotenv
 AI_GROUPMATE__WEB_SEARCH_PROVIDER=openai
 AI_GROUPMATE__OPENAI_SEARCH_MODEL=gpt-6.3-astra
 AI_GROUPMATE__OPENAI_SEARCH_API_KEY=替换为有该模型权限的OpenAI密钥
-AI_GROUPMATE__INITIATIVE_DISCOVERY_WEB_ENABLED=true
 ```
 
 网页搜索使用单独的 API 密钥，会产生 API 费用。Sound 和 ChatGPT 登录状态不用于搜索。已有实例显式指定的服务继续生效。若此前只填了 Tavily 密钥，升级后要继续用它，请明确设置 `web_search_provider=tavily`。也可选择 `deepseek` 并配置 `deepseek_search_api_key`。图片检索仍使用各自的服务。
 
-仅需要收到请求时才搜索，可省略最后一行。自主探索依赖自主查看、便签和兴趣探索开关，会产生后台请求。默认参考本群话题提取的公开概念，可能将选出的查询交给搜索服务。设置 `initiative_discovery_community_enabled=false` 可关闭群聊主题和分享反馈对公开探索的引导。
+旧版的自主选题、定时研究和作品推送流程已经移除，旧开关不再生效。已有项目和公开笔记无需迁移，详见[自主行为说明](./agent-autonomy-plan.md)。
 
 **绘图与改图**　需要开启文件工具和支持 Images API 的服务。使用独立服务时填写以下配置，地址应使用 HTTPS。
 

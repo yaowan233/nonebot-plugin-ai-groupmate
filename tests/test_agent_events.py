@@ -166,6 +166,9 @@ async def test_reconsideration_refreshes_verified_history_and_keeps_its_own_goal
         db.add_all([message("我自己刻了一块"), message("旁人原话", actor="other"), message("别的账号", bot_id="other"),
                     message("其他群原话", group="else"), message("以前的私聊", scope="private"),
                     UserRelation(user_id=e.actor, user_name="p", favorability=30, tags=["隐藏标签"]),
+                    Initiative(bot_id=e.bot.self_id, session_id=shared, title="旧作", revision=uuid4().hex,
+                               kind="wish", thought="旧研究的交往建议", peer=e.actor, sources=[1], signals=[],
+                               project={"editions": []}, wake_reason="spent", updated_at=e.now, expires_at=e.now + timedelta(days=1)),
                     Initiative(bot_id=e.bot.self_id, session_id=shared, title="木头", revision=uuid4().hex,
                                kind="wish", thought="我想试着和对方合作", peer=e.actor, sources=[1], signals=[],
                                wake_reason="spent", updated_at=e.now, expires_at=e.now + timedelta(days=1))])
@@ -176,7 +179,7 @@ async def test_reconsideration_refreshes_verified_history_and_keeps_its_own_goal
     prompt = str(e.model.inputs[-1])
     for included in ("等听过对方的新想法再看", "木刻小组", "我自己刻了一块", "我想试着和对方合作", "朋友/熟人"):
         assert included in prompt
-    for excluded in ("旁人原话", "别的账号", "其他群原话", "以前的私聊", "隐藏标签", "另一个群", e.request.flag):
+    for excluded in ("旁人原话", "别的账号", "其他群原话", "以前的私聊", "隐藏标签", "另一个群", "旧研究的交往建议", e.request.flag):
         assert excluded not in prompt
     assert e.calls == [(e.bot.self_id, "set_friend_add_request", {"flag": e.request.flag, "approve": True})]
     assert not (await saved_event(e)).sealed_payload

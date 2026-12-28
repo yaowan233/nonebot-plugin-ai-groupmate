@@ -12,7 +12,7 @@
 [![uv](https://img.shields.io/badge/deps-uv-black?logo=uv)](https://github.com/astral-sh/uv)
 [![Ruff](https://img.shields.io/badge/lint-Ruff-black?logo=ruff)](https://github.com/astral-sh/ruff)
 
-**会接梗、会斗图，也有自己爱好的 AI 群友。**
+**会接梗、会斗图，也有自己偏好的 AI 群友。**
 
 [💬 聊天实录](#聊天实录) · [💿 安装](#快速开始) · [⚙️ 配置](#常用配置) · [🎮 指令](./docs/usage.md#指令速查)
 
@@ -39,7 +39,7 @@
 
 ## 🎉 在群里能玩什么
 
-它会从群里常聊的话题里挑自己感兴趣的事，慢慢做成小作品。发现几位群友也有兴趣，就等个空档拿出来一起玩。大家怎么接话、有没有动手试，都会影响它下次怎么分享。暂时没人搭理，它也能自己接着捣鼓。
+它能跟上群里正在聊的话题，记得自己做过的选择。想一起做点东西，可以把图片或文件发到群里，大家轮流提改法，让它接着上一版继续做。
 
 | 试试看 | 在群里这样说 |
 | --- | --- |
@@ -113,8 +113,7 @@ AI_GROUPMATE__REPLY_PROBABILITY=0.01
 | --- | --- |
 | 随机接话 | `reply_probability` 默认为 `0.03`。普通消息有 3% 的机会进入接话判断。设为 `0` 同时暂停该群的主动查看。 |
 | 定时看群 | `proactive_observation_enabled` 默认开启。设为 `false` 关闭定时查看，保留随机接话。 |
-| 自主选题 | `initiative_discovery_enabled` 默认开启。设为 `false` 暂停选题，保留已有想法。 |
-| 自主联网 | `initiative_discovery_web_enabled` 默认关闭。开启前先[配置搜索服务](./docs/configuration.md#联网搜索和绘图)，后台探索会产生请求。 |
+| 群聊便签 | `initiative_enabled` 默认开启。Bot 可以在聊天中记下自己的想法和选择。便签不会单独触发发言。 |
 | 绘图改图 | `image_generation_enabled` 默认关闭。需要[绘图服务](./docs/configuration.md#联网搜索和绘图)和能看图的模型。 |
 
 <details>

@@ -10,13 +10,12 @@ from nonebot_plugin_alconna import Target, UniMessage
 from ..model import ChatHistory
 from .rounds import record_reply
 from .delivery import OutboundIdentity, send_and_finalize
-from .feedback import post_context
 from .chat_text import plain_chat_text, wants_original_format
-from .hobby_media import send_part, prepare_display
 from ..reply_guard import is_request_active
 from .member_tools import member_aliases
 from .tool_results import tool_failure, tool_skipped, tool_success, parse_tool_result
 from .outbound_plan import compose_segments
+from ..participation import group_delivery_allowed
 from .schedule_tools import _create_task, resolve_promise
 from ..message_metadata import is_reliable_platform_id
 from ..message_repository import find_by_platform_id, structured_id_in_scope
@@ -155,15 +154,6 @@ def create_reply_tool(
             # 使用识别到的原文，避免模型添加不可见空白或改变换行。
             content = repeat_text
 
-        # The reviewer chose a real message from this group. Never let the
-        # writing turn infer a different target from chat text or user input.
-        source = post_context.get()
-        if source and source.revision:
-            if reply_to and reply_to != source.anchor:
-                return tool_failure("invalid_reply_target", "开场只能引用先前选定的本群消息。", delivery_state="not_attempted")
-            reply_to = source.anchor
-
-        display = None
         send_started = False
         try:
             try:
@@ -175,10 +165,6 @@ def create_reply_tool(
                 if not wants_original_format(request_text) and "```" not in content and "~~~" not in content:
                     content = _dedupe_consecutive_lines(content)
             content = hide_other_group_ids(content, session_id, cross_group_spaces or {})
-            if (source and source.display and source.caption_limit
-                    and (len(content) > source.caption_limit or len(content.splitlines()) > 1)):
-                return tool_failure("shorter_caption", f"成品会一起发。只留一句自己的感受，最多{source.caption_limit}字，不展开过程。",
-                                    retryable=True, delivery_state="not_attempted")
             current_pattern = r"(?<![\w@])@current(?=$|[\s，。,.!！?？:：;；、)）\]\"'”’])"
             if re.search(current_pattern, content, re.IGNORECASE):
                 if not current_user_id:
@@ -192,24 +178,7 @@ def create_reply_tool(
             if promising and (not promise_bot_id or not promise_text.strip() or len(promise_text) > 400
                               or not 10 <= promise_minutes <= 10080 or next_step != "end" or meme_only):
                 return tool_failure("invalid_promise", "没有安排后续消息。请说明限制或不作承诺。", delivery_state="not_attempted")
-            claimed = False
-            if source and source.display:
-                from ..participation import delivery_context
-
-                target = delivery_context.get()
-                if (not source.claim or not target or not target[1] or target[0][1] != session_id
-                        or promising or meme_only or next_step != "end"):
-                    return tool_skipped("invalid_display", "本轮不能展示作品。", delivery_state="not_attempted")
-                await db_session.commit()
-                display = await prepare_display(target[0], source.title, source.revision)
-                if not display:
-                    return tool_skipped("unavailable_display", "作品未通过展示检查，先留着。", delivery_state="not_attempted")
-                meme_intent = ""
             if not promising and casual_meme_sender is not None and meme_intent.strip() and next_step == "end" and repeat_text is None and "@" not in content:
-                if source and source.claim:
-                    if not await source.claim():
-                        return tool_skipped("expired_opening", "开场机会已过。", delivery_state="not_attempted")
-                    claimed = True
                 try:
                     result = await casual_meme_sender(intent=meme_intent.strip()[:500], text=content, image_only=meme_only, reply_to=reply_to)
                 except Exception as error:
@@ -293,11 +262,7 @@ def create_reply_tool(
                     delivery_state="not_attempted",
                 )
 
-            if source and source.claim and not claimed and not await source.claim():
-                return tool_skipped("expired_opening", "开场机会已过。", delivery_state="not_attempted")
             outgoing = message or UniMessage.text(content)
-            if display and display.kind == "image":
-                outgoing += UniMessage.image(raw=display.data, mimetype=display.mime, name=display.name)
             outgoing = compose_segments([outgoing], quoted_id)
             def record(msg_id: str) -> list[ChatHistory]:
                 return [ChatHistory(
@@ -307,8 +272,6 @@ def create_reply_tool(
                 )]
             promise_data = {}
             if promising:
-                from ..participation import group_delivery_allowed
-
                 if not group_delivery_allowed(session_id):
                     return tool_skipped("paused", "主动发言已暂停。", delivery_state="not_attempted")
                 scheduled = await _create_task(
@@ -323,8 +286,6 @@ def create_reply_tool(
             attempted_sends.add((normalized_content, quoted_id))
             send_started = True
             options: dict[str, Any] = {"target": send_target} if send_target is not None else {}
-            if display:
-                options["fallback"] = False
             confirmed, resolved = False, False
             try:
                 delivery = await send_and_finalize(db_session, session_id, outgoing, send_options=options, record=record,
@@ -343,16 +304,7 @@ def create_reply_tool(
                 if on_confirmed_text:
                     on_confirmed_text(delivery.message_id)
                     record_reply(session_id, delivery.message_id, content)
-                artifact_id = ""
-                if display and display.kind == "image":
-                    artifact_id = delivery.message_id
-                elif display and (request_id is None or await is_request_active(session_id, request_id)):
-                    try:
-                        artifact_id = await send_part(db_session, session_id, bot_name, display, options=options,
-                                                      recovery=recovery_enabled, identity=outbound_identity)
-                    except Exception as error:
-                        logger.warning(f"[作品展示] 未确认附件 type={type(error).__name__}")
-                await confirmed_text(session_id, delivery.message_id, content, display=display, artifact_id=artifact_id)
+                await confirmed_text(session_id, delivery.message_id, content)
             logger.info(f"Bot已回复: {content}")
             return tool_success(
                 "message_sent",

@@ -56,30 +56,6 @@ async def test_check_does_not_submit_and_tickets_are_isolated(tmp_path, monkeypa
     assert all(c.args[1] is None for c in channel.await_args_list)
 
 
-async def test_sound_unavailable_no_synthetic_fallback_or_leaking_production_notes(monkeypatch):
-    from nonebot_plugin_ai_groupmate.agent import sound, hobbies
-    from nonebot_plugin_ai_groupmate.scheduled_tasks import utcnow
-
-    monkeypatch.setattr(sound, "available", lambda: False)
-    task = hobbies.HobbyInput.model_validate({"work_format": "sound", "work": json.dumps(BRIEF), "show": "想给大家听"})
-    assert hobbies.revise(None, task, utcnow()) is None
-    assert "description" not in sound.project_guide()
-    monkeypatch.setattr(sound, "available", lambda: True)
-    assert "instrumental" in sound.project_guide()
-    project = hobbies.revise(None, task, utcnow())
-    assert project
-    assert not hobbies.revise(project, hobbies.HobbyInput.model_validate({"excerpt": "description"}), utcnow())
-    channel = AsyncMock(return_value=("pending", b""))
-    monkeypatch.setattr(sound, "exchange", channel)
-    edition = project["editions"][0]
-    assert not await sound.project_audio("bot", "", edition, submit=True)
-    assert not await sound.project_audio("bot", "", edition)
-    assert not await sound.project_audio("bot", "group", edition)
-    assert channel.await_args_list[0].args[0] == channel.await_args_list[1].args[0]
-    assert channel.await_args_list[2].args[0] != channel.await_args_list[0].args[0]
-    assert channel.await_args_list[1].args[1] is None
-
-
 @pytest.mark.parametrize("bad", [{"seconds": 31}, {"seconds": True}, {"kind": "speech"}, {"tool": "arbitrary"}, {"description": "a\nb"}])
 def test_no_transport_for_invalid_requests(bad):
     from nonebot_plugin_ai_groupmate.agent.sound import Brief

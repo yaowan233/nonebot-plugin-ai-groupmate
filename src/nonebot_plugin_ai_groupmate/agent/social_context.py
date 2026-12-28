@@ -10,6 +10,7 @@ from nonebot_plugin_orm import get_session
 from nonebot_plugin_uninfo import SceneType, QryItrface
 
 from ..model import Initiative, UserRelation, StructuredMessage
+from .initiative import chat_note_filter
 from ..runtime_config import get_runtime_config
 from ..scheduled_tasks import utcnow
 from ..structured_message import adapter_name
@@ -47,6 +48,7 @@ async def relationship_context(bot: Bot, actor: str, interface: QryItrface | Non
         ).order_by(StructuredMessage.created_at.desc()).limit(24))).all()
         notes = (await db.scalars(select(Initiative).where(
             Initiative.bot_id == bot_id, Initiative.peer == actor, Initiative.expires_at > utcnow(),
+            *chat_note_filter(),
         ).order_by(Initiative.updated_at.desc()).limit(8))).all() if get_runtime_config().initiative_enabled else []
         db.expunge_all()
 

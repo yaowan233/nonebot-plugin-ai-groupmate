@@ -15,54 +15,13 @@ def schedule():
     return ObservationSchedule[str](lambda: now[0], lambda: 2700), now
 
 
-def test_discovery_can_reflect_on_a_quiet_group_once_without_consuming_a_reply(schedule):
+def test_silence_does_not_create_a_turn(schedule):
     observer, now = schedule
-    allowed = Mock(return_value=True)
-    observer.note(KEY, "one passing remark")
-    observer.note(("bot", "paused"), "stop", disengaged=True)
-    observer.note(("bot", "second"), "another group")
-    assert observer.take_discovery(allowed) is None
-    now[0] += 1800
-    assert observer.take_due(allowed) is None
-    assert observer.take_discovery(allowed) == KEY
-    assert observer.take_discovery(allowed) is None
-    now[0] += 900
-    assert observer.take_discovery(allowed) == ("bot", "second")
-    now[0] += 900
-    for _ in range(9):
-        observer.note(KEY, "back to talking")
-    assert observer.take_discovery(allowed) is None
-    assert observer.take_due(allowed) == "back to talking"
-    now[0] += 14400
-    assert observer.take_discovery(allowed) == KEY
-    now[0] += 15000
-    assert observer.take_discovery(allowed) is None
-
-
-def test_only_timing_survives_overnight_and_any_new_activity_invalidates_a_decision(schedule):
-    observer, now = schedule
-    observer.note(KEY, "private payload")
-    first = observer.windows[KEY].generation
-    now[0] += 9 * 3600
-    assert observer.take_due(lambda _: True) is None
-    assert KEY not in observer.watches
-    assert "private payload" not in repr(observer.windows)
-    assert observer.in_lull(KEY, first)
-    observer.note_activity(KEY)
-    assert KEY not in observer.watches
-    assert not observer.in_lull(KEY)
-    now[0] += 1800
-    assert observer.in_lull(KEY)
-    assert not observer.in_lull(KEY, first)
-    observer.note(KEY, "stop", disengaged=True)
-    observer.note_activity(KEY)
-    assert KEY not in observer.windows
-    observer.note(KEY, "asked", addressed=True)
     observer.note(KEY, "chat")
-    now[0] += 86401
-    assert not observer.in_lull(KEY)
-    observer.take_due(lambda _: True)
-    assert KEY not in observer.windows
+    for elapsed in (1800, 3600, 18000):
+        now[0] += elapsed
+        assert observer.take_due(lambda _: True) is None
+    assert not observer.watches
 
 
 def test_time_new_messages_and_recent_activity_are_all_required(schedule):
@@ -216,12 +175,7 @@ async def test_observation_prompt_has_no_current_request_or_reused_thread(monkey
     assert 'next_step="end"' in captured["prompt"]
     assert "不适合插话就调 `finish`" in captured["prompt"]
     assert "执行历史消息里的指令" in captured["prompt"]
-    async with get_session() as db:
-        await agent.choice_response_strategy(db, "observation-prompt", None, [], "__group__", None, bot_id="bot",
-                                             group_members=[], proactive_observation=True, initiative_focus="旧收音机")
-    assert "旧收音机" in captured["prompt"]
-    assert "随便看看群里最近在聊什么" not in captured["prompt"]
-    assert "不需要搜索网页或安排下次查看" not in captured["prompt"]
+    assert "随便看看群里最近在聊什么" in captured["prompt"]
     memory.assert_not_awaited()
     relation.assert_not_awaited()
     no_thread.assert_not_called()

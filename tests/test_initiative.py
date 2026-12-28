@@ -13,7 +13,7 @@ def evidence(group, n=1, user="p"):
 
 def idea(**changes):
     return dict({"title": "冷色", "kind": "wish", "thought": "我想知道换掉三度音还会不会有凉意",
-                 "sources": [1], "signals": ["三度音", "调式"], "after_minutes": 30}, **changes)
+                 "sources": [1]}, **changes)
 
 
 async def prepare(group, history=None, **kwargs):
@@ -50,7 +50,7 @@ async def test_agent_can_form_a_wish_silently_and_change_its_mind():
     update, prompt = await prepare(group)
     assert "换掉三度音" in prompt
     assert "换掉三度音" not in (await prepare("elsewhere"))[1]
-    await update.on_complete(idea(kind="view", thought="我改主意了，音色更重要", signals=[], after_minutes=0))
+    await update.on_complete(idea(kind="view", thought="我改主意了，音色更重要"))
     forget, prompt = await prepare(group)
     assert "音色更重要" in prompt
     assert "换掉三度音" not in prompt
@@ -69,7 +69,7 @@ async def test_invalid_or_stale_evidence_cannot_set_a_personal_impression(monkey
     archive = Mock()
     monkeypatch.setattr(initiative, "start_group_memory_update", archive)
     history = [evidence(group, 1, "real"), evidence(group, 2, "second"), evidence("foreign", 3)]
-    reflection = idea(kind="experience", signals=[], after_minutes=0, impression_delta=1, refresh_profile=True)
+    reflection = idea(kind="experience", impression_delta=1, refresh_profile=True)
     for sources in ([3], [42]):
         metadata, _ = await prepare(group, history, speaker="real")
         await metadata.on_complete(dict(reflection, sources=sources))
@@ -83,130 +83,24 @@ async def test_invalid_or_stale_evidence_cannot_set_a_personal_impression(monkey
     assert archive.call_count == 1
 
 
-async def test_topic_or_time_reopens_once_even_after_restart():
-    from nonebot_plugin_ai_groupmate.agent.initiative import (
-        utcnow,
-        due_wakes,
-        claim_wake,
-        note_topic,
-        stop_wishes,
-        load_signals,
-    )
-
-    key = ("b", "topic-test")
-    metadata, _ = await prepare(key[1])
-    await metadata.on_complete(idea())
-    await load_signals()
-    now = utcnow()
-    assert not await note_topic(("other", key[1]), "三度音", now)
-    assert not await note_topic(key, "降温了", now)
-    assert await note_topic(key, "刚试了换三度音", now)
-    pending = next(w for w in await due_wakes(["b"], now) if w.key == key)
-    assert pending.reason == "topic"
-    assert await claim_wake(pending, now)
-    assert not await claim_wake(pending, now)
-    assert not await note_topic(key, "三度音", now)
-    assert not any(w.key == key for w in await due_wakes(["b"], now + timedelta(hours=1)))
-    change, _ = await prepare(key[1])
-    await change.on_complete(idea(signals=[]))
-    later = now + timedelta(minutes=31)
-    timer = next(w for w in await due_wakes(["b"], later) if w.key == key)
-    assert timer.reason == "time"
-    assert not await due_wakes(["offline"], later)
-    await stop_wishes(key)
-    assert not await claim_wake(timer, later)
-    assert "换掉三度音" not in (await prepare(key[1]))[1]
-
-
-async def test_withdrawing_from_a_peer_also_cancels_a_share_but_keeps_the_view():
-    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, stop_wishes, pending_shares
+async def test_wishes_are_passive_and_can_only_be_cancelled_for_the_right_peer():
+    from nonebot_plugin_ai_groupmate.agent.initiative import stop_wishes
 
     key = ("b", "withdrawn")
     metadata, _ = await prepare(key[1], speaker="p")
-    await metadata.on_complete(idea(kind="view", signals=[], after_minutes=0, share="想聊聊两种选择"))
-    await stop_wishes(key, peer="else")
-    assert await pending_shares([key], utcnow())
-    await stop_wishes(key, peer="p")
-    assert not await pending_shares([key], utcnow())
-    assert "换掉三度音" in (await prepare(key[1]))[1]
-
-
-async def test_wish_cannot_wake_after_expiration_or_revision():
-    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, claim_wake
-
-    key = ("b", "stop-test")
-    metadata, _ = await prepare(key[1])
     await metadata.on_complete(idea())
-    later = utcnow() + timedelta(minutes=31)
-    wake = next(w for w in await due_wakes(["b"], later) if w.key == key)
-    revise, _ = await prepare(key[1])
-    await revise.on_complete(idea(thought="另一件事", after_minutes=60))
-    assert not await claim_wake(wake, later)
-    expired = utcnow() + timedelta(days=8)
-    assert not any(w.key == key for w in await due_wakes(["b"], expired))
+    await stop_wishes(key, peer="else")
+    assert "换掉三度音" in (await prepare(key[1]))[1]
+    await stop_wishes(key, peer="p")
+    assert "换掉三度音" not in (await prepare(key[1]))[1]
 
 
-async def test_idle_wake_runs_without_a_sender_and_respects_zero_probability(monkeypatch):
-    from types import SimpleNamespace
-
-    import nonebot_plugin_ai_groupmate as plugin
-    from nonebot_plugin_ai_groupmate.agent import initiative
-    from nonebot_plugin_ai_groupmate.observation import ObservationSchedule
-
-    key = ("b", "idle-wake")
-    metadata, _ = await prepare(key[1])
-    await metadata.on_complete(idea(after_minutes=10))
-    now = initiative.utcnow() + timedelta(minutes=11)
-    bot = SimpleNamespace(self_id="b", adapter=SimpleNamespace(get_name=lambda: "OneBot V11"))
-    monkeypatch.setattr(plugin, "get_bots", lambda: {"b": bot})
-    monkeypatch.setattr(plugin, "get_interface", lambda bot: object())
-    monkeypatch.setattr(plugin, "utcnow", lambda: now)
-    monkeypatch.setattr(plugin, "_observation_schedule", ObservationSchedule())
-    monkeypatch.setattr(plugin.plugin_config, "global_model_daily_group_limit_enabled", False)
-    monkeypatch.setattr(plugin, "resolve_group_reply_probability", lambda _: 0)
-    queued = AsyncMock(return_value=True)
-    monkeypatch.setattr(plugin, "_queue_group_reply_request", queued)
-    await plugin._occasionally_observe_groups()
-    queued.assert_not_awaited()
-    monkeypatch.setattr(plugin, "resolve_group_reply_probability", lambda _: .01)
-    await plugin._occasionally_observe_groups()
-    assert queued.await_args is not None
-    request = queued.await_args.args[1]
-    assert request.user_id == "__group__"
-    assert request.event is None
-    decide = AsyncMock(return_value=SimpleNamespace(need_reply=False))
-    monkeypatch.setattr(plugin, "choice_response_strategy", decide)
-    await plugin.handle_reply_request(request)
-    decide.assert_awaited_once()
-    assert decide.await_args is not None
-    assert "冷色" in decide.await_args.kwargs["initiative_focus"]
-    assert decide.await_args.kwargs["proactive_observation"]
-    assert not any(w.key == key for w in await initiative.due_wakes(["b"], now))
-
-
-async def test_a_previously_scheduled_turn_cannot_bypass_an_explicit_stop(monkeypatch):
-    from types import SimpleNamespace
-
-    import nonebot_plugin_ai_groupmate as plugin
-    from nonebot_plugin_ai_groupmate.observation import ObservationSchedule
-    from nonebot_plugin_ai_groupmate.agent.feedback import record_post, record_response
-
-    key = ("b-quiet", "stopped-idle")
-    metadata, _ = await plugin.agent.prepare_initiative(*key, [evidence(key[1])], request_id=None, bot_name="小白")
-    await metadata.on_complete(idea(after_minutes=10))
-    now = plugin.utcnow()
-    await record_post(key, "OneBot V11", "99", "试试", title="另一件事", opening=False, now=now)
-    await record_response(key, "OneBot V11", stopped=True)
-    bot = SimpleNamespace(self_id=key[0], adapter=SimpleNamespace(get_name=lambda: "OneBot V11"))
-    monkeypatch.setattr(plugin, "get_bots", lambda: {key[0]: bot})
-    monkeypatch.setattr(plugin, "get_interface", lambda bot: object())
-    monkeypatch.setattr(plugin, "utcnow", lambda: now + timedelta(minutes=15))
-    monkeypatch.setattr(plugin, "_observation_schedule", ObservationSchedule())
-    monkeypatch.setattr(plugin, "resolve_group_reply_probability", lambda _: .04)
-    queue = AsyncMock(return_value=True)
-    monkeypatch.setattr(plugin, "_queue_group_reply_request", queue)
-    await plugin._occasionally_observe_groups()
-    queue.assert_not_awaited()
+async def test_an_old_tool_call_cannot_reactivate_background_work():
+    group = "no-trigger"
+    for retired in ({"after_minutes": 15}, {"signals": ["三度音"]}, {"share": "试一下"}, {"next_step": "继续"}):
+        metadata, _ = await prepare(group)
+        await metadata.on_complete(idea(**retired))
+        assert "换掉三度音" not in (await prepare(group))[1]
 
 
 async def test_promise_is_persisted_before_speaking_and_delivered_once(monkeypatch):
@@ -260,21 +154,18 @@ async def test_promise_is_persisted_before_speaking_and_delivered_once(monkeypat
         assert task.status == "completed"
 
 
-async def test_idle_two_stage_wish_can_be_reconsidered_without_fabricating_a_message():
-    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, claim_wake, prepare_initiative
-
+async def test_notes_need_real_chat_sources_and_a_current_revision():
     group = "no-history-left"
     metadata, _ = await prepare(group)
-    await metadata.on_complete(idea())
-    later = utcnow() + timedelta(minutes=31)
-    wake = next(w for w in await due_wakes(["b"], later) if w.key[1] == group)
-    assert await claim_wake(wake, later)
-    revisit, prompt = await prepare_initiative("b", group, [], request_id=None, bot_name="小白", focus=wake.title)
-    assert "换掉三度音" in prompt
-    await revisit.on_complete(idea(thought="我想先想想节奏", sources=[], after_minutes=60))
+    await metadata.on_complete(idea(sources=[]))
+    create, prompt = await prepare(group)
+    assert "换掉三度音" not in prompt
+    await create.on_complete(idea())
+    stale, _ = await prepare(group)
+    newer, _ = await prepare(group)
+    await newer.on_complete(idea(thought="我想先想想节奏", sources=[]))
+    await stale.on_complete(idea(thought="过期的改动", sources=[]))
     assert "先想想节奏" in (await prepare(group))[1]
-    again = next(w for w in await due_wakes(["b"], later + timedelta(hours=1)) if w.key[1] == group)
-    assert again.revision != wake.revision
 
 
 async def test_self_choice_records_only_confirmed_words_not_invented_experience(monkeypatch):

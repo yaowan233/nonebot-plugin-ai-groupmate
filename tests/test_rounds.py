@@ -3,7 +3,7 @@
 from uuid import uuid4
 
 import pytest
-from test_discovery import explorer as explorer
+from agent_fixtures import explorer as explorer
 from test_inbound_conversation import deliver_message as deliver_message
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
@@ -281,12 +281,17 @@ async def test_a_standalone_at_can_be_a_real_followup_without_an_explicit_plan(p
     await play.deliver(play.group, "221", "听我发信号再接下一句", addressed=True)
     play.model.decisions.append(("reply_user", {"content": "我等着", "next_step": "end"}))
     await play.run()
+    play.plugin._continuous_conversation_until.clear()
     await play.deliver(play.group, "222", "", original_message=Message(MessageSegment.at("bot-1")))
     play.model.decisions.append(("reply_user", {"content": "河流带走了那个名字", "next_step": "end"}))
     await play.run()
     judge.assert_awaited_once()
     assert play.sent[-1][1] == "河流带走了那个名字"
     assert play.model.tools[-1] == {"reply_user", "finish"}
+    play.queued.reset_mock()
+    await play.deliver(play.group, "223", "这句接得真好，下一句呢", user_id="another-member")
+    play.queued.assert_awaited_once()
+    assert play.queued.await_args.args[1].is_continuous
 
 
 async def test_longer_context_respects_user_stop_and_config_switch(play):
@@ -294,7 +299,7 @@ async def test_longer_context_respects_user_stop_and_config_switch(play):
     await play.deliver(play.group, "231", "别插话")
     await play.deliver(play.group, "232", "继续")
     assert play.queued.await_count == 1
-    assert not play.plugin._is_continuous_conversation(play.group, "member-1", "bot-1")
+    assert not play.plugin._is_continuous_conversation(play.group, "bot-1")
 
 
 async def test_decision_history_appends_across_silences_and_resets_in_chunks(play, judge):
@@ -322,6 +327,13 @@ async def test_decision_history_appends_across_silences_and_resets_in_chunks(pla
     assert "第14条要求" in prefix
     assert "第15条要求" not in prefix
     assert "第15条要求" in data["latest_message"]["text"]
+
+    # The same room prefix is also the evidence for a new speaker's follow-up.
+    judge.return_value = {"recipient": "bot", "should_reply": True, "continues_bot_conversation": True}
+    await play.deliver(play.group, "930", "你刚答应想的标题能给几个备选吗", user_id="another-member")
+    play.model.decisions.append(("reply_user", {"content": "可以，等他说完我给三个。"}))
+    await play.run()
+    assert play.sent[-1] == (play.group, "可以，等他说完我给三个。")
 
 
 async def test_gate_prefix_survives_speaker_switch_and_respects_edits():
@@ -429,6 +441,18 @@ async def test_no_new_window_when_conversation_is_disabled(play, monkeypatch):
     assert play.queued.await_count == 1
 
 
+async def test_room_stop_skips_another_members_queued_message_before_judging(play, flash_judge):
+    await play.deliver(play.group, "814", "帮忙挑个标题", addressed=True)
+    await play.deliver(play.group, "815", "那也帮我看看吧", user_id="guest")
+    request = play.queued.await_args.args[1]
+    assert request.is_continuous
+    await play.deliver(play.group, "816", "别插话")
+    judge = flash_judge("request")
+    await play.run(request)
+    judge.assert_not_awaited()
+    assert not play.sent
+
+
 async def test_stale_or_other_peoples_signals_cannot_spend_a_prepared_line(play, judge, monkeypatch):
     from types import SimpleNamespace
 
@@ -513,6 +537,42 @@ def flash_judge(play, monkeypatch):
         return model
 
     return choose
+
+
+async def test_another_member_can_join_the_group_turn_without_borrowing_the_first_members_agreement(play, flash_judge):
+    import json
+
+    await play.start("mention")
+    play.queued.reset_mock()
+    model = flash_judge("request")
+    await play.deliver(play.group, "902", "那我也来，咕咕能先讲下规则吗", user_id="newcomer")
+    play.queued.assert_awaited_once()
+    play.model.decisions.append(("reply_user", {"content": "轮流出题，猜中就换人。"}))
+    await play.run()
+    context = json.loads(model.await_args.args[0][-1].content)
+    assert context["latest_message"]["speaker_id"] == "newcomer"
+    assert any(row.get("role") == "self_bot" for row in context["recent_messages"])
+    assert "agreement" not in context.get("interaction", {})
+    assert "links" not in context.get("interaction", {})
+    assert "什么没有脚却会跑" not in str(context)
+    assert play.sent[-1] == (play.group, "轮流出题，猜中就换人。")
+
+
+@pytest.mark.parametrize(("intent", "text"), [
+    ("request", "那咕咕也帮我想个标题吧"),
+    ("group", "大家最近都在看什么"),
+    ("skip", "我把那份文件发给你了，小王"),
+])
+async def test_new_speaker_during_first_request_still_needs_a_bot_directed_intent(play, flash_judge, intent, text):
+    await play.deliver(play.group, "8001", "帮忙整理一下这份材料", addressed=True)
+    play.queued.reset_mock()
+    judge = flash_judge(intent)
+    await play.deliver(play.group, "8002", text, user_id="guest")
+    play.queued.assert_awaited_once()
+    play.model.decisions.append(("reply_user", {"content": "叫《雨夜寄信》怎么样？"}))
+    await play.run()
+    judge.assert_awaited_once()
+    assert play.sent == ([(play.group, "叫《雨夜寄信》怎么样？")] if intent == "request" else [])
 
 
 async def test_flash_preparation_cannot_speak_and_can_be_released_once(play, flash_judge):

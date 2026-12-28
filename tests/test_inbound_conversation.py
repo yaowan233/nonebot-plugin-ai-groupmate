@@ -220,7 +220,7 @@ async def test_unquoted_response_to_proactive_turn_requires_real_continuation(de
         db.add(ChatHistory(session_id=group, user_id="bot-1", user_name="咕咕", content_type="bot", content="还有人想换个方向试试吗"))
         await db.commit()
     plugin.participation.sent(key, proactive=True)
-    await record_post(key, "unknown", "20000", "还有人想换个方向试试吗", title="换个方向", opening=True, now=plugin.utcnow())
+    await record_post(key, "unknown", "20000", "还有人想换个方向试试吗", now=plugin.utcnow())
     await deliver(group, "20001", "我可以试下", user_id="member-3")
     queued.assert_awaited_once()
 
@@ -241,11 +241,11 @@ async def test_unquoted_response_to_proactive_turn_requires_real_continuation(de
     assert queued.await_count <= 3
 
 
-async def test_stop_after_opening_outlasts_the_short_chat_window(deliver_message, monkeypatch):
+async def test_stop_after_interjecting_outlasts_the_short_chat_window(deliver_message, monkeypatch):
     from uuid import uuid4
 
     import nonebot_plugin_ai_groupmate as plugin
-    from nonebot_plugin_ai_groupmate.agent.feedback import record_post, opening_allowed, recent_feedback
+    from nonebot_plugin_ai_groupmate.agent.feedback import record_post, recent_feedback
 
     deliver, queued, _ = deliver_message
     group = uuid4().hex
@@ -253,18 +253,13 @@ async def test_stop_after_opening_outlasts_the_short_chat_window(deliver_message
     monkeypatch.setattr(plugin.plugin_config, "initiative_enabled", True)
     plugin.participation.sent(key, proactive=True)
     now = plugin.utcnow()
-    await record_post(key, "unknown", "30000", "我想试试新办法", title="试一试", opening=True, now=now)
+    await record_post(key, "unknown", "30000", "我想试试新办法", now=now)
     await deliver(group, "30001", "别插话", addressed=True)
     queued.assert_not_awaited()
     plugin.participation.states.clear()
-    history = await recent_feedback(key, "unknown")
+    history = await recent_feedback(key, "unknown", now=now + datetime.timedelta(hours=13))
     assert [item.outcome for item in history] == ["stopped"]
-    for i in range(9):
-        await record_post(key, "unknown", str(40000 + i), "闲聊", title="", opening=False,
-                          now=now + datetime.timedelta(minutes=15 * (i + 1)))
-    history = await recent_feedback(key, "unknown", now=now + datetime.timedelta(hours=4))
-    assert not opening_allowed(history, now=now + datetime.timedelta(hours=13), title="新想法")
-    assert opening_allowed(history, now=now + datetime.timedelta(hours=25), title="新想法")
+    assert not await recent_feedback(key, "unknown", now=now + datetime.timedelta(days=8))
 
 
 @pytest.mark.asyncio
@@ -280,7 +275,7 @@ async def test_continuation_survives_bot_switch_for_same_user(deliver_message, m
 
 
 @pytest.mark.asyncio
-async def test_balanced_continuation_is_scoped_and_exit_clears_it(deliver_message, monkeypatch):
+async def test_balanced_continuation_is_shared_in_one_room_and_exit_clears_it(deliver_message, monkeypatch):
     import nonebot_plugin_ai_groupmate as plugin
 
     monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: True)
@@ -288,10 +283,32 @@ async def test_balanced_continuation_is_scoped_and_exit_clears_it(deliver_messag
     await deliver("balanced-scope", "1", "你好", addressed=True, bot_id="bot-1")
     queued.reset_mock()
     await deliver("balanced-scope", "2", "2+2=", bot_id="bot-2", user_id="another-user")
+    queued.assert_awaited_once()
+    assert queued.await_args.args[1].user_id == "another-user"
+    assert queued.await_args.args[1].is_continuous
+    queued.reset_mock()
     await deliver("another-group", "3", "2+2=", bot_id="bot-2")
     queued.assert_not_awaited()
     await deliver("balanced-scope", "4", "别插话", bot_id="bot-2")
     await deliver("balanced-scope", "5", "继续刚才的话", bot_id="bot-1")
+    queued.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text", "sender"), [
+    ("/help", "member-1"),
+    ("你好", "bot-2"),
+    ("你好", "external-bot"),
+])
+async def test_commands_and_bots_do_not_start_a_room_conversation(deliver_message, monkeypatch, text, sender):
+    import nonebot_plugin_ai_groupmate as plugin
+
+    deliver, queued, _ = deliver_message
+    monkeypatch.setattr(plugin.plugin_config, "initiative_bot_ids", ["external-bot"])
+    group = f"ignored-opener-{sender}"
+    await deliver(group, "101", text, addressed=True, user_id=sender)
+    queued.reset_mock()
+    await deliver(group, "102", "现在轮到谁了", user_id="member-2")
     queued.assert_not_awaited()
 
 
@@ -855,29 +872,23 @@ async def test_inbound_handler_only_records_opted_in_human_message(deliver_messa
         assert rows[0].text == "周末有活动"
 
 
-async def test_real_inbound_topic_bypasses_random_draw_but_ignores_duplicate_and_bot_text(deliver_message, monkeypatch):
+async def test_chat_note_cannot_bypass_normal_group_admission(deliver_message, monkeypatch):
     from uuid import uuid4
     from datetime import datetime
 
     import nonebot_plugin_ai_groupmate as plugin
     from nonebot_plugin_ai_groupmate.model import ChatHistorySchema
-    from nonebot_plugin_ai_groupmate.agent.initiative import utcnow, due_wakes, prepare_initiative
+    from nonebot_plugin_ai_groupmate.agent.initiative import prepare_initiative
 
     group = uuid4().hex
-    bot = "bot-1"
     monkeypatch.setattr(plugin, "resolve_group_reply_probability", lambda _: .01)
     source = ChatHistorySchema(msg_id=26, user_id="member-1", user_name="群友", session_id=group,
                                content="前面的想法", content_type="text", created_at=datetime.now())
-    note, _ = await prepare_initiative(bot, group, [source], bot_name="群友甲", request_id=None)
-    await note.on_complete({"kind": "wish", "title": "最近的兴趣", "thought": "我想知道新进度",
-                            "sources": [26], "signals": ["木刻板"]})
+    note, _ = await prepare_initiative("bot-1", group, [source], bot_name="群友甲", request_id=None)
+    await note.on_complete({"kind": "wish", "title": "木刻板", "thought": "我想知道新进度", "sources": [26]})
     deliver, queued, _ = deliver_message
-    await deliver(group, "5300", "木刻板", user_id="bot-2")
-    await deliver(group, "5301", "聊点别的")
-    await deliver(group, "5301", "木刻板")
-    assert not any(w.key == (bot, group) for w in await due_wakes([bot], utcnow()))
     await deliver(group, "5302", "这块木刻板的纹理不一样")
-    assert any(w.key == (bot, group) for w in await due_wakes([bot], utcnow()))
+    await plugin._occasionally_observe_groups()
     queued.assert_not_awaited()
 
 

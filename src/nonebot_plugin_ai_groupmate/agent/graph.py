@@ -1481,7 +1481,8 @@ def _make_tool_node(
                     ),
                     tool_call_id=tool_call_id,
                 ))
-                continue
+                called_finish += 1
+                break
 
             if name in {"reply_user", "send_ordered_message"}:
                 if has_pending_tool_work:

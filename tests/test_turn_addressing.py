@@ -98,9 +98,7 @@ async def test_one_to_one_explicit_conversation_does_not_depend_on_recipient_gue
     monkeypatch.setattr(plugin.plugin_config, "global_model_daily_group_limit_enabled", False)
     monkeypatch.setattr(plugin.plugin_config, "gatekeeper_provider", "decisions")
     monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: False)
-    plugin._refresh_continuous_conversation(group, "alice", "bot")
-    key = plugin._continuous_key(group, "alice", "bot")
-    plugin._explicit_conversation_until[key] = plugin._continuous_conversation_until[key]
+    plugin._record_conversation_turn(group, "alice", "bot", invited=True)
     judge = AsyncMock(return_value={"recipient": "group", "should_reply": False, "continues_bot_conversation": False})
     monkeypatch.setattr(agent, "classify_decisions", judge)
     choose = AsyncMock(return_value=SimpleNamespace(need_reply=False, text=None))
@@ -114,8 +112,8 @@ async def test_one_to_one_explicit_conversation_does_not_depend_on_recipient_gue
         choose.assert_awaited_once()
         assert choose.call_args.kwargs["direct_conversation"] is True
     finally:
-        plugin._continuous_conversation_until.pop(key, None)
-        plugin._explicit_conversation_until.pop(key, None)
+        plugin._continuous_conversation_until.pop(plugin._continuous_key(group, "bot"), None)
+        plugin._explicit_conversation_until.pop(plugin._speaker_key(group, "alice", "bot"), None)
 
 
 @pytest.mark.asyncio
@@ -139,7 +137,7 @@ async def test_one_to_one_followup_survives_decisions_connect_timeout(monkeypatc
     monkeypatch.setattr(plugin.plugin_config, "global_model_daily_group_limit_enabled", False)
     monkeypatch.setattr(plugin.plugin_config, "gatekeeper_provider", "decisions")
     monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: False)
-    plugin._refresh_continuous_conversation(group, "alice", "bot")
+    plugin._refresh_continuous_conversation(group, "bot")
     judge = AsyncMock(side_effect=httpx.ConnectTimeout(""))
     monkeypatch.setattr(agent, "classify_decisions", judge)
     choose = AsyncMock(return_value=SimpleNamespace(need_reply=False, text=None))
@@ -153,7 +151,7 @@ async def test_one_to_one_followup_survives_decisions_connect_timeout(monkeypatc
         choose.assert_awaited_once()
         assert choose.call_args.kwargs["direct_conversation"] is True
     finally:
-        plugin._continuous_conversation_until.pop(plugin._continuous_key(group, "alice", "bot"), None)
+        plugin._continuous_conversation_until.pop(plugin._continuous_key(group, "bot"), None)
 
 
 @pytest.mark.parametrize(("roles", "allowed"), [
@@ -241,7 +239,7 @@ async def test_other_recipient_blocks_actual_reply_pipeline(monkeypatch, mode):
     monkeypatch.setattr(plugin.plugin_config, "global_model_daily_group_limit_enabled", False)
     monkeypatch.setattr(plugin, "resolve_group_reply_probability", lambda _: 0.01)
     monkeypatch.setattr(plugin, "_observation_allowed", lambda _: True)
-    plugin._refresh_continuous_conversation(group, "alice", "bot")
+    plugin._refresh_continuous_conversation(group, "bot")
     model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content=json.dumps({
         "recipient": "other", "should_reply": True, "continues_bot_conversation": True,
     }))))

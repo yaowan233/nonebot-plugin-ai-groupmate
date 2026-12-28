@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from test_rounds import play as play, flash_judge as flash_judge
-from test_discovery import explorer as explorer
+from agent_fixtures import explorer as explorer
 from test_chat_files import incoming as incoming
 from test_file_tools import workspace
 from test_animation_edits import animation

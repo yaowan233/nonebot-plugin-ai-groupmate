@@ -21,11 +21,6 @@ from ..runtime_config import get_runtime_config
 Kind = Literal["instrumental", "effect", "ambience"]
 RULES = ("Sound 只做原创纯音乐、音效和环境声，不模仿艺人或复刻已有歌曲，不生成歌词、人声或仿声。"
          "只描述要听到的声音和变化，不含身份、聊天原文、链接和私密信息。不要用代码或音符数组代替。")
-GUIDE = ("如果声音最合适，也可以做声音作品，由你决定是否做、想打磨什么、何时分享。"
-         "work_format=sound，work 填 JSON 对象，kind 选 instrumental/effect/ambience，"
-         "description 描述声音、氛围、远近、音色和变化，seconds 为 1 到 30 的整数。"
-         "制作完成后再复看并用 show 或 invite 留下分享意愿。别用 excerpt 发送制作描述。未听过不要声称听过。"
-         "后续可以根据自己偏好的方向或群友的听感发展新版本。" + RULES)
 
 
 class Brief(BaseModel):
@@ -43,10 +38,6 @@ def socket_path() -> Path:
 
 def available() -> bool:
     return get_runtime_config().agent_file_tools_enabled and socket_path().is_socket()
-
-
-def project_guide() -> str:
-    return GUIDE if available() else "当前不支持声音作品，不选 sound。"
 
 
 def _key(*parts: str) -> str:
@@ -82,29 +73,6 @@ async def exchange(key: str, brief: Brief | None = None) -> tuple[str, bytes]:
     except (OSError, EOFError, ValueError, KeyError, TypeError, asyncio.TimeoutError) as error:
         logger.warning(f"[Sound] transport error={type(error).__name__}")
         return "unknown", b""
-
-
-async def project_audio(bot_id: str, group: str, edition: dict, *, submit: bool = False) -> bytes:
-    """No on-demand generation at send time. A stale opportunity costs nothing."""
-    _, data = await project_result(bot_id, group, edition, submit=submit)
-    return data
-
-
-async def project_result(bot_id: str, group: str, edition: dict, *, submit: bool = False) -> tuple[str, bytes]:
-    if edition["format"] != "sound" or not available():
-        return "unavailable", b""
-    try:
-        brief = Brief.model_validate_json(edition["body"])
-        if group and await TaskAudience(bot_id, group, False).check(brief.description, group, False):
-            return "blocked", b""
-        key = _key("edition", bot_id, group, edition["at"], edition["digest"])
-        status, data = await exchange(key, brief if submit else None)
-        if submit or status not in ("pending", "ready"):
-            logger.info(f"[Sound] project status={status}")
-        return status, data
-    except Exception as error:
-        logger.warning(f"[Sound] project error={type(error).__name__}")
-        return "failed", b""
 
 
 def create_sound_tools(db, workspace: FileWorkspace, request_id: str | None):

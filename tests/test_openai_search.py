@@ -96,28 +96,6 @@ async def test_search_never_falls_back_or_accepts_uncited_text(remote):
     assert "OpenAI" in str(result)
 
 
-async def test_autonomous_paths_use_selected_key_and_only_public_query(remote, monkeypatch):
-    from nonebot_plugin_ai_groupmate import agent, plugin_config
-    from nonebot_plugin_ai_groupmate.agent import discovery, common_tools, public_discovery
-
-    monkeypatch.setattr(plugin_config, "initiative_discovery_web_enabled", True)
-    monkeypatch.setattr(plugin_config, "proactive_observation_enabled", True)
-    monkeypatch.setattr(plugin_config, "web_search_provider", "openai")
-    monkeypatch.setattr(plugin_config, "openai_search_api_key", "dedicated")
-    monkeypatch.setattr(
-        agent, "search_web", common_tools.create_search_web_tool(None, provider="openai", openai_api_key="dedicated")
-    )
-    assert discovery._web_enabled()
-    assert public_discovery._enabled()
-    pages = await public_discovery._search("光谱")
-    assert pages
-    assert pages[0]["title"] == "原始来源"
-    assert "__public__" not in remote[0][0].content.decode()
-    monkeypatch.setattr(plugin_config, "openai_search_api_key", "")
-    assert not discovery._web_enabled()
-    assert not public_discovery._enabled()
-
-
 async def test_default_real_config_uses_astra_and_the_responses_search_tool(remote, monkeypatch):
     from nonebot_plugin_ai_groupmate import agent, plugin_config
     from nonebot_plugin_ai_groupmate.agent import common_tools
