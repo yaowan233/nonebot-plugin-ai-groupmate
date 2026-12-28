@@ -1,3 +1,5 @@
 [default]
-# Windows whoami output-format switch.
-extend-ignore-re = ['"/fo"']
+extend-ignore-re = [
+    '"/fo"',            # Windows whoami output-format switch.
+    '&pn=\d+&ps=\d+',   # Bilibili archive page number and page size.
+]
