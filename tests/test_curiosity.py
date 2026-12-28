@@ -138,6 +138,35 @@ async def test_private_room_fit_only_ranks_public_options_and_taste_grows_on_dis
     assert "我的名字" not in book.model_dump_json()
 
 
+@pytest.mark.parametrize("stop", [None, "disabled", "offline"])
+async def test_reader_waits_for_busy_maintenance_and_rechecks_account(tmp_path, monkeypatch, stop):
+    import asyncio
+
+    import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate.agent import roaming
+    from nonebot_plugin_ai_groupmate.concurrency import ConcurrencyGate
+
+    gate = ConcurrencyGate("maintenance test", 1)
+    bots = {"first": object(), "second": object()}
+    browse = AsyncMock(return_value=True)
+    monkeypatch.setattr(plugin, "plugin_data_dir", tmp_path)
+    monkeypatch.setattr(plugin, "get_bots", lambda: bots)
+    monkeypatch.setattr(plugin, "maintenance_gate", gate)
+    monkeypatch.setattr(plugin.plugin_config, "initiative_enabled", True)
+    monkeypatch.setattr(plugin.plugin_config, "exploration_mode", "share")
+    monkeypatch.setattr(roaming, "browse", browse)
+    async with gate.slot():
+        task = asyncio.create_task(plugin._explore_public_sources())
+        await asyncio.sleep(0)
+        browse.assert_not_awaited()
+        if stop == "disabled":
+            monkeypatch.setattr(plugin.plugin_config, "exploration_mode", "off")
+        elif stop == "offline":
+            bots.pop("first")
+    await asyncio.wait_for(task, timeout=2)
+    assert [call.args[0].owner for call in browse.await_args_list] == ([] if stop == "disabled" else list(bots))
+
+
 async def test_background_job_has_no_sending_tools_and_obeys_switch_and_daily_budget(tmp_path, monkeypatch):
     import json
     from types import SimpleNamespace
