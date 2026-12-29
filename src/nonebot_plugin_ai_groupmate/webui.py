@@ -140,13 +140,15 @@ async def _test_model_connection(role: str, config: ScopedConfig) -> None:
         if not config.vision_model:
             raise ValueError("尚未配置图片回读模型")
         model = create_vision_llm(config)
-    elif role in {"flash", "summary"}:
+    elif role == "flash":
+        model = create_chat_openai(config, role, max_tokens=8, max_retries=0, request_timeout=config.gatekeeper_timeout_seconds)
+    elif role == "summary":
         model = create_chat_openai(config, role, max_tokens=8)
     else:
         raise ValueError("不支持测试这个模型角色")
     response = await asyncio.wait_for(
         model.ainvoke([HumanMessage(content="请只回复 OK")]),
-        timeout=min(config.agent_llm_timeout_seconds, 20.0),
+        timeout=config.gatekeeper_timeout_seconds if role == "flash" else min(config.agent_llm_timeout_seconds, 20.0),
     )
     validate_group_model_test_response(response)
 

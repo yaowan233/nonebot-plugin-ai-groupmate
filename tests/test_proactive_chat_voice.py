@@ -131,7 +131,7 @@ async def test_observation_gate_uses_only_local_speech_and_preserves_cache_prefi
     from nonebot_plugin_ai_groupmate.agent.jargon_learning import correct_jargon
 
     model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content='{"intent":"skip","anchor":""}')))
-    monkeypatch.setattr(agent, "get_flash_model", lambda: model)
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: model)
     monkeypatch.setattr(plugin, "plugin_data_dir", tmp_path)
     monkeypatch.setattr(plugin.plugin_config, "gatekeeper_provider", "flash")
     for term, meaning in [("蓝票", "本群预约机位凭证"), ("绿票", "只在旧话里")]:

@@ -65,6 +65,7 @@ from .originals import open_attachment
 from .tts_tools import wants_voice, create_voice_tool
 from .chat_style import load_group_style_context, build_group_style_context
 from .file_tools import FILE_TOOLS_PROMPT, create_file_tools
+from .flash_gate import FlashGate, GateCooling, status_code, transient_failure
 from .initiative import PERSONALITY, prepare_initiative
 from .meme_tools import (
     MAX_MEME_SEND_COUNT,
@@ -317,6 +318,7 @@ def refresh_runtime_resources() -> None:
         maintenance_limit=plugin_config.maintenance_max_concurrency,
     )
     get_flash_model.cache_clear()
+    get_gatekeeper_model.cache_clear()
     get_jargon_discovery_model.cache_clear()
     get_jargon_review_model.cache_clear()
     get_chat_model.cache_clear()
@@ -453,6 +455,13 @@ def _first_usage_int(*values: Any) -> int:
 @lru_cache
 def get_flash_model() -> Any:
     return create_chat_openai(plugin_config, "flash")
+
+
+@lru_cache
+def get_gatekeeper_model() -> FlashGate:
+    timeout = plugin_config.gatekeeper_timeout_seconds
+    model = create_chat_openai(plugin_config, "flash", max_retries=0, request_timeout=timeout)
+    return FlashGate(model, timeout)
 
 
 @lru_cache
@@ -624,7 +633,7 @@ group能自然接梗或表达感受就可回复，不必提供新知识；明确
             logger.info("[Gatekeeper] provider=decisions model=gpt-6-luna")
             resp = AIMessage(content=json.dumps(decision))
         else:
-            resp = await get_flash_model().ainvoke(
+            resp = await get_gatekeeper_model().ainvoke(
                 [SystemMessage(content=system_prompt), HumanMessage(content=input_text)],
                 **({"max_tokens": max(160 if routed else 64, plugin_config.flash_max_tokens)} if participation_context or routed else {}),
             )
@@ -673,9 +682,13 @@ group能自然接梗或表达感受就可回复，不必提供新知识；明确
         return content == "YES"
     except Exception as e:
         error_type = type(e).__name__
-        status = getattr(getattr(e, "response", None), "status_code", None)
-        status = status if isinstance(status, int) else None
-        logger.error(f"决策模型调用失败 error_type={error_type} http_status={status}")
+        status = status_code(e)
+        if isinstance(e, GateCooling):
+            logger.debug("接话判断暂缓，沿用本地规则")
+        elif transient_failure(error_type, status):
+            logger.warning(f"接话判断暂不可用 error_type={error_type} http_status={status}")
+        else:
+            logger.error(f"决策模型调用失败 error_type={error_type} http_status={status}")
         if on_failure is not None:
             on_failure(error_type, status)
         return False  # 报错时默认不回，保守策略

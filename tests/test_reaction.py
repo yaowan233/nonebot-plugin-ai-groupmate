@@ -86,7 +86,7 @@ async def test_proactive_reaction_gatekeeper_uses_a_lightweight_boundary(monkeyp
             captured_messages.extend(messages)
             return AIMessage(content="YES")
 
-    monkeypatch.setattr(agent, "get_flash_model", lambda: FakeFlashModel())
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: FakeFlashModel())
 
     result = await agent.check_if_should_reply(
         "Alice: 笑死我了",

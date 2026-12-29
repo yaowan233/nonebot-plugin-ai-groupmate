@@ -131,7 +131,7 @@ async def test_gatekeeper_structured_decision(monkeypatch, response, reply, cont
             assert "[Bot] 刚才的话" in messages[1].content
             return AIMessage(content=response)
 
-    monkeypatch.setattr(agent, "get_flash_model", Model)
+    monkeypatch.setattr(agent, "get_gatekeeper_model", Model)
     callback = Mock()
     assert await agent.check_if_should_reply(
         "[Bot] 刚才的话\n[群友 B] 那你刚才那个方案呢",

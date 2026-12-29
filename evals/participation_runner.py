@@ -7,6 +7,7 @@ Makes model calls only; never sends chat messages or runs Agent tools.
 import json
 import asyncio
 from pathlib import Path
+from unittest.mock import patch
 
 from .runner import _ensure_nonebot
 
@@ -30,7 +31,7 @@ async def main() -> None:
     _ensure_nonebot()
     from nonebot_plugin_ai_groupmate import agent
 
-    model = agent.get_flash_model()
+    model = agent.get_gatekeeper_model()
     responses = []
 
     class RecordingModel:
@@ -39,24 +40,25 @@ async def main() -> None:
             responses.append(response.content)
             return response
 
-    agent.get_flash_model = lambda: RecordingModel()
-
     results = []
     for name, history, expected in CASES:
         entry = {"case": name, "expected": expected}
         for mode in ("previous", "adaptive"):
             continued = []
+            failures = []
             responses.clear()
             try:
-                decision = await asyncio.wait_for(
-                    agent.check_if_should_reply(
-                        history, history.splitlines()[-1], "Bot",
-                        participation_context="最近参与过对话；频率允许，但不要求回复。" if mode == "adaptive" else "",
-                        on_continuation=lambda: continued.append(True),
-                    ),
-                    timeout=30,
-                )
-                entry[mode] = {"reply": decision, "continued": bool(continued), "raw": responses[:]}
+                with patch.object(agent, "get_gatekeeper_model", return_value=RecordingModel()):
+                    decision = await asyncio.wait_for(
+                        agent.check_if_should_reply(
+                            history, history.splitlines()[-1], "Bot",
+                            participation_context="最近参与过对话；频率允许，但不要求回复。" if mode == "adaptive" else "",
+                            on_continuation=lambda: continued.append(True),
+                            on_failure=lambda error, status: failures.append(error),
+                        ),
+                        timeout=model.timeout + 1,
+                    )
+                entry[mode] = {"error": failures[0]} if failures else {"reply": decision, "continued": bool(continued), "raw": responses[:]}
             except TimeoutError:
                 entry[mode] = {"error": "timeout"}
         results.append(entry)

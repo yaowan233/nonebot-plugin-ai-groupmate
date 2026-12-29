@@ -137,7 +137,7 @@ async def test_ineligible_judgment_keeps_its_original_token_budget(monkeypatch):
 
     model = AsyncMock()
     model.ainvoke.return_value = AIMessage(content='{"should_reply":true,"continues_bot_conversation":false}')
-    monkeypatch.setattr(agent, "get_flash_model", lambda: model)
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: model)
     assert await agent.check_if_should_reply("history", "current", "Bot", participation_context="频率允许")
     model.ainvoke.assert_awaited_once()
     assert model.ainvoke.call_args.kwargs["max_tokens"] == 64

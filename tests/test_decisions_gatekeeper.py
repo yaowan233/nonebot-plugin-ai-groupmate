@@ -83,7 +83,7 @@ async def test_decisions_runs_through_the_existing_recipient_guards(monkeypatch,
     classify = AsyncMock(return_value={"recipient": recipient, "should_reply": True, "continues_bot_conversation": True})
     monkeypatch.setattr(agent, "classify_decisions", classify)
     flash = AsyncMock(side_effect=AssertionError("Flash should not be called"))
-    monkeypatch.setattr(agent, "get_flash_model", lambda: SimpleNamespace(ainvoke=flash))
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: SimpleNamespace(ainvoke=flash))
     context = json.dumps({"recent_messages": [{"role": "self_bot", "text": "original answer"}]})
     assert await agent.check_if_should_reply("", "correction", "miyuki", turn_context=context) is allowed
     assert classify.await_args is not None
@@ -98,7 +98,7 @@ async def test_decisions_failure_is_silent_without_a_flash_fallback(monkeypatch)
     monkeypatch.setattr(agent.plugin_config, "gatekeeper_provider", "decisions")
     monkeypatch.setattr(agent, "classify_decisions", AsyncMock(side_effect=TimeoutError()))
     flash = AsyncMock(side_effect=AssertionError("No second provider request"))
-    monkeypatch.setattr(agent, "get_flash_model", lambda: SimpleNamespace(ainvoke=flash))
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: SimpleNamespace(ainvoke=flash))
     assert not await agent.check_if_should_reply("", "question", "miyuki", turn_context="{}")
     flash.assert_not_awaited()
 

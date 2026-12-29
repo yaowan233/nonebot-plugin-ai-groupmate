@@ -159,6 +159,7 @@ SETTING_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         "用于 Gatekeeper 判断消息是否值得回复。",
         (
             "gatekeeper_provider",
+            "gatekeeper_timeout_seconds",
             "decisions_api_key",
             "flash_model",
             "flash_api_key",
@@ -251,6 +252,7 @@ SETTING_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 
 _DIRECT_LABELS = {
     "gatekeeper_provider": "接话判断接口",
+    "gatekeeper_timeout_seconds": "Flash 接话判断超时（秒）",
     "decisions_api_key": "Decisions API Key",
     "bot_name": "Bot 名称",
     "reply_probability": "主动接话抽样概率（0 关闭）",
@@ -369,6 +371,7 @@ _FIELD_HINTS = {
     "exploration_max_sources": "1 到 48，默认 12。包括话题、网页和订阅源。调低后保留已有关注，超额时暂停新增。话题复查计入每日浏览轮数。",
     "exploration_profile": "只填写可公开的兴趣或偏好，可能用于联网搜索。不要填个人信息、密码或群聊原文。",
     "gatekeeper_provider": "默认使用 Flash 判断接话时机。配置独立密钥后使用 deepseek-flash，也可选择 Decisions 使用 gpt-6-luna。",
+    "gatekeeper_timeout_seconds": "单次接话判断最多等待的秒数，默认 4 秒，最长 30 秒。连续两次超时或服务暂不可用时暂停 15 秒。其他 Flash 用途和主模型不受影响。",
     "flash_base_url": "deepseek-flash 使用独立密钥时可留空，自动连接 DeepSeek 官方接口。其他兼容服务请填写对应地址。",
     "decisions_api_key": "留空时复用 OpenAI 官方主模型密钥；主聊天使用其他供应商时需单独配置。",
     "chat_reasoning_effort": "用于 OpenAI 兼容接口，留空保持供应商默认（DeepSeek 默认 low）；须选择当前模型支持的档位。",

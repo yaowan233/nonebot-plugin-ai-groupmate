@@ -93,6 +93,7 @@ from .group_api_relay import delete_expired_pending_group_configs
 from .message_rollout import message_pilot_enabled
 from .scheduled_tasks import utcnow, poll_scheduled_tasks, stop_scheduled_tasks
 from .agent.chat_files import chat_file_source_key
+from .agent.flash_gate import transient_failure
 from .agent.friendship import poll_invitations, cancel_invitations, handle_friend_event
 from .agent.initiative import stop_wishes, prune_initiatives
 from .message_batching import InputBatcher, current_input_batch
@@ -2199,14 +2200,19 @@ def _finish_group_turn(
 
 def _can_continue_after_gate_failure(
     failures: list[tuple[str, int | None]], one_to_one: bool, signal_only: bool,
+    request: ReplyRequest, history: list[ChatHistorySchema], resolver: TurnHistoryResolver,
 ) -> bool:
-    if not failures or not one_to_one or signal_only:
+    if not failures or not one_to_one or signal_only or not transient_failure(*failures[0]):
         return False
-    error, status = failures[0]
-    return error in {
-        "ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout",
-        "ConnectError", "ReadError", "RemoteProtocolError", "TimeoutError",
-    } or status == 429 or (status is not None and status >= 500)
+    if request.proactive_observation or request.proactive_meme_only or request.proactive_reaction_only:
+        return False
+    # Even an uninterrupted follow-up may be a new question addressed to someone else.
+    targets = request.mentioned_user_ids or (event_mentioned_user_ids(request.event) if request.event else ())
+    if any(target != str(request.session.self_id) for target in targets):
+        return False
+    return not request.reply_to_id or any(
+        row.content_type == "bot" and request.reply_to_id in resolver.ids(row) for row in history
+    )
 
 
 async def _judge_turn(
@@ -2304,7 +2310,7 @@ async def _judge_turn(
                 rounds.note(turn.key, turn.input_ids)
                 gate_window(participation_key).record(gate_row, "noted")
             return "skip", False
-        if not _can_continue_after_gate_failure(gate_failure, one_to_one, signal_only):
+        if not _can_continue_after_gate_failure(gate_failure, one_to_one, signal_only, request, recent_msgs, recent_resolver):
             if gate_row is not None and not gate_failure:
                 gate_window(participation_key).record(gate_row, "silent")
             return "skip", False

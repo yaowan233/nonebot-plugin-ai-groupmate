@@ -195,6 +195,7 @@ class ScopedConfig(BaseModel):
 
     # === 快速决策模型（Gatekeeper） ===
     gatekeeper_provider: Literal["flash", "decisions"] = "flash"
+    gatekeeper_timeout_seconds: float = Field(default=4.0, gt=0, le=30)
     decisions_api_key: str = Field(default="", repr=False)
     flash_model: str = DEEPSEEK_FLASH
     flash_api_key: str = Field(default="", repr=False)

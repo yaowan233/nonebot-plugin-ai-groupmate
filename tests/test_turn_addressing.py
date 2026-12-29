@@ -117,7 +117,8 @@ async def test_one_to_one_explicit_conversation_does_not_depend_on_recipient_gue
 
 
 @pytest.mark.asyncio
-async def test_one_to_one_followup_survives_decisions_connect_timeout(monkeypatch):
+@pytest.mark.parametrize("provider", ["decisions", "flash"])
+async def test_one_to_one_followup_survives_gate_timeout(monkeypatch, provider):
     import httpx
     from nonebot_plugin_orm import get_session
     from nonebot_plugin_uninfo import SceneType
@@ -135,11 +136,12 @@ async def test_one_to_one_followup_survives_decisions_connect_timeout(monkeypatc
         ])
         await db.commit()
     monkeypatch.setattr(plugin.plugin_config, "global_model_daily_group_limit_enabled", False)
-    monkeypatch.setattr(plugin.plugin_config, "gatekeeper_provider", "decisions")
+    monkeypatch.setattr(plugin.plugin_config, "gatekeeper_provider", provider)
     monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: False)
     plugin._refresh_continuous_conversation(group, "bot")
-    judge = AsyncMock(side_effect=httpx.ConnectTimeout(""))
+    judge = AsyncMock(side_effect=httpx.ConnectTimeout("") if provider == "decisions" else TimeoutError())
     monkeypatch.setattr(agent, "classify_decisions", judge)
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: SimpleNamespace(ainvoke=judge))
     choose = AsyncMock(return_value=SimpleNamespace(need_reply=False, text=None))
     monkeypatch.setattr(plugin, "choice_response_strategy", choose)
     try:
@@ -182,7 +184,7 @@ async def test_recipient_decision_controls_admission_and_continuation(monkeypatc
     model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content=json.dumps({
         "recipient": recipient, "should_reply": True, "continues_bot_conversation": True,
     }))))
-    monkeypatch.setattr(agent, "get_flash_model", lambda: model)
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: model)
     callback = Mock()
     context = build_turn_context([row(1, "miyuki", "id: 99\n先确认目标再拆任务", kind="bot"), row(2, "alice", "id: 100\n第二步怎么拆")], user_id="alice", user_name="Alice", current_text="第二步怎么拆", continuous=continuous)
     assert await agent.check_if_should_reply("history", "第二步怎么拆", "miyuki", turn_context=context, is_continuous=continuous, on_continuation=callback) is allowed
@@ -199,7 +201,7 @@ async def test_non_addressed_peer_chat_cannot_be_claimed_as_bot_followup(monkeyp
     model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content=json.dumps({
         "recipient": recipient, "should_reply": True, "continues_bot_conversation": True,
     }))))
-    monkeypatch.setattr(agent, "get_flash_model", lambda: model)
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: model)
     callback = Mock()
     context = build_turn_context([row(1, "alice", "id: 100\n你能听一下吗"), row(2, "bob", "id: 101\n能"), row(3, "alice", "id: 102\n然后打字回我")], user_id="alice", user_name="Alice", current_text="然后打字回我")
     assert await agent.check_if_should_reply("", "然后打字回我", "miyuki", turn_context=context, on_continuation=callback) is allowed
@@ -212,7 +214,7 @@ async def test_recipient_classifier_keeps_lightweight_response_scope(monkeypatch
     from nonebot_plugin_ai_groupmate import agent
 
     model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content='{"recipient":"group","should_reply":false,"continues_bot_conversation":false}')))
-    monkeypatch.setattr(agent, "get_flash_model", lambda: model)
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: model)
     assert not await agent.check_if_should_reply(
         "history", "current", "miyuki", turn_context="{}",
         proactive_meme_only=flag == "proactive_meme_only",
@@ -243,7 +245,7 @@ async def test_other_recipient_blocks_actual_reply_pipeline(monkeypatch, mode):
     model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content=json.dumps({
         "recipient": "other", "should_reply": True, "continues_bot_conversation": True,
     }))))
-    monkeypatch.setattr(agent, "get_flash_model", lambda: model)
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: model)
     choose = AsyncMock(return_value=SimpleNamespace(need_reply=False, text=None))
     monkeypatch.setattr(plugin, "choice_response_strategy", choose)
     await plugin.handle_reply_logic(
@@ -282,7 +284,7 @@ async def test_queued_pipeline_does_not_promote_newer_users_input_to_current_req
         assert all(m["speaker_id"] != "bob" for m in data["recent_messages"])
         return AIMessage(content='{"recipient":"bot","should_reply":true,"continues_bot_conversation":true}')
     model = SimpleNamespace(ainvoke=AsyncMock(side_effect=judge))
-    monkeypatch.setattr(agent, "get_flash_model", lambda: model)
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: model)
     monkeypatch.setattr(plugin.plugin_config, "global_model_daily_group_limit_enabled", False)
     monkeypatch.setattr(plugin, "resolve_group_reply_probability", lambda _: 0.01)
     choose = AsyncMock(return_value=SimpleNamespace(need_reply=False, text=None))

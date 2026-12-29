@@ -526,7 +526,7 @@ def flash_judge(play, monkeypatch):
     from nonebot_plugin_ai_groupmate import agent
 
     model = AsyncMock()
-    monkeypatch.setattr(agent, "get_flash_model", lambda: SimpleNamespace(ainvoke=model))
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: SimpleNamespace(ainvoke=model))
     monkeypatch.setattr(play.plugin, "check_if_should_reply", agent.check_if_should_reply)
     monkeypatch.setattr(agent.plugin_config, "gatekeeper_provider", "flash")
 
@@ -737,7 +737,7 @@ async def test_flash_reuses_the_same_prefix_when_participation_changes(monkeypat
             content='{"recipient":"bot","should_reply":false,"continues_bot_conversation":false}'
         )
     )
-    monkeypatch.setattr(agent, "get_flash_model", lambda: SimpleNamespace(ainvoke=mock))
+    monkeypatch.setattr(agent, "get_gatekeeper_model", lambda: SimpleNamespace(ainvoke=mock))
     monkeypatch.setattr(agent.plugin_config, "gatekeeper_provider", "flash")
     key = ("bot", uuid4().hex)
     rows = []
