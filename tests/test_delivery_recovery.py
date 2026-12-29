@@ -14,16 +14,18 @@ async def test_pruning_keeps_receipts_with_pending_journal(tmp_path):
     from nonebot_plugin_ai_groupmate.delivery_recovery import HistoryEntry, RecoveryRecord, prune_receipts, write_recovery
 
     now = datetime.now()
-    retained, removable = uuid4().hex, uuid4().hex
+    retained, archived, removable = uuid4().hex, uuid4().hex, uuid4().hex
     record = RecoveryRecord(receipt_id=retained, entries=[HistoryEntry(session_id="g", user_id="b", user_name="b",
                                                                       content="id: 1\nhello", created_at=now)])
     write_recovery(tmp_path, record)
+    write_recovery(tmp_path / "archive" / "conflict", record.model_copy(update={"receipt_id": archived}))
     async with get_session() as db:
-        db.add_all([DeliveryRecoveryReceipt(receipt_id=key, created_at=now - timedelta(days=31)) for key in (retained, removable)])
+        db.add_all([DeliveryRecoveryReceipt(receipt_id=key, created_at=now - timedelta(days=31)) for key in (retained, archived, removable)])
         await db.commit()
     assert await prune_receipts(tmp_path, now=now) == 1
     async with get_session() as db:
         assert await db.get(DeliveryRecoveryReceipt, retained) is not None
+        assert await db.get(DeliveryRecoveryReceipt, archived) is not None
         assert await db.get(DeliveryRecoveryReceipt, removable) is None
 
 

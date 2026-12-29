@@ -5,18 +5,48 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any
 from datetime import datetime
-from dataclasses import dataclass, replace
-from collections.abc import Callable, Awaitable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import replace, dataclass
+from collections.abc import Callable, Iterator, Awaitable
 
 from nonebot.log import logger
+from nonebot.adapters import Bot
 
 from ..model import ChatHistory
 from ..message_trace import trace_id
 from ..participation import record_group_delivery
 from .file_workspace import FileWorkspace
 from ..message_metadata import is_reliable_platform_id
-from ..delivery_recovery import Publication, HistoryEntry, RecoveryRecord, StructuredDelivery, apply_history, write_recovery, delete_recovery
+from ..delivery_recovery import Publication, HistoryEntry, RecoveryRecord, DeliveryConflict, StructuredDelivery, apply_history, write_recovery, delete_recovery
 from ..structured_message import adapter_name, normalize_parts
+
+_Senders = dict[str, tuple[str, str]]
+_active_send: ContextVar[tuple[str, _Senders] | None] = ContextVar("active_group_send", default=None)
+
+
+@contextmanager
+def track_group_sends(session_id: str) -> Iterator[_Senders]:
+    """NoneBot runs hooks in child tasks. Share only the current call's receipt map."""
+    senders: _Senders = {}
+    token = _active_send.set((session_id, senders))
+    try:
+        yield senders
+    finally:
+        _active_send.reset(token)
+
+
+@Bot.on_called_api
+async def observe_group_send(bot: Bot, exception: Exception | None, api: str, data: dict[str, Any], result: Any) -> None:
+    # A load balancer can switch accounts inside call_api, below UniMessage.send.
+    current = _active_send.get()
+    if (not current or exception is not None or api not in {"send_msg", "send_group_msg"}
+            or data.get("message_type") == "private" or str(data.get("group_id", "")) != current[0]
+            or not isinstance(result, dict)):
+        return
+    mid = str(result.get("message_id") or result.get("msg_id") or "")
+    if is_reliable_platform_id(mid):
+        current[1][mid] = (adapter_name(bot), str(bot.self_id))
 
 
 @dataclass(frozen=True)
@@ -110,9 +140,10 @@ async def send_and_finalize(
     image_media_ids: list[int | None] | None = None,
 ) -> DeliveryReceipt:
     """Send once, then record the acknowledged message through one delivery path."""
-    receipt = await message.send(**send_options)
+    with track_group_sends(session_id) as senders:
+        receipt = await message.send(**send_options)
 
-    return await finalize_delivery(db_session, session_id, receipt, record=record, publish=publish,
+    return await finalize_delivery(db_session, session_id, receipt, record=record, publish=publish, senders=senders,
                                    publication=publication, recovery_enabled=recovery_enabled,
                                    outbound_identity=outbound_identity, outbound_message=message,
                                    reply_to_id=reply_to_id, session_factory=session_factory,
@@ -121,6 +152,7 @@ async def send_and_finalize(
 
 async def finalize_delivery(
     db_session: Any, session_id: str, receipt: Any, *,
+    senders: _Senders | None = None,
     record: Callable[[str], list[ChatHistory]],
     publish: Callable[[str], Awaitable[None]] | None = None,
     publication: Callable[[str], Publication] | None = None,
@@ -136,7 +168,10 @@ async def finalize_delivery(
     """The adapter has returned successfully; never claim the send failed here."""
     message_id = receipt_message_id(receipt)
     receipt_bot = getattr(receipt, "bot", None)
-    if outbound_identity is not None and receipt_bot is not None:
+    observed = senders.get(message_id) if senders else None
+    if outbound_identity and outbound_identity.scope == "group" and observed and observed[0] != "unknown":
+        outbound_identity = replace(outbound_identity, platform=observed[0], bot_id=observed[1])
+    elif outbound_identity is not None and receipt_bot is not None:
         actual_bot_id = str(getattr(receipt_bot, "self_id", "") or "")
         actual_platform = adapter_name(receipt_bot)
         if (actual_bot_id and actual_platform != "unknown" and
@@ -201,7 +236,11 @@ async def finalize_delivery(
         if recovery is not None and callable(getattr(session, "get_bind", None)):
             # Even if the journal could not be written, preserve the structured
             # record with the same receipt marker in the database transaction.
-            saved = await apply_history(session, recovery)
+            try:
+                saved = await apply_history(session, recovery)
+            except DeliveryConflict:
+                # Compatibility history committed. The sweeper will isolate the conflict.
+                return True, False
             return True, saved and (not structured_expected or recovery.structured is not None)
         for row in rows:
             session.add(row)

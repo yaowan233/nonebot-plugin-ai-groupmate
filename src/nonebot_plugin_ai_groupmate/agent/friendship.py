@@ -16,7 +16,7 @@ from nonebot_plugin_alconna import UniMessage
 from nonebot_plugin_uninfo.params import get_interface
 
 from ..model import ChatHistory, AgentTaskRecord, FriendInvitation
-from .delivery import OutboundIdentity, finalize_delivery
+from .delivery import OutboundIdentity, finalize_delivery, track_group_sends
 from ..reply_guard import is_request_active
 from .agent_events import Outcome, EventInput, EventHandler, confirm_event, receive_event, register_event_handler
 from .task_privacy import TaskAudience
@@ -70,11 +70,12 @@ async def _task_version(row: FriendInvitation) -> int | None:
 
 async def _public_invitation(host: Bot, row: FriendInvitation, text: str, bot_name: str) -> str:
     text = (text.strip() or "愿意单独聊的话，加我一下吧") + f"（QQ {row.sender_id}）"
-    result = await Bot.call_api(host, "send_group_msg", group_id=int(row.group_id), message=[
-        {"type": "at", "data": {"qq": row.recipient}}, {"type": "text", "data": {"text": " " + text}},
-    ])
+    with track_group_sends(row.group_id) as senders:
+        result = await Bot.call_api(host, "send_group_msg", group_id=int(row.group_id), message=[
+            {"type": "at", "data": {"qq": row.recipient}}, {"type": "text", "data": {"text": " " + text}},
+        ])
     receipt = await finalize_delivery(
-        None, row.group_id, SimpleNamespace(bot=host, msg_ids=[result]), session_factory=get_session,
+        None, row.group_id, SimpleNamespace(bot=host, msg_ids=[result]), session_factory=get_session, senders=senders,
         outbound_identity=OutboundIdentity(PLATFORM, "group", row.host_id, bot_name),
         outbound_message=UniMessage.at(row.recipient).text(" " + text),
         record=lambda mid: [ChatHistory(session_id=row.group_id, user_id=bot_name, user_name=bot_name,
