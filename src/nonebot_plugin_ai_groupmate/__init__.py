@@ -494,6 +494,7 @@ async def _explore_public_sources() -> None:
         return
     from .agent.roaming import browse
     from .agent.curiosity import Diary
+    from .agent.exploration_topics import room_enabled
 
     for owner in list(get_bots()):
         if not _exploration_allowed(owner):
@@ -506,7 +507,7 @@ async def _explore_public_sources() -> None:
             try:
                 if await browse(Diary(plugin_data_dir, owner), plugin_config, now=int(time.time()),
                                 allowed=lambda owner=owner: _exploration_allowed(owner),
-                                room_allowed=lambda group: resolve_group_reply_probability(group) > 0):
+                                room_allowed=room_enabled):
                     logger.info("自主浏览本轮结束，已更新手记")
             except Exception as error:
                 logger.warning(f"自主浏览暂缓 error_type={type(error).__name__}")

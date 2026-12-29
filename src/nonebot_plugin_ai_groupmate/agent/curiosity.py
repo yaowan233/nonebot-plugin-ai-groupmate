@@ -55,6 +55,24 @@ class StartingPoint(NamedTuple):
             mentions(query, self.aspect) and bool(terms(self.subject) & terms(query)))
 
 
+class ChatInterest(BaseModel):
+    """One private choice by the replying model. Only point() may reach the reader."""
+
+    at: int
+    room: str
+    subject: str
+    aspect: str
+    after: int = 0
+    attempts: int = 0
+    follow_up: str = ""
+
+    def point(self) -> StartingPoint:
+        return StartingPoint(self.subject, self.aspect)
+
+    def active(self, now: int) -> bool:
+        return 0 <= now - self.at < 7 * 86400
+
+
 class Visit(BaseModel):
     at: int
     action: str
@@ -109,6 +127,47 @@ class Journal(BaseModel):
     sources: list[Source] = Field(default_factory=list)
     inbox: list[dict] = Field(default_factory=list)
     reviews: list[Review] = Field(default_factory=list)
+    interests: list[ChatInterest] = Field(default_factory=list)
+
+    def remember(self, interest: ChatInterest) -> None:
+        # A busy room cannot fill the whole queue or repeatedly reset a retry delay.
+        now = interest.at
+        self.interests = [i for i in self.interests if i.at > now or i.active(now)]
+        same_room = [i for i in self.interests if i.room == interest.room]
+        if any(i.point() == interest.point() for i in same_room):
+            return
+        if len(same_room) >= 3:
+            self.interests.remove(same_room[0])
+        self.interests = self.interests[-23:] + [interest]
+        if self.wake > now + 1800:
+            self.wake = now + 1800
+
+    def next_interest(self, now: int, room_allowed: Callable[[str], bool]) -> ChatInterest | None:
+        eligible = [i for i in self.interests if i.active(now) and i.after <= now and room_allowed(i.room)]
+        # New conversations get first chance. Periodically make space for a
+        # question the reader chose to pursue after actually reading something.
+        session = self.sessions + 1 if self.day == now // 86400 else 1
+        continuing = session % 4 == 0
+        return max(eligible, key=lambda i: (bool(i.follow_up) == continuing, -i.attempts, i.at), default=None)
+
+    def finish_interest(self, interest: ChatInterest, now: int, *, follow_up: str, after: int, retry: bool) -> None:
+        # Work against the current version. Other replies can arrive while
+        # a page is loading and an evicted interest must not be resurrected.
+        self.interests = [i for i in self.interests if i.at > now or i.active(now)]
+        if interest in self.interests:
+            self.interests.remove(interest)
+            if follow_up:
+                self.interests.append(
+                    interest.model_copy(
+                        update={
+                            "after": after,
+                            "attempts": 0,
+                            "follow_up": follow_up,
+                        }
+                    )
+                )
+            elif retry and interest.attempts == 0:
+                self.interests.append(interest.model_copy(update={"after": now + 3600, "attempts": 1}))
 
     def due_sources(self, now: int) -> list[Source]:
         """One slot per publisher. All public topic searches share the search slot."""
@@ -349,14 +408,23 @@ class Decision(BaseModel):
 
 async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fetch: Fetch,
                   hints: Sequence[str] = (), rsshub: str = "", max_sources: int = 12,
-                  suggest: Callable[[], Awaitable[list[StartingPoint]]] | None = None,
+                  room_allowed: Callable[[str], bool] | None = None,
                   perceive: Perceive | None = None, daily_media: int = 2,
                   daily: int = 4, allowed: Callable[[], bool] = lambda: True) -> bool:
     token = uuid.uuid4().hex
+    interest: ChatInterest | None = None
+    read_focus = False
+    follow_up = ""
+    tried = False
 
     def claim(state: Journal) -> Journal | None:
+        nonlocal interest
         if not state.ready(now, daily):
             return None
+        if room_allowed is not None:
+            interest = state.next_interest(now, room_allowed)
+            if not interest and not state.due_sources(now) and not state.pending(now):
+                return None
         if state.day != now // 86400:
             state.day, state.sessions, state.media_attempts = now // 86400, 0, 0
         state.lease, state.until = token, now + 240
@@ -367,6 +435,7 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
         return False
 
     async def run() -> None:
+        nonlocal read_focus, follow_up, tried
         searches = 0
         for source in book.due_sources(now):
             if not allowed():
@@ -382,25 +451,31 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                 source.failed(now, error)
                 book.log(now, "feed_failed", source.error, source.label)
         items = book.pending(now)
-        if not items and book.wake > now:
+        if (not items and book.wake > now) or (room_allowed is not None and not interest and not items):
             if not searches:
                 book.sessions -= 1
             return
         book.wake = now + 10800
-        # Keep one round in four for free exploration. Do this after the
-        # persisted claim and polling, inside the same time and account limits.
-        points = await suggest() if suggest and book.sessions % 4 and allowed() else []
+        points = [interest.point()] if interest else []
+        if room_allowed is not None:
+            book.next_idea = interest.follow_up if interest else ""
+
+        def still_allowed() -> bool:
+            return allowed() and (interest is None or room_allowed is None or room_allowed(interest.room))
+
         page: Page | None = None
         topic: Source | None = None
         can_inspect = perceive is not None and book.media_attempts < daily_media
         for remaining in range(6, 0, -1):
-            if not allowed():
+            if not still_allowed():
                 return
+            tried = True
             follows = options(page, items, topic, book.sources)
             observation = {
                 "now_utc": datetime.fromtimestamp(now, timezone.utc).isoformat(),
                 "remaining": remaining, "next_idea": book.next_idea,
                 "starting_points": [p._asdict() for p in points],
+                "has_read": read_focus,
                 "sources": [s.describe() for s in book.sources],
                 "slots": max(0, max_sources - len(book.sources)),
                 "follows": [s.describe() for s in follows], "searches_left": 2 - searches,
@@ -414,7 +489,7 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                                                  for m in page.media if can_inspect]} if page else None,
             }
             decision = Decision.model_validate(await choose(observation))
-            if not allowed():
+            if not still_allowed():
                 return
             if remaining == 6 and items and not points:
                 # A guided round must not silently consume unrelated subscriptions.
@@ -422,9 +497,13 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
             action = decision.action
             if action == "rest":
                 book.wake = now + decision.minutes * 60
-                book.next_idea = decision.next_idea
-                book.log(now, action, decision.next_idea)
+                follow_up = decision.next_idea if read_focus or room_allowed is None else ""
+                book.next_idea = follow_up
+                book.log(now, action, follow_up)
                 return
+            if room_allowed is not None and not interest and not read_focus and action in ("search", "revisit"):
+                book.log(now, "rejected", "先读本轮订阅更新")
+                continue
             if action == "search" and searches < 2 and decision.queries:
                 query = book.pick(decision.queries, hints, now, points)
                 if not query:
@@ -459,7 +538,8 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                 except Exception as error:
                     book.log(now, "read_failed", failure_code(error), url)
                     continue
-                book.log(now, action, page.title, page.url, guided=bool(points) and not from_search)
+                book.log(now, action, page.title, page.url, guided=bool(points))
+                read_focus = True
                 if points and action == "read" and not from_search:
                     book.inbox = [row for row in book.inbox if row != item]
                 # A search that returned nothing, or a failed read, is not a
@@ -538,6 +618,12 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
             state.poll_after, state.media_attempts = book.poll_after, book.media_attempts
             state.wake = min(book.wake, now + 3600) if book.available(book.inbox, now + 3600) else book.wake
             state.next_idea = book.next_idea
+            if room_allowed is not None:
+                if interest and tried:
+                    retry = not read_focus and any(v.at == now and v.action in {"search", "read_failed", "deferred", "rejected", "paused"} for v in book.history)
+                    state.finish_interest(interest, now, follow_up=follow_up, after=book.wake, retry=retry)
+                if any(i.after <= now and i != interest and room_allowed(i.room) for i in state.interests):
+                    state.wake = min(state.wake, now + 1800)
 
     try:
         await asyncio.wait_for(run(), 150)

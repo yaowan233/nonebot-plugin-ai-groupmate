@@ -263,7 +263,7 @@ _DIRECT_LABELS = {
     "exploration_daily_media": "每天最多深入查看媒体次数",
     "exploration_max_sources": "每账号最多关注的来源数",
     "exploration_daily_shares": "每账号每天最多主动分享次数",
-    "exploration_profile": "可公开的个人兴趣起点（选填）",
+    "exploration_profile": "可公开的个人偏好（选填）",
     "initiative_bot_ids": "不计入接话反馈的自动账号",
     "agent_event_decisions_enabled": "允许 Agent 自主处理外部事件（含未邀约的好友申请）",
     "cross_group_proactive_enabled": "旧版跨群话题主动推送（已停用）",
@@ -366,7 +366,7 @@ _DIRECT_LABELS = {
     "qwen_token": "旧版 Qwen Token",
 }
 _FIELD_HINTS = {
-    "exploration_mode": "off 关闭。preview 只浏览和预演。share 还允许在适合的群开启话题。两种模式都会让判断模型从单群对话中提炼公开兴趣，每轮最多两次。搜索只用拟出的查询词。模型和搜索可能计费。",
+    "exploration_mode": "off 关闭。preview 只浏览和预演。share 还允许在适合的群开启话题。Bot 在与群友聊天时自己选题，回复确认送达后记下想看的细节。空闲时再浏览，没想看的内容就等新对话或订阅更新。模型和搜索可能计费。",
     "exploration_daily_media": "每账号每天默认 2 次，每轮最多一次，失败也计入。0 关闭。图片、抽帧或语音可能调用主模型，图片和抽帧可回退到视觉模型。",
     "exploration_max_sources": "1 到 48，默认 12。包括话题、网页和订阅源。调低后保留已有关注，超额时暂停新增。话题复查计入每日浏览轮数。",
     "exploration_profile": "只填写可公开的兴趣或偏好，可能用于联网搜索。不要填个人信息、密码或群聊原文。",

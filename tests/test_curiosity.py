@@ -174,7 +174,7 @@ async def test_background_job_has_no_sending_tools_and_obeys_switch_and_daily_bu
     import nonebot_plugin_ai_groupmate as plugin
     from nonebot_plugin_ai_groupmate import agent
     from nonebot_plugin_ai_groupmate.agent import web_fetch
-    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, ChatInterest
     from nonebot_plugin_ai_groupmate.agent.tool_results import tool_success
 
     answers = [{"action": "search", "queries": ["套印"]}, {"action": "read", "item": 1},
@@ -195,11 +195,16 @@ async def test_background_job_has_no_sending_tools_and_obeys_switch_and_daily_bu
     model.assert_not_awaited()
     monkeypatch.setattr(cfg, "exploration_mode", "preview")
     monkeypatch.setattr(cfg, "exploration_daily_sessions", 1)
-    await plugin._explore_public_sources()
-    await plugin._explore_public_sources()
+    monkeypatch.setattr(cfg, "reply_probability", 0.1)
     diary = Diary(tmp_path, "bot")
+    await plugin._explore_public_sources()
+    model.assert_not_awaited()
+    await diary.edit(lambda b: b.remember(ChatInterest(at=int(time.time()), room="room", subject="套印", aspect="色彩")))
+    await plugin._explore_public_sources()
+    await plugin._explore_public_sources()
     assert (await diary.read()).notes[0].interest == "印刷设计"
     await diary.edit(lambda b: setattr(b, "wake", 0))
+    await diary.edit(lambda b: b.remember(ChatInterest(at=int(time.time()), room="room", subject="折纸", aspect="造型")))
     await plugin._explore_public_sources()
     assert model.await_count == 4
     outbound.assert_not_awaited()

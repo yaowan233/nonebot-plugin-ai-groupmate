@@ -482,6 +482,11 @@ def uses_chatgpt_plan(owner_id: str, *, is_private: bool, global_config: ScopedC
     return global_config is not None and global_config.chat_api_format == "chatgpt"
 
 
+def group_reply_overrides() -> dict[str, float]:
+    """Snapshot of active group-specific reply settings, without provider details."""
+    return {group: config.reply_probability for group, config in _active_configs.items() if config.reply_probability is not None}
+
+
 def resolve_group_reply_probability(
     group_id: str | None,
     global_config: ScopedConfig | None = None,

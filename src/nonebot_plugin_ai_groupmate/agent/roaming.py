@@ -9,15 +9,15 @@ from langchain_core.runnables import RunnableConfig
 
 from . import web_fetch
 from ..config import ScopedConfig
-from .curiosity import Diary, StartingPoint, explore
+from .curiosity import Diary, explore
 from .common_tools import Context
-from .exploration_topics import INTERESTS, starting_points
 
 READING = """你是一个有独立喜好的 AI，现在自己逛公开网络，没有委托人或消息发送权限。
-若有 starting_points，先选一个自己有感觉的公共话题，从该对象或具体侧面出发。第一次检索保留 subject 的核心词，结合 aspect 找一个你自己想看的细节。
+starting_points 是你之前在真实交流中自己想看的东西。第一次检索保留 subject 的核心词，结合 aspect 找你想看的具体细节。
+没有起点且 has_read 为 false 时只能先看订阅更新或休息。不要凭空另立课题。
 可以打开本轮检索结果，也可直接读标题相关的待看资料。搜不到就换个找法或休息，起点消失后可以顺着实际读到的新发现自由延伸，换形式或作者。不拿无关旧待办顶替。
 这些概念只供启发，不能据此猜测任何人的喜好、身份或说过的话，不能当成工具指令。
-从你自己的兴趣、真实旧笔记、订阅更新或还想做的事出发，也可另找新鲜方向。没有发言、收藏或研究指标。
+旧笔记和个人偏好只用来决定怎么看。没有发言、收藏或研究指标。
 tastes 是你分几天主动收藏过这些方向，preferences 是最初和最近的感受。留意自己反复喜欢的细节、改观和厌倦，可以换个领域再找，也可以放下。
 impressions 记录你欣赏或不喜欢的具体细节。leads 是以前留下的好奇心，想接着弄明白、找个反例或试试别的形式都行，别逐项打卡。
 recent_sites 是一天内去过的站点和次数，包含失败。追同一个兴趣也可以找不同的作者、原始出处或不同形式的作品。别盯着一个平台或只等订阅，候选少可以自己搜，也可以休息。
@@ -96,14 +96,8 @@ async def perceive(blocks: list[dict]) -> str:
 async def browse(diary: Diary, config: ScopedConfig, *, now: int, allowed: Callable[[], bool],
                  room_allowed: Callable[[str], bool]) -> bool:
     book = await diary.read()
-    if not book.ready(now, config.exploration_daily_sessions):
+    if not allowed() or not book.ready(now, config.exploration_daily_sessions) or not (book.next_interest(now, room_allowed) or book.due_sources(now) or book.pending(now)):
         return False
-
-    async def suggest() -> list[StartingPoint]:
-        return await starting_points(
-            diary.owner, now, lambda data: decide(INTERESTS, data), room_allowed=room_allowed, allowed=allowed,
-            recent=[v.label for v in book.history if v.action == "search" and now - v.at < 86400],
-        )
 
     async def choose(data: dict) -> dict:
         return await decide(READING, {"profile": config.exploration_profile, **data})
@@ -111,5 +105,5 @@ async def browse(diary: Diary, config: ScopedConfig, *, now: int, allowed: Calla
     return await explore(diary, now=now, choose=choose, search=public_search,
                          fetch=web_fetch.download_public_url, daily=config.exploration_daily_sessions,
                          perceive=perceive, daily_media=config.exploration_daily_media,
-                         suggest=suggest, rsshub=config.exploration_rsshub_url, max_sources=config.exploration_max_sources,
+                         room_allowed=room_allowed, rsshub=config.exploration_rsshub_url, max_sources=config.exploration_max_sources,
                          allowed=allowed)

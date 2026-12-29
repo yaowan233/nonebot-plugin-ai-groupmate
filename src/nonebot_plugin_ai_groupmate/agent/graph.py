@@ -2057,10 +2057,11 @@ def build_chat_graph(
     terminal_metadata: TerminalMetadata | None = None,
     initiative_metadata: TerminalMetadata | None = None,
     round_metadata: TerminalMetadata | None = None,
+    curiosity_metadata: TerminalMetadata | None = None,
     proactive_observation: bool = False,
 ) -> Any:
     # Arm the next signal promptly, before optional background memory updates.
-    private_fields = tuple(item for item in (round_metadata, terminal_metadata, initiative_metadata) if item is not None)
+    private_fields = tuple(item for item in (round_metadata, curiosity_metadata, terminal_metadata, initiative_metadata) if item is not None)
     tools_by_name: dict[str, BaseTool] = {t.name: t for t in tools}
     base_tools = list(base_tools) if base_tools is not None else list(tools)
     tools_by_skill = tools_by_skill or {}

@@ -32,6 +32,11 @@ def _account(owner: str, book: Journal, config: ScopedConfig, now: int) -> str:
     media = book.media_attempts if book.day == now // 86400 else 0
     sites = " · ".join(f"{escape(host)} {len(v)} 次" for host, v in book.recent_sites(now).items())
     tastes = " · ".join(f"{escape(name)} {days} 天" for name, days in book.tastes(now).items() if days >= 2)
+    interests = "".join(
+        f"<li><small>{_time(i.at)} · {'想接着看' if i.follow_up else '等下次再试' if i.attempts else '待看'}</small><b>{escape(i.subject)}</b>　{escape(i.aspect)}" + (f"<small>{escape(i.follow_up)}</small>" if i.follow_up else "") + "</li>"
+        for i in sorted(book.interests, key=lambda item: -item.at)
+        if i.active(now)
+    )
     sources = "".join(
         f"<li><b>{escape(NAMES[s.kind])}</b>　{escape(s.label)}"
         f"<small>间隔 {s.minutes} 分钟 · 最早 {_time(max(s.due, slot))} 查看"
@@ -58,6 +63,7 @@ def _account(owner: str, book: Journal, config: ScopedConfig, now: int) -> str:
     <p>近 24 小时阅读尝试　{sites or '暂无'}</p>
     <p>下次想做　{escape(book.next_idea) or '还没定'}</p>
     <p>多天关注　{tastes or '仍在积累'}</p>
+    <details open><summary>聊天时想看的东西</summary><ul>{interests or '还没有待看的话题'}</ul></details>
     <details open><summary>正在关注　{len(book.sources)} / {config.exploration_max_sources}　·　待看 {len(book.inbox)} 条</summary><ul>{sources}</ul></details>
     <div><article><h3>最近活动</h3><ul>{timeline or '还没有活动'}</ul></article>
     <article><h3>阅读与感想</h3><ul>{notes or '还没有收藏'}</ul></article></div></section>"""

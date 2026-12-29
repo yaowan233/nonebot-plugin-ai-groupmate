@@ -2136,13 +2136,36 @@ async def create_chat_graph(
         audience = TaskAudience(str(bot_id), session_id, is_private)
         agent_tools = [protect_tool(t, audience, task_binding, platform=resolved_platform) for t in agent_tools]
 
-    terminal_metadata = initiative_metadata = round_metadata = None
+    terminal_metadata = initiative_metadata = round_metadata = curiosity_metadata = None
     round_context = ""
     initiative_context = ""
     review_context = ""
     if not is_private and not proactive_meme_only and not proactive_reaction_only and repeat_text is None and bot_id:
         if not proactive_observation and user_id:
             round_metadata, round_context = prepare_turn((str(bot_id), session_id, str(user_id)), confirmed_replies)
+            if plugin_config.initiative_enabled and plugin_config.exploration_mode != "off" and incoming_turn and incoming_turn.key == (str(bot_id), session_id, str(user_id)) and not continuation:
+                from .curiosity import Diary
+                from .exploration_topics import GUIDE as curiosity_guide, prepare_curiosity
+
+                names = (
+                    name
+                    for name in (
+                        user_name,
+                        plugin_config.bot_name,
+                        *(m.user_name for m in (history or [])[-16:]),
+                    )
+                    if name
+                )
+                curiosity_metadata = prepare_curiosity(
+                    Diary(plugin_data_dir, str(bot_id)),
+                    incoming_turn,
+                    current_request_text,
+                    names,
+                    confirmed_replies,
+                    request_id,
+                )
+                if curiosity_metadata:
+                    system_prompt += curiosity_guide
         try:
             terminal_metadata, review_context = await prepare_main_group_review(str(bot_id), session_id, history or [], request_id)
         except Exception:
@@ -2232,6 +2255,7 @@ async def create_chat_graph(
         terminal_metadata=terminal_metadata,
         initiative_metadata=initiative_metadata,
         round_metadata=round_metadata,
+        curiosity_metadata=curiosity_metadata,
         proactive_observation=proactive_observation,
     )
     return graph, agent_tools, dynamic_context

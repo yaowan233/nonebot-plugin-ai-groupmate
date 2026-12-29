@@ -124,6 +124,85 @@ def play(deliver_message, explorer, monkeypatch):
     )
 
 
+async def test_chat_curiosity_is_private_and_born_in_a_confirmed_reply(play, tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from nonebot_plugin_ai_groupmate import agent
+    from nonebot_plugin_ai_groupmate.agent import roaming
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary
+
+    monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
+    monkeypatch.setattr(play.plugin.plugin_config, "initiative_enabled", True)
+    monkeypatch.setattr(play.plugin.plugin_config, "exploration_mode", "preview")
+    monkeypatch.setattr(play.plugin.plugin_config, "reply_probability", 0.05)
+    await play.deliver(play.group, "811", "天文摄影拍星轨怎么控制曝光，我家阳台太亮了", addressed=True)
+    reply = "我更想看短曝光叠出来的星轨"
+    play.model.decisions.append(
+        (
+            "reply_user",
+            {
+                "content": reply,
+                "next_step": "end",
+                "curiosity": {"subject": "天文摄影", "aspect": "星轨曝光"},
+            },
+        )
+    )
+    await play.run()
+    assert play.sent == [(play.group, reply)]
+    assert "curiosity" in play.model.schemas[-1]["reply_user"]["properties"]
+    book = await Diary(tmp_path, "bot-1").read()
+    assert [(i.subject, i.aspect) for i in book.interests] == [("天文摄影", "星轨曝光")]
+    assert not book.history
+    assert all(x not in book.model_dump_json() for x in (play.group, "阳台", reply))
+
+    model = AsyncMock(
+        side_effect=[
+            {"action": "search", "queries": ["无关主题", "天文摄影 星轨曝光 多张合成"]},
+            {"action": "rest", "minutes": 60},
+        ]
+    )
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(roaming, "decide", model)
+    monkeypatch.setattr(roaming, "public_search", search)
+    monkeypatch.setattr(play.plugin, "plugin_data_dir", tmp_path)
+    monkeypatch.setattr(play.plugin, "get_bots", lambda: {"bot-1": object()})
+    await play.plugin._explore_public_sources()
+    search.assert_awaited_once_with("天文摄影 星轨曝光 多张合成")
+    assert all(c.args[0] == roaming.READING for c in model.await_args_list)
+    assert all(x not in str(model.await_args_list) for x in (play.group, "阳台", reply, book.interests[0].room))
+    assert play.sent == [(play.group, reply)]
+
+
+@pytest.mark.parametrize("mode", ["off", "private", "paused", "silent", "missing_receipt"])
+async def test_no_interest_without_an_enabled_group_exchange(play, tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nonebot_plugin_alconna import UniMessage
+
+    from nonebot_plugin_ai_groupmate import agent
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary
+
+    monkeypatch.setattr(agent, "plugin_data_dir", tmp_path)
+    cfg = play.plugin.plugin_config
+    monkeypatch.setattr(cfg, "initiative_enabled", True)
+    monkeypatch.setattr(cfg, "exploration_mode", "off" if mode == "off" else "share")
+    monkeypatch.setattr(cfg, "reply_probability", 0 if mode == "paused" else 0.05)
+    await play.deliver(play.group, "812", "丝网印刷是怎么套色的", addressed=True, is_private=mode == "private")
+    if mode == "missing_receipt":
+        monkeypatch.setattr(UniMessage, "send", AsyncMock(return_value=SimpleNamespace(msg_ids=[])))
+    curiosity = {"subject": "丝网印刷", "aspect": "套色"}
+    if mode == "silent":
+        play.model.decisions.append(("finish", {"curiosity": curiosity}))
+    else:
+        play.model.decisions.append(("reply_user", {"content": "要先对齐套色标记", "curiosity": curiosity}))
+    await play.run()
+    assert play.model.schemas
+    if mode in ("off", "private", "paused"):
+        assert "curiosity" not in play.model.schemas[-1]["reply_user"]["properties"]
+    assert not (await Diary(tmp_path, "bot-1").read()).interests
+
+
 async def test_prepared_answer_only_on_real_participants_poke_then_short_followup(play, judge):
     from types import SimpleNamespace
 

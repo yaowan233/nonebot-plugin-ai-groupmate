@@ -5,32 +5,19 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-TOPIC = {"subject": "天文摄影", "aspect": "星轨曝光", "evidence": [1, 2]}
+TOPIC = {"subject": "天文摄影", "aspect": "星轨曝光"}
 OTHER = "机械打字机 收藏"
 LINKED = "天文摄影 星轨曝光 堆栈"
 REST = {"action": "rest", "minutes": 30}
 
 
-async def populate(owner, now, rows):
-    from nonebot_plugin_orm import get_session
+async def saved(diary, now, *, group="room-hobby", subject="天文摄影", aspect="星轨曝光"):
+    from nonebot_plugin_ai_groupmate.agent.curiosity import ChatInterest
+    from nonebot_plugin_ai_groupmate.agent.exploration_topics import _room
 
-    from nonebot_plugin_ai_groupmate.model import StructuredMessage
-
-    async with get_session() as db:
-        for n, (room, sender, text, age) in enumerate(rows):
-            db.add(StructuredMessage(
-                platform="OneBot V11", scope="group", session_id=room, bot_id=owner, sender_kind="user",
-                platform_id=f"{owner}-{n}", sender_id=sender, sender_name="不应泄露的昵称", reply_to_id=None,
-                parts=[{"type": "text", "text": text}], created_at=datetime.fromtimestamp(now) - timedelta(seconds=age),
-            ))
-        await db.commit()
-
-
-def discussion():
-    return [
-        ("room-hobby", "first", "天文摄影拍星轨怎么控制曝光，我家阳台太亮了", 3600),
-        ("room-hobby", "second", "天文摄影的星轨我也在试，单张曝光别太久", 3580),
-    ]
+    item = ChatInterest(at=now, room=_room(group), subject=subject, aspect=aspect)
+    await diary.edit(lambda book: book.remember(item))
+    return item
 
 
 async def test_real_browse_starts_from_one_conversation_then_can_branch(tmp_path, monkeypatch):
@@ -42,13 +29,9 @@ async def test_real_browse_starts_from_one_conversation_then_can_branch(tmp_path
     now = int(time.time())
     owner = "reader-primary"
     diary = Diary(tmp_path, owner)
-    await populate(owner, now, discussion() + [
-        ("room-off", "first", "关闭的群聊在讨论封面设计", 50),
-        ("room-off", "second", "封面设计的字体排版我也想聊", 40),
-        ("room-hobby", "third", "密码是 secretABC", 3570),
-        ("room-hobby", owner, "这条是自己的话", 3560),
-    ] + [("flood", "one", f"一个人的噪声 {i}", i) for i in range(160)])
-    await populate("reader-other", now, [("room-hobby", "third", "另一个账号的文字", 3550)])
+    await saved(diary, now - 1)
+    disabled = await saved(diary, now, group="room-off", subject="封面设计", aspect="字体排版")
+    await saved(Diary(tmp_path, "other"), now, subject="陆地航行", aspect="能源消耗")
 
     def old(book):
         book.notes = [Note(at=now-day*86400, url="https://example.org", title="打字机", detail="键帽的排列",
@@ -71,13 +54,13 @@ async def test_real_browse_starts_from_one_conversation_then_can_branch(tmp_path
     monkeypatch.setattr(roaming.web_fetch, "download_public_url", fetch)
     monkeypatch.setattr(roaming, "decide", decide)
     monkeypatch.setattr(roaming, "public_search", search)
-    assert await roaming.browse(diary, ScopedConfig(), now=now, allowed=lambda: True, room_allowed=lambda r: r != "room-off")
+    assert await roaming.browse(diary, ScopedConfig(), now=now, allowed=lambda: True, room_allowed=lambda r: r != disabled.room)
     assert [c.args[0] for c in search.await_args_list] == [LINKED, "传感器的热噪声"]
     assert "热噪声" in decisions.await_args_list[3].args[0]["page"]["text"]
     assert not decisions.await_args_list[3].args[0]["starting_points"]
-    planner.assert_awaited_once()
-    assert "阳台" in str(planner.await_args)
-    assert not any(word in str(planner.await_args) for word in ("secretABC", "另一个账号", "关闭的群", "自己的话", "噪声", "昵称"))
+    planner.assert_not_awaited()
+    assert "封面设计" not in str(decisions.await_args_list)
+    assert "陆地航行" not in str(decisions.await_args_list)
     view = decisions.await_args_list[0].args[0]
     assert view["starting_points"] == [{"subject": "天文摄影", "aspect": "星轨曝光"}]
     report = await diary.read()
@@ -93,37 +76,135 @@ async def test_real_browse_starts_from_one_conversation_then_can_branch(tmp_path
 
 
 @pytest.mark.parametrize("bad", [
-    {"evidence": [1, 1]}, {"evidence": [1, 44]}, {"subject": "深海热泉"},
-    {"subject": "不应泄露的昵称"}, {"aspect": "星轨@某人"}, {"aspect": "星轨123456789"},
-    {"aspect": "星轨怎么控制曝光"}, {"aspect": "天文摄影"},
+    {"evidence": [1, 1]}, {"subject": "深海热泉"}, {"subject": "天文摄影怪"},
+    {"subject": "阳台"}, {"aspect": "星轨@某人"}, {"aspect": "星轨123456789"},
+    {"aspect": "星轨怎么控制曝光"}, {"aspect": "天文摄影"}, {"aspect": "星轨.网址"},
+    {"aspect": "阳台访客"}, {"aspect": "自动搜寻"},
 ])
-async def test_no_invented_support_identifiers_or_copied_phrases(tmp_path, bad):
-    from nonebot_plugin_ai_groupmate.agent.exploration_topics import starting_points
+def test_no_invented_support_identifiers_or_copied_phrases(bad):
+    from nonebot_plugin_ai_groupmate.agent.exploration_topics import grounded
+
+    assert not grounded({**TOPIC, **bad}, "天文摄影拍星轨怎么控制曝光，我家阳台太亮了", "短曝光叠加试试看", ["阳台"])
+
+
+async def test_no_scheduled_mining_or_fallback_to_an_old_idea(tmp_path, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import roaming
+    from nonebot_plugin_ai_groupmate.config import ScopedConfig
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary
 
     now = int(time.time())
-    owner = f"invalid-{tmp_path.name}"
-    await populate(owner, now, discussion())
-    choose = AsyncMock(return_value={"topics": [{**TOPIC, **bad}]})
-    assert not await starting_points(owner, now, choose, room_allowed=lambda _: True)
-    choose.assert_awaited_once()
-
-
-async def test_cannot_join_senders_across_rooms_or_silences(tmp_path):
-    from nonebot_plugin_ai_groupmate.agent.exploration_topics import starting_points
-
-    now = int(time.time())
-    owner = "isolated-reader"
-    await populate(owner, now, [
-        ("a", "first", "想看天文摄影的星轨曝光", 1000),
-        ("b", "second", "天文摄影的星轨曝光试了吗", 990),
-        ("a", "second", "天文摄影的星轨曝光怎么做", 46*3600),
-        ("b", "third", "天文摄影的星轨曝光试了吗", 980),
-        ("c", "first", "天文摄影选什么镜头", 52*3600),
-        ("c", "other", "天文摄影我喜欢定焦", 52*3600-30),
-    ])
-    choose = AsyncMock()
-    assert not await starting_points(owner, now, choose, room_allowed=lambda _: True)
+    diary = Diary(tmp_path, "old")
+    await diary.edit(lambda b: setattr(b, "next_idea", "过去凭空想出的题目"))
+    choose, search = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(roaming, "decide", choose)
+    monkeypatch.setattr(roaming, "public_search", search)
+    for enabled in (True, False, True):
+        if not enabled:
+            await saved(diary, now)
+        assert not await roaming.browse(diary, ScopedConfig(), now=now, allowed=lambda: True, room_allowed=lambda _: enabled)
+        now += 8 * 86400
     choose.assert_not_awaited()
+    search.assert_not_awaited()
+    assert (await diary.read()).sessions == 0
+
+
+async def test_chat_during_browsing_is_not_overwritten_or_sent_to_the_current_reader(tmp_path):
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, explore
+
+    now = 20000 * 86400
+    diary = Diary(tmp_path, "reader")
+    await saved(diary, now - 1)
+
+    async def search(query):
+        await saved(Diary(tmp_path, "reader"), now + 3, group="new", subject="古琴", aspect="泛音")
+        return []
+
+    choose = AsyncMock(side_effect=[{"action": "search", "queries": [LINKED]}, {"action": "rest", "minutes": 1440, "next_idea": "无依据的方向"}])
+    await explore(diary, now=now, choose=choose, search=search, fetch=AsyncMock(), room_allowed=lambda _: True)
+    assert "古琴" not in str(choose.await_args_list)
+    updated = await diary.read()
+    assert updated.wake <= now + 1800
+    assert not updated.next_idea
+    next_topic = updated.next_interest(now + 1800, lambda _: True)
+    assert next_topic is not None
+    assert next_topic.subject == "古琴"
+    assert len(updated.interests) == 2
+
+
+async def test_disabling_room_during_the_decision_blocks_the_actual_search(tmp_path, monkeypatch):
+    from nonebot_plugin_ai_groupmate.agent import exploration_topics as topics
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, explore
+
+    now = int(time.time())
+    diary = Diary(tmp_path, "bot")
+    await saved(diary, now)
+    probabilities = {"room-hobby": 0.1}
+    monkeypatch.setattr(topics, "group_reply_overrides", lambda: probabilities)
+
+    async def choose(data):
+        probabilities["room-hobby"] = 0
+        return {"action": "search", "queries": [LINKED]}
+
+    search = AsyncMock()
+    assert await explore(diary, now=now, choose=choose, search=search, fetch=AsyncMock(), room_allowed=topics.room_enabled)
+    search.assert_not_awaited()
+    assert not (await diary.read()).next_interest(now + 86400, topics.room_enabled)
+
+
+async def test_recent_topics_are_bounded_deduplicated_and_expire(tmp_path):
+    from nonebot_plugin_ai_groupmate.config import ScopedConfig
+    from nonebot_plugin_ai_groupmate.exploration_ui import render_exploration
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary
+
+    now = int(time.time())
+    diary = Diary(tmp_path, "reader")
+    await saved(diary, now - 100, group="other")
+    for i in range(7):
+        await saved(diary, now - 10 + i, group="busy", subject=f"技术{i}", aspect="用法")
+    await saved(diary, now, group="busy", subject="技术6", aspect="用法")
+    report = await diary.read()
+    assert [i.subject for i in report.interests] == ["天文摄影", "技术4", "技术5", "技术6"]
+    page = render_exploration([("reader", report)], ScopedConfig(), "/settings")
+    assert "聊天时想看的东西" in page
+    assert "星轨曝光" in page
+    assert report.interests[0].room not in page
+    assert not report.next_interest(now + 7 * 86400, lambda _: True)
+
+
+@pytest.mark.parametrize("failed", [True, False])
+async def test_a_failed_search_can_retry_once_and_an_intentional_stop_is_final(tmp_path, failed):
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, explore
+
+    now = 20000 * 86400
+    diary = Diary(tmp_path, "reader")
+    await saved(diary, now)
+    search = AsyncMock(side_effect=TimeoutError())
+    choose = AsyncMock(return_value={"action": "search", "queries": [LINKED]} if failed else REST)
+    for step in range(3):
+        ran = await explore(diary, now=now + step * 4 * 3600, choose=choose, search=search, fetch=AsyncMock(), room_allowed=lambda _: True)
+        assert ran == (step == 0 or step == 1 and failed)
+    assert search.await_count == (2 if failed else 0)
+    assert not (await diary.read()).interests
+
+
+async def test_subscription_has_to_be_read_before_it_can_inspire_a_new_query(tmp_path):
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, explore
+    from nonebot_plugin_ai_groupmate.agent.web_fetch import Download
+
+    now = 20000 * 86400
+    diary = Diary(tmp_path, "reader")
+    url = "https://camera.example/update"
+    await diary.edit(lambda b: b.inbox.append({"source": "feed", "received": now, "url": url, "title": "相机"}))
+    choose = AsyncMock(side_effect=[
+        {"action": "search", "queries": [OTHER]}, {"action": "read", "item": 1},
+        {"action": "search", "queries": [LINKED]}, REST,
+    ])
+    fetch = AsyncMock(return_value=Download("<title>相机</title>天文摄影的星轨曝光".encode(), url, "page", "text/html"))
+    search = AsyncMock(return_value=[])
+    await explore(diary, now=now, choose=choose, search=search, fetch=fetch, room_allowed=lambda _: True)
+    search.assert_awaited_once_with(LINKED)
+    assert not choose.await_args_list[0].args[0]["has_read"]
+    assert choose.await_args_list[2].args[0]["has_read"]
 
 
 async def test_share_needs_support_for_the_specific_discovery_not_coincidental_words(tmp_path, monkeypatch):
@@ -195,36 +276,51 @@ async def test_a_recent_direct_reply_cannot_alone_support_an_unrelated_opening(t
     assert not await sharing.consider(match, AsyncMock(return_value={"action": "open", "evidence": [1]}))
 
 
-async def test_one_free_round_and_guided_rounds_even_after_a_restart(tmp_path):
-    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, StartingPoint, explore
+async def test_new_interests_take_priority_and_a_real_follow_up_survives_restart(tmp_path):
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, explore
+    from nonebot_plugin_ai_groupmate.agent.web_fetch import Download
 
     now = 20000 * 86400
-    suggest = AsyncMock(return_value=[StartingPoint("天文摄影", "星轨曝光")])
-    search = AsyncMock(return_value=[])
-    for i in range(4):
-        choose = AsyncMock(side_effect=[{"action": "search", "queries": [OTHER, f"{LINKED} {i}"]}, REST])
-        assert await explore(Diary(tmp_path, "a"), now=now+i*3600, choose=choose, search=search, fetch=AsyncMock(),
-                             suggest=suggest)
-    assert suggest.await_count == 3
-    assert [c.args[0] for c in search.await_args_list] == [f"{LINKED} 0", f"{LINKED} 1", f"{LINKED} 2", OTHER]
+    diary = Diary(tmp_path, "a")
+    await saved(diary, now)
+    url = "https://camera.example/1"
+    choose = AsyncMock(
+        side_effect=[
+            {"action": "search", "queries": [LINKED]},
+            {"action": "read", "item": 1},
+            {**REST, "next_idea": "下次看看曝光时长的差别"},
+        ]
+    )
+    search = AsyncMock(return_value=[{"url": url, "title": "夜空的亮点"}])
+    fetch = AsyncMock(return_value=Download("<title>相机</title>光线捕捉过程".encode(), url, "page", "text/html"))
+    await explore(diary, now=now, choose=choose, search=search, fetch=fetch, room_allowed=lambda _: True)
+    await saved(diary, now + 60, group="other", subject="版画", aspect="套色")
+    book = await Diary(tmp_path, "a").read()
+    new_topic = book.next_interest(now + 3600, lambda _: True)
+    assert new_topic is not None
+    assert new_topic.subject == "版画"
+    book.sessions = 3
+    continued = book.next_interest(now + 3600, lambda _: True)
+    assert continued is not None
+    assert continued.follow_up == "下次看看曝光时长的差别"
 
 
 async def test_guided_round_does_not_consume_unrelated_inbox_or_bypass_controls(tmp_path):
-    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, StartingPoint, explore
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, explore
 
     now = int(time.time())
     diary = Diary(tmp_path, "a")
     source = {"source": "unused", "received": now, "url": "https://example.org/", "title": "机械打字机"}
     await diary.edit(lambda b: b.inbox.append(source))
-    suggest = AsyncMock(return_value=[StartingPoint("天文摄影", "星轨曝光")])
+    await saved(diary, now)
     choose = AsyncMock(side_effect=[{"action": "read", "item": 1}, REST])
     fetch = AsyncMock()
-    await explore(diary, now=now, choose=choose, search=AsyncMock(), fetch=fetch, suggest=suggest)
+    await explore(diary, now=now, choose=choose, search=AsyncMock(), fetch=fetch, room_allowed=lambda _: True)
     assert (await diary.read()).inbox == [source]
     assert (await diary.read()).history[0].action == "rejected"
     fetch.assert_not_awaited()
-    assert not await explore(diary, now=now, choose=choose, search=AsyncMock(), fetch=fetch, suggest=suggest)
-    suggest.assert_awaited_once()
+    assert not await explore(diary, now=now, choose=choose, search=AsyncMock(), fetch=fetch, room_allowed=lambda _: True)
+    assert (await diary.read()).interests[0].attempts == 1
 
 
 async def test_real_replies_can_use_different_words(tmp_path, monkeypatch):
@@ -245,20 +341,12 @@ async def test_real_replies_can_use_different_words(tmp_path, monkeypatch):
     assert await sharing.consider(match, AsyncMock(return_value={"action": "open", "evidence": [1, 2]}))
 
 
-async def test_no_plan_from_repeated_templates_or_single_word_collisions():
-    from nonebot_plugin_ai_groupmate.agent.exploration_topics import starting_points
+def test_follow_up_can_name_the_facet_if_the_live_reply_resolves_the_subject():
+    from nonebot_plugin_ai_groupmate.agent.exploration_topics import grounded
 
-    now = int(time.time())
-    await populate("template-reader", now, [
-        ("template-room", "first", "这次抽取了特别幸运的奖品 红宝石", 300),
-        ("template-room", "second", "这次抽取了特别幸运的奖品 蓝宝石", 270),
-        ("template-room", "third", "这次抽取了特别幸运的奖品 白宝石", 260),
-        ("room-two", "first", "相机开微距模式好用吗", 220),
-        ("room-two", "second", "我今天做了植物标本", 210),
-    ])
-    choose = AsyncMock(return_value={"topics": [{"subject": "植物", "aspect": "生长模式", "evidence": [1, 2]}]})
-    assert not await starting_points("template-reader", now, choose, room_allowed=lambda _: True)
-    choose.assert_awaited_once()
+    assert grounded(TOPIC, "那星轨曝光呢", "天文摄影要看环境光", [], "天文摄影的镜头怎么选")
+    assert not grounded(TOPIC, "那星轨曝光呢", "好啊", [], "天文摄影的镜头怎么选")
+    assert not grounded(TOPIC, "那你呢", "天文摄影的星轨曝光", [], "天文摄影的镜头怎么选")
 
 
 def test_first_query_needs_the_subject_not_just_a_shared_facet():
@@ -271,32 +359,32 @@ def test_first_query_needs_the_subject_not_just_a_shared_facet():
     assert not book.pick(["天气预报"], ["拼贴美术"], 0)
 
 
-async def test_menu_receipts_with_changing_fields_do_not_become_a_joint_hobby():
-    from nonebot_plugin_ai_groupmate.agent.exploration_topics import starting_points
+@pytest.mark.parametrize(
+    "text",
+    [
+        "天文摄影 星轨曝光，密码是 secretABC",
+        "/查 天文摄影 星轨曝光",
+        "天文摄影 星轨曝光 https://example.org/",
+        "天文摄影 星轨曝光 @某人",
+        "天文摄影 星轨曝光 13512345678",
+        "",
+    ],
+)
+def test_private_or_command_like_turns_are_not_interests(text):
+    from nonebot_plugin_ai_groupmate.agent.exploration_topics import grounded
 
-    now = int(time.time())
-    await populate("menu-reader", now, [
-        ("room-menu", "first", "本日签到", 150),
-        ("room-menu", "service", "本日签到成功 +34 奖励\n账户上限 58\n交易记录已保存\n常用功能入口", 149),
-        ("room-menu", "second", "本日签到状态", 147),
-        ("room-menu", "service", "查询本日签到情况 +9\n账户余额 11\n打印凭证与奖励清单\n常用功能入口", 146),
-        ("room-menu", "service", "最新一笔入账 6\n请在 24 小时内兑换\n请自行检查余额\n常用功能入口", 145),
-    ])
-    choose = AsyncMock(return_value={"topics": []})
-    await starting_points("menu-reader", now, choose, room_allowed=lambda _: True)
-    assert "余额" not in str(choose.await_args_list)
-    assert "奖励" not in str(choose.await_args_list)
+    assert not grounded(TOPIC, text, "天文摄影的曝光确实很有意思", [])
 
 
 async def test_an_empty_search_is_not_an_excuse_to_return_to_an_unrelated_favourite(tmp_path):
-    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, StartingPoint, explore
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, explore
 
-    suggest = AsyncMock(return_value=[StartingPoint("天文摄影", "星轨曝光")])
+    await saved(Diary(tmp_path, "a"), int(time.time()))
     search = AsyncMock(return_value=[])
     choose = AsyncMock(side_effect=[
         {"action": "search", "queries": [LINKED]},
         {"action": "search", "queries": [OTHER]},
         {"action": "search", "queries": ["堆栈 星轨曝光 天文摄影", "天文摄影 单次长曝光"]}, REST,
     ])
-    await explore(Diary(tmp_path, "a"), now=int(time.time()), choose=choose, search=search, fetch=AsyncMock(), suggest=suggest)
+    await explore(Diary(tmp_path, "a"), now=int(time.time()), choose=choose, search=search, fetch=AsyncMock(), room_allowed=lambda _: True)
     assert [c.args[0] for c in search.await_args_list] == [LINKED, "天文摄影 单次长曝光"]
