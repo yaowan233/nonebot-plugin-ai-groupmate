@@ -364,7 +364,7 @@ _DIRECT_LABELS = {
     "qwen_token": "旧版 Qwen Token",
 }
 _FIELD_HINTS = {
-    "exploration_mode": "off 关闭。preview 允许联网探索和判断时机，只记录结果。share 还允许在适合的群开启话题。探索使用判断模型和搜索服务，可能计费。",
+    "exploration_mode": "off 关闭。preview 只浏览和预演。share 还允许在适合的群开启话题。两种模式都会让判断模型从单群对话中提炼公开兴趣，每轮最多两次。搜索只用拟出的查询词。模型和搜索可能计费。",
     "exploration_daily_media": "每账号每天默认 2 次，每轮最多一次，失败也计入。0 关闭。图片、抽帧或语音可能调用主模型，图片和抽帧可回退到视觉模型。",
     "exploration_max_sources": "1 到 48，默认 12。包括话题、网页和订阅源。调低后保留已有关注，超额时暂停新增。话题复查计入每日浏览轮数。",
     "exploration_profile": "只填写可公开的兴趣或偏好，可能用于联网搜索。不要填个人信息、密码或群聊原文。",

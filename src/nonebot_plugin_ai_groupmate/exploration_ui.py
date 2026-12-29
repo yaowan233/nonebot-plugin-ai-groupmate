@@ -45,7 +45,8 @@ def _account(owner: str, book: Journal, config: ScopedConfig, now: int) -> str:
         + (f"<small>还想试　{escape(n.next_idea)}</small>" if n.next_idea else "")
         + f"<small>{escape(n.url)}</small></li>"
         for n in reversed(book.notes))
-    events = [(v.at, v.action, v.label, v.url) for v in book.history]
+    events = [(v.at, v.action, ("从群聊兴趣出发 · " if v.guided else "") + v.label,
+               " · ".join(filter(None, (v.look_for, v.url)))) for v in book.history]
     events.extend((r.at, r.action, f"{r.topic} · 群 {r.room[:6]}" + (f" · {REACTIONS[r.feedback]}" if r.feedback in REACTIONS else ""),
                    f"最早复看 {_time(r.after)}" if r.action in {"wait", "failed"} else "") for r in book.reviews)
     timeline = "".join(

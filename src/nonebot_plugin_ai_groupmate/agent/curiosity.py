@@ -5,7 +5,7 @@ import asyncio
 import hashlib
 import sqlite3
 import unicodedata
-from typing import Literal, TypeVar
+from typing import Literal, TypeVar, NamedTuple
 from pathlib import Path
 from datetime import datetime, timezone
 from contextlib import closing
@@ -26,9 +26,33 @@ def terms(value: str) -> set[str]:
     """Small local index, including bigrams for scripts without word spaces."""
     normalized = unicodedata.normalize("NFKC", value).casefold()
     words = set(re.findall(r"[a-z0-9][a-z0-9_+-]{2,}", normalized))
+    words.update(w.casefold() for w in re.findall(r"\b[A-Z]{2}\b", value, re.ASCII))
     for token in re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]{2,}", normalized):
         words.update(token[i:i+2] for i in range(len(token) - 1))
     return words
+
+
+def mentions(text: str, subject: str) -> bool:
+    """A whole concept or several parts of it, never one fragment of a longer term."""
+    label = unicodedata.normalize("NFKC", subject).casefold().strip()
+    if len(label) < 2:
+        return False
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    if label in normalized and (not label.isascii() or
+                                re.search(r"(?<![a-z0-9])" + re.escape(label) + r"(?![a-z0-9])", normalized)):
+        return True
+    keys = terms(label)
+    hits = keys & terms(text)
+    return len(hits) >= 2 and 2 * len(hits) >= len(keys)
+
+
+class StartingPoint(NamedTuple):
+    subject: str
+    aspect: str
+
+    def fits(self, query: str) -> bool:
+        return mentions(query, self.subject) or (
+            mentions(query, self.aspect) and bool(terms(self.subject) & terms(query)))
 
 
 class Visit(BaseModel):
@@ -36,6 +60,8 @@ class Visit(BaseModel):
     action: str
     label: str = ""
     url: str = ""
+    guided: bool = False
+    look_for: str = ""
 
 
 class Note(BaseModel):
@@ -198,14 +224,22 @@ class Journal(BaseModel):
         offset = (now // 86400 + self.sessions) % len(pool)
         return (pool + pool)[offset:offset+4]
 
-    def pick(self, queries: list[str], hints: Sequence[str], now: int) -> str:
-        # Only reorder independently proposed public queries. Never concatenate
-        # room evidence into search requests or send it to the exploration model.
-        recent = {v.label for v in self.history if v.action == "search" and now - v.at < 86400}
-        options = [q.strip() for q in queries if 2 <= len(q.strip()) <= 100 and q.strip() not in recent
+    def pick(self, queries: list[str], hints: Sequence[str], now: int,
+             points: Sequence[StartingPoint] = ()) -> str:
+        # Never splice a chat fragment into a query. A past favourite can only
+        # break ties among queries that actually follow a starting point.
+        def signature(q: str) -> tuple[str, ...]:
+            return tuple(sorted(unicodedata.normalize("NFKC", q).casefold().split()))
+
+        recent = {signature(v.label) for v in self.history if v.action == "search" and now - v.at < 86400}
+        options = [q.strip() for q in queries if 2 <= len(q.strip()) <= 100 and signature(q) not in recent
                    and not re.search(r"@|://|www\.|\[CQ:|\d{8,}|[\x00-\x1f]|(?:token|password|key)\s*=",
                                      unicodedata.normalize("NFKC", q), re.I)]
         local = terms(" ".join(hints))
+        if points:
+            options = [q for q in options if any(point.fits(q) for point in points)]
+        elif local:
+            options = [q for q in options if terms(q) & local]
         tastes = [(terms(name), weight) for name, weight in self.tastes(now).items()]
         avoid = [terms(i["interest"]) for i in self.impressions(now) if i["taste"] == "dislike"]
 
@@ -215,12 +249,15 @@ class Journal(BaseModel):
             familiar = max((min(days, 4) for topic, days in tastes if topic & tokens), default=0)
             # Reserve a fraction of visits for less familiar interests.
             novelty = self.sessions % 4 == 0
-            return fit + (-familiar if novelty else familiar / 3) - 2 * any(t & tokens for t in avoid)
+            both = any(mentions(q, p.subject) and mentions(q, p.aspect) for p in points)
+            return 2 * both + fit + (-familiar if novelty else familiar / 3) - 2 * any(t & tokens for t in avoid)
 
         return max(options, key=priority, default="")
 
-    def log(self, now: int, action: str, label: str = "", url: str = "") -> None:
-        self.history = self.history[-199:] + [Visit(at=now, action=action, label=label[:160], url=url)]
+    def log(self, now: int, action: str, label: str = "", url: str = "", *,
+            guided: bool = False, look_for: str = "") -> None:
+        event = Visit(at=now, action=action, label=label[:160], url=url, guided=guided, look_for=look_for)
+        self.history = self.history[-199:] + [event]
 
 
 class Diary:
@@ -298,6 +335,7 @@ class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     action: Literal["search", "read", "original", "inspect", "revisit", "follow", "unfollow", "reschedule", "save", "private", "rest"]
     queries: list[str] = Field(default_factory=list, max_length=4)
+    look_for: str = Field(default="", max_length=100)
     item: int = 0
     interest: str = Field(default="", max_length=40)
     detail: str = Field(default="", max_length=140)
@@ -311,6 +349,7 @@ class Decision(BaseModel):
 
 async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fetch: Fetch,
                   hints: Sequence[str] = (), rsshub: str = "", max_sources: int = 12,
+                  suggest: Callable[[], Awaitable[list[StartingPoint]]] | None = None,
                   perceive: Perceive | None = None, daily_media: int = 2,
                   daily: int = 4, allowed: Callable[[], bool] = lambda: True) -> bool:
     token = uuid.uuid4().hex
@@ -348,6 +387,9 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                 book.sessions -= 1
             return
         book.wake = now + 10800
+        # Keep one round in four for free exploration. Do this after the
+        # persisted claim and polling, inside the same time and account limits.
+        points = await suggest() if suggest and book.sessions % 4 and allowed() else []
         page: Page | None = None
         topic: Source | None = None
         can_inspect = perceive is not None and book.media_attempts < daily_media
@@ -358,6 +400,7 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
             observation = {
                 "now_utc": datetime.fromtimestamp(now, timezone.utc).isoformat(),
                 "remaining": remaining, "next_idea": book.next_idea,
+                "starting_points": [p._asdict() for p in points],
                 "sources": [s.describe() for s in book.sources],
                 "slots": max(0, max_sources - len(book.sources)),
                 "follows": [s.describe() for s in follows], "searches_left": 2 - searches,
@@ -373,8 +416,8 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
             decision = Decision.model_validate(await choose(observation))
             if not allowed():
                 return
-            if remaining == 6 and items:
-                # Acknowledge this batch only after a valid response from the reader.
+            if remaining == 6 and items and not points:
+                # A guided round must not silently consume unrelated subscriptions.
                 book.inbox = [row for row in book.inbox if row not in items]
             action = decision.action
             if action == "rest":
@@ -383,21 +426,25 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                 book.log(now, action, decision.next_idea)
                 return
             if action == "search" and searches < 2 and decision.queries:
-                query = book.pick(decision.queries, hints, now)
+                query = book.pick(decision.queries, hints, now, points)
                 if not query:
-                    book.log(now, "rejected", "duplicate or invalid query")
+                    book.log(now, "rejected", "请换个与起点相关的新检索词" if points else "duplicate or invalid query")
                     continue
                 searches += 1
                 found = results(await search(query))
                 seen = book.recent_videos(now)
                 items = book.available([r for r in found if video_id(r["url"]) not in seen], now)
                 topic = Source(kind="topic", query=query, minutes=1440, seen=[digest(i["url"]) for i in found])
-                book.log(now, action, query)
+                book.log(now, action, query, guided=bool(points), look_for=decision.look_for)
                 page = None
             elif ((action == "read" and 1 <= decision.item <= len(items))
                   or (action == "revisit" and 1 <= decision.item <= len(observation["notes"]))):
                 selected = items if action == "read" else observation["notes"]
                 item = selected[decision.item - 1]
+                from_search = action == "read" and topic is not None
+                if points and not from_search and not any(point.fits(item.get("title", "")) for point in points):
+                    book.log(now, "rejected", "请从本轮起点出发，或先休息")
+                    continue
                 url = item["url"]
                 if not book.available([item], now):
                     book.log(now, "deferred", site(url))
@@ -412,7 +459,12 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                 except Exception as error:
                     book.log(now, "read_failed", failure_code(error), url)
                     continue
-                book.log(now, action, page.title, page.url)
+                book.log(now, action, page.title, page.url, guided=bool(points) and not from_search)
+                if points and action == "read" and not from_search:
+                    book.inbox = [row for row in book.inbox if row != item]
+                # A search that returned nothing, or a failed read, is not a
+                # discovery to branch from. Only release the focus after reading.
+                points = []
                 if bid := video_id(page.url):
                     book.inbox = [r for r in book.inbox if video_id(r["url"]) != bid]
                 items = book.available([{"url": url} for url in dict.fromkeys(page.authors + page.links)], now)
