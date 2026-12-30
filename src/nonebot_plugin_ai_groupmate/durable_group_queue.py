@@ -5,7 +5,8 @@ may have produced external side effects, so those jobs require manual review.
 The queue currently assumes a single active bot process per database.
 """
 
-from uuid import uuid4
+import json
+from uuid import NAMESPACE_URL, uuid4, uuid5
 from typing import cast
 from datetime import datetime, timezone, timedelta
 from dataclasses import replace
@@ -19,6 +20,7 @@ from nonebot_plugin_uninfo.params import get_interface
 
 from .model import GroupReplyJob
 from .reply_request import ReplyRequest
+from .group_delivery import DeliveryKey, delivery_keys
 from .message_metadata import is_reliable_platform_id
 
 
@@ -46,19 +48,42 @@ def snapshot(request: ReplyRequest) -> dict | None:
     }
 
 
-async def stage(request: ReplyRequest, text: str) -> tuple[ReplyRequest, bool]:
+def _shared_job_id(key: DeliveryKey) -> str:
+    return uuid5(NAMESPACE_URL, json.dumps(("groupmate/reply", key))).hex
+
+
+async def stage(request: ReplyRequest, text: str, *, shared_pool: bool = False) -> tuple[ReplyRequest, bool]:
     """Commit a message before the in-memory debounce can acknowledge it."""
     payload = snapshot(request)
     if payload is None:
         return request, True
-    job_id = uuid4().hex
+    platform = request.bot.adapter.get_name()
+    scene_id = str(request.session.scene.id)
+    keys = delivery_keys(platform, scene_id, request.event, request.message_id) if shared_pool else None
+    # The primary key arbitrates concurrent receivers in the INSERT itself.
+    # Keep the winning account and its actual quote ID untouched for recovery.
+    primary = (keys.sequence or keys.message) if keys else None
+    job_id = _shared_job_id(primary) if primary else uuid4().hex
     payload["input_batch"] = [(request.message_id, text)]
     timestamp = now()
     async with get_session() as db:
+        if keys and keys.message:
+            # Only one copy might have a sequence. In the common sequenced
+            # case this is a primary-key lookup for an earlier ID-only job.
+            other = select(GroupReplyJob.job_id)
+            if keys.sequence:
+                other = other.where(GroupReplyJob.job_id == _shared_job_id(keys.message))
+            else:
+                other = other.where(
+                    GroupReplyJob.platform == platform, GroupReplyJob.scene_id == scene_id,
+                    GroupReplyJob.message_id == request.message_id,
+                )
+            if await db.scalar(other.limit(1)) is not None:
+                return request, False
         try:
             async with db.begin_nested():
-                db.add(GroupReplyJob(job_id=job_id, platform=request.bot.adapter.get_name(), bot_id=str(request.bot.self_id),
-                                     scene_id=str(request.session.scene.id), user_id=request.user_id,
+                db.add(GroupReplyJob(job_id=job_id, platform=platform, bot_id=str(request.bot.self_id),
+                                     scene_id=scene_id, user_id=request.user_id,
                                      message_id=request.message_id, payload=payload, status="staging",
                                      created_at=timestamp, updated_at=timestamp))
                 await db.flush()

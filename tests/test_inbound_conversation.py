@@ -167,12 +167,14 @@ def deliver_message(monkeypatch):
         member_nick=None,
         addressed=False,
         message=None,
+        message_seq=None,
         original_message=None,
         reply=None,
         is_private=False,
     ):
         monkeypatch.setattr(plugin, "get_message_id", lambda: message_id)
         event = SimpleNamespace(
+            message_seq=message_seq,
             original_message=original_message or [],
             reply=reply,
             get_plaintext=lambda: text,
@@ -200,6 +202,108 @@ def deliver_message(monkeypatch):
     plugin._explicit_conversation_until.clear()
     plugin.participation.states.clear()
     plugin._observation_schedule.clear()
+
+
+async def test_delayed_group_copy_only_enqueues_once_after_history_commit(deliver_message, monkeypatch):
+    from uuid import uuid4
+
+    from sqlalchemy import update
+    from nonebot_plugin_orm import get_session
+
+    import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate.model import ChatHistory
+
+    monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: True)
+    deliver, queued, _ = deliver_message
+    group = f"slow-copy-{uuid4()}"
+    await deliver(group, "-71", "说说看", addressed=True)
+    # The second account can receive the same ID well after the old 3s window.
+    async with get_session() as db:
+        await db.execute(update(ChatHistory).where(ChatHistory.session_id == group).values(
+            created_at=datetime.datetime.now() - datetime.timedelta(seconds=7.845),
+        ))
+        await db.commit()
+    # Simulate losing the in-process receipts on restart.
+    monkeypatch.setattr(plugin, "_group_deliveries", plugin.RecentGroupDeliveries())
+    await deliver(group, "-71", "说说看", addressed=True, bot_id="bot-2")
+    await deliver(group, "-72", "说说看", addressed=True, bot_id="bot-2")
+    assert [call.args[1].message_id for call in queued.await_args_list] == ["-71", "-72"]
+
+
+async def test_balanced_group_sequence_is_shared_across_receivers_but_not_rooms(deliver_message, monkeypatch):
+    import nonebot_plugin_ai_groupmate as plugin
+
+    monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: True)
+    deliver, queued, _ = deliver_message
+    await deliver("sequence-a", "71", "来试试", addressed=True, message_seq=301)
+    await deliver("sequence-a", "81", "来试试", addressed=True, message_seq="301", bot_id="bot-2")
+    await deliver("sequence-a", "82", "来试试", addressed=True, message_seq=302, bot_id="bot-2")
+    await deliver("sequence-b", "81", "来试试", addressed=True, message_seq=301, bot_id="bot-2")
+    assert [(call.args[0], call.args[1].message_id) for call in queued.await_args_list] == [
+        ("sequence-a", "71"), ("sequence-a", "82"), ("sequence-b", "81"),
+    ]
+
+
+async def test_different_group_sequences_win_over_account_local_id_collision(deliver_message, monkeypatch):
+    import nonebot_plugin_ai_groupmate as plugin
+
+    monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: True)
+    deliver, queued, _ = deliver_message
+    await deliver("local-ids", "71", "第一句", addressed=True, message_seq=303)
+    await deliver("local-ids", "71", "第二句", addressed=True, message_seq=304, bot_id="bot-2")
+    assert queued.await_count == 2
+
+
+async def test_valid_sequences_keep_repeated_text_with_placeholder_ids(deliver_message, monkeypatch):
+    import nonebot_plugin_ai_groupmate as plugin
+
+    monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: True)
+    deliver, queued, _ = deliver_message
+    await deliver("sequenced", "0", "在吗", addressed=True, message_seq=20)
+    await deliver("sequenced", "0", "在吗", addressed=True, message_seq=20, bot_id="bot-2")
+    await deliver("sequenced", "0", "在吗", addressed=True, message_seq=21)
+    assert queued.await_count == 2
+
+
+async def test_balanced_copies_with_no_ids_do_not_mix_unrelated_questions(deliver_message, monkeypatch):
+    import nonebot_plugin_ai_groupmate as plugin
+
+    monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: True)
+    deliver, queued, _ = deliver_message
+    await deliver("unidentified", "unknown", "第一句", addressed=True, message_seq=0)
+    await deliver("unidentified", "unknown", "第一句", addressed=True, bot_id="bot-2")
+    await deliver("unidentified", "unknown", "第二句", addressed=True, message_seq=-1)
+    assert [call.args[1].input_batch[0][1] for call in queued.await_args_list] == ["第一句", "第二句"]
+
+
+@pytest.mark.parametrize(("first_seq", "second_seq"), [(50, None), (None, 50), (50, 50)])
+async def test_balanced_image_only_copies_start_one_download(deliver_message, monkeypatch, first_seq, second_seq):
+    from nonebot_plugin_alconna import UniMessage
+
+    import nonebot_plugin_ai_groupmate as plugin
+
+    monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: True)
+    deliver, queued, images = deliver_message
+    group = f"image-copy-{first_seq}-{second_seq}"
+    await asyncio.gather(
+        deliver(group, "-701", "", message=UniMessage.image(raw=b"offline"), message_seq=first_seq),
+        deliver(group, "-701", "", message=UniMessage.image(raw=b"offline"), message_seq=second_seq, bot_id="bot-2"),
+    )
+    assert len(images) == 1
+    queued.assert_not_awaited()
+
+
+async def test_explicit_target_owns_group_message_even_when_other_account_arrives_first(deliver_message, monkeypatch):
+    import nonebot_plugin_ai_groupmate as plugin
+
+    monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: True)
+    deliver, queued, _ = deliver_message
+    mention = [SimpleNamespace(type="at", data={"qq": "bot-2"})]
+    for account in ("bot-1", "bot-2", "bot-2"):
+        await deliver("target-owner", "101", "来看看", message_seq=99, original_message=mention, bot_id=account)
+    queued.assert_awaited_once()
+    assert queued.await_args is not None
+    assert queued.await_args.args[1].bot.self_id == "bot-2"
 
 
 @pytest.mark.asyncio

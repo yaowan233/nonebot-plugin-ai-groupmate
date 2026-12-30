@@ -1,3 +1,4 @@
+import asyncio
 from uuid import uuid4
 from types import SimpleNamespace
 from typing import Any, cast
@@ -8,20 +9,52 @@ import pytest
 from tests.fake import fake_group_message_event_v11
 
 
-def make_request(group: str, message_id: int):
+def make_request(group: str, message_id: int, *, account: str = "1", seq: int | None = None):
     from nonebot_plugin_uninfo import SceneType
     from nonebot.adapters.onebot.v11 import Message
     from nonebot_plugin_uninfo.model import User, Scene, Session
 
     from nonebot_plugin_ai_groupmate.reply_request import ReplyRequest
 
-    event = fake_group_message_event_v11(group_id=int(group), message_id=message_id, original_message=Message("test"))
-    bot = SimpleNamespace(self_id="1", adapter=SimpleNamespace(get_name=lambda: "OneBot V11"))
-    session = Session(self_id="1", adapter="OneBot V11", scope="QQClient",
+    event = fake_group_message_event_v11(group_id=int(group), self_id=int(account), message_id=message_id, message_seq=seq, original_message=Message("test"))
+    bot = SimpleNamespace(self_id=account, adapter=SimpleNamespace(get_name=lambda: "OneBot V11"))
+    session = Session(self_id=account, adapter="OneBot V11", scope="QQClient",
                       scene=Scene(id=group, type=SceneType.GROUP), user=User(id=str(event.user_id)))
     return ReplyRequest(request_id=uuid4().hex, session=session, interface=cast(Any, object()), bot=cast(Any, bot),
                         event=event, bot_name="bot", user_id=session.user.id, user_name="Alice",
                         is_tome=True, is_continuous=False, reply_to_id=None, message_id=str(message_id))
+
+
+@pytest.mark.parametrize(("first_seq", "second_seq", "second_id"), [
+    (310, 310, -702), (None, None, -701), (310, None, -701), (None, 310, -701),
+])
+async def test_pool_only_admits_one_durable_job_even_if_both_accounts_reach_staging(monkeypatch, first_seq, second_seq, second_id):
+    from unittest.mock import AsyncMock
+
+    import nonebot_plugin_ai_groupmate as plugin
+    from nonebot_plugin_ai_groupmate import durable_group_queue as queue
+
+    group = str(int(uuid4().hex[:8], 16))
+    first = make_request(group, -701, seq=first_seq)
+    second = make_request(group, second_id, account="2", seq=second_seq)
+    dispatched = AsyncMock(return_value=True)
+    monkeypatch.setattr(plugin, "_shared_balancer_enabled", lambda: True)
+    monkeypatch.setattr(plugin, "_durable_queue_initialized", True)
+    monkeypatch.setattr(plugin, "_queue_group_reply_request", dispatched)
+    monkeypatch.setattr(plugin.plugin_config, "group_message_debounce_seconds", 0)
+    await asyncio.gather(
+        plugin._submit_reply_input(group, first, "-701", "同一个请求"),
+        plugin._submit_reply_input(group, second, str(second_id), "同一个请求"),
+    )
+    dispatched.assert_awaited_once()
+    assert dispatched.await_args is not None
+    winner = dispatched.await_args.args[1]
+    await queue.recover_startup()
+    jobs = [job for job in await queue.queued() if job.scene_id == group]
+    assert [(job.bot_id, job.message_id) for job in jobs] == [(winner.bot.self_id, winner.message_id)]
+    other = second if winner.bot.self_id == "1" else first
+    await plugin._submit_reply_input(group, other, str(other.message_id), "重连重投")
+    dispatched.assert_awaited_once()
 
 
 @pytest.mark.asyncio

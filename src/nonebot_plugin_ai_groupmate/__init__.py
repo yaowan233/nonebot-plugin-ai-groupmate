@@ -52,7 +52,7 @@ from .agent import (
     choice_response_strategy,
     get_jargon_discovery_model,
 )
-from .model import ChatHistory, MediaStorage, ChatHistorySchema
+from .model import ChatHistory, MediaStorage, ChatHistorySchema, HistoryMessageIndex
 from .utils import (
     generate_file_hash,
     check_and_compress_image_bytes,
@@ -80,6 +80,7 @@ from .agent.delivery import OutboundIdentity, send_and_finalize
 from .agent.feedback import post_context, record_response, interjection_paused
 from .agent.reaction import is_onebot_context, requested_reaction_emoji
 from .group_affinity import note_group_activity, load_group_affinities
+from .group_delivery import DELIVERY_WINDOW, RecentGroupDeliveries, delivery_keys
 from .onebot_results import guard_onebot_results
 from .runtime_config import (
     RESTART_REQUIRED_FIELDS,
@@ -649,9 +650,15 @@ async def _submit_reply_input(group_id: str, request: ReplyRequest, message_id: 
 
         await _init_durable_queue()
         # Merging two unaddressed fragments must not promote them to an explicit call.
-        request, admitted = await stage(replace(request,
+        request = replace(
+            request,
             is_tome=request.is_tome or bool(previous and previous.request.is_tome),
-            is_continuous=request.is_continuous or bool(previous and previous.request.is_continuous)), text)
+            is_continuous=request.is_continuous or bool(previous and previous.request.is_continuous),
+        )
+        # Serialize the ID-only fallback check with the insert when just one
+        # account received a sequence. This is outside the history transaction.
+        async with _get_dedup_lock(group_id):
+            request, admitted = await stage(request, text, shared_pool=_shared_balancer_enabled())
         if not admitted:
             return
 
@@ -701,6 +708,7 @@ async def _poll_durable_group_queue() -> None:
 
 # 多bot去重锁: 每个群串行化消息记录,防止并发SELECT查不到对方未提交数据
 _dedup_locks: dict[str, asyncio.Lock] = {}
+_group_deliveries = RecentGroupDeliveries()
 _background_image_tasks: set[asyncio.Task[None]] = set()
 
 AGENT_HISTORY_LIMIT = 20
@@ -1053,9 +1061,10 @@ def _matches_inbound_message(
     *,
     exact_id_only: bool = False,
 ) -> bool:
-    if history_content.startswith(content_prefix):
-        return True
-    return not exact_id_only and bool(body) and history_content.endswith(body)
+    if is_reliable_platform_id(content_prefix.removeprefix("id: ")):
+        return history_content.startswith(content_prefix)
+    # With no usable ID, only identical text and reply metadata are evidence.
+    return not exact_id_only and bool(body) and history_content.partition("\n")[2] == body
 
 
 def _is_connected_bot_sender(user_id: Any, connected_bot_ids: set[str]) -> bool:
@@ -1481,7 +1490,14 @@ async def handle_message(
         # 再按平台消息 ID 判断是否已经入库；其他插件发出的消息仍会继续记录。
         await asyncio.sleep(0.25)
     is_new_text_message = True
+    keys = None
+    if is_group and not sender_is_connected_bot and (is_text or imgs) and _shared_balancer_enabled():
+        keys = delivery_keys(adapter_name(bot), str(session.scene.id), event, incoming_message_id)
     async with _get_dedup_lock(session.scene.id):
+        previous = _group_deliveries.find(keys) if keys else None
+        if previous and keys and keys.matches(previous):
+            logger.debug("同一群消息已有账号处理，跳过重复入站")
+            return
         if is_reliable_platform_id(incoming_message_id):
             # Outbound records use bot_name rather than the QQ account. Match
             # the transport ID before filtering by user_id, also for delayed
@@ -1499,41 +1515,46 @@ async def handle_message(
                 await db_session.commit()
                 logger.debug("检测到已记录的 bot 消息回声，跳过入站记录和回复")
                 return
-        if is_text:
-            do_insert = True
-            time_window = datetime.datetime.now() - datetime.timedelta(seconds=3)
-            existing_query = Select(ChatHistory).where(
+        # A sequence without a transport ID is already authoritative. Never
+        # collapse two distinct sequences under a placeholder like "id: 0".
+        if is_text and previous is None and (keys is None or keys.message):
+            window = DELIVERY_WINDOW if keys else datetime.timedelta(seconds=3)
+            existing_query = Select(ChatHistory.content).where(
                 ChatHistory.session_id == session.scene.id,
-                ChatHistory.created_at >= time_window,
+                ChatHistory.created_at >= datetime.datetime.now() - window,
             )
+            if keys:
+                # Exact index maintained in the history transaction. A delayed
+                # receiver can also find the first copy after a process restart.
+                existing_query = existing_query.join(HistoryMessageIndex, HistoryMessageIndex.history_id == ChatHistory.msg_id).where(
+                    HistoryMessageIndex.session_id == session.scene.id,
+                    HistoryMessageIndex.platform_id == incoming_message_id,
+                )
             if not sender_is_connected_bot:
                 existing_query = existing_query.where(ChatHistory.user_id == session.user.id)
             existing = await db_session.execute(existing_query)
             if any(
                 _matches_inbound_message(
-                    history.content,
+                    history_content,
                     content_prefix,
-                    body,
+                    content[len(content_prefix):],
                     # Distinct platform IDs are distinct messages even when a
                     # user repeats the exact same text within a few seconds.
                     exact_id_only=sender_is_connected_bot or is_reliable_platform_id(incoming_message_id),
                 )
-                for history in existing.scalars().all()
+                for history_content in existing.scalars().all()
             ):
                 logger.debug("消息已存在，跳过重复记录")
-                do_insert = False
+                is_new_text_message = False
 
-            is_new_text_message = do_insert
-
-            if do_insert:
-                chat_history = ChatHistory(
-                    session_id=session.scene.id,
-                    user_id=session.user.id,
-                    content_type="text",
-                    content=content,
-                    user_name=user_name,
-                )
-                db_session.add(chat_history)
+        if is_text and is_new_text_message:
+            db_session.add(ChatHistory(
+                session_id=session.scene.id,
+                user_id=session.user.id,
+                content_type="text",
+                content=content,
+                user_name=user_name,
+            ))
 
         # 在锁内提交,确保第二个bot的SELECT能看到第一个bot的写入
         try:
@@ -1561,6 +1582,8 @@ async def handle_message(
                     reply_to_id=reply_id,
                 )
             await db_session.commit()
+            if keys:
+                _group_deliveries.remember(keys)
         except Exception as e:
             logger.error(f"保存文本消息失败: {e}")
             await db_session.rollback()
