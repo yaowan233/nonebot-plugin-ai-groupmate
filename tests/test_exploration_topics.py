@@ -21,11 +21,14 @@ async def saved(diary, now, *, group="room-hobby", subject="天文摄影", aspec
 
 
 async def test_browsing_can_choose_a_picture_but_only_save_observed_detail(tmp_path, monkeypatch):
+    import base64
     import json
     import socket
+    from io import BytesIO
     from types import SimpleNamespace
 
     import httpx
+    from PIL import Image
     from test_image_generation import png
     from langchain_core.messages import AIMessage
 
@@ -56,7 +59,8 @@ async def test_browsing_can_choose_a_picture_but_only_save_observed_detail(tmp_p
     def respond(request):
         requests.append(request)
         if request.method == "GET":
-            return httpx.Response(200, content=png("navy"), headers={"content-type": "image/png"})
+            color = "navy" if request.url.path == "/2.png" else "red"
+            return httpx.Response(200, content=png(color), headers={"content-type": "image/png"})
         return httpx.Response(200, json={"status": "completed", "output": [
             {"type": "web_search_call", "status": "completed", "results": [
                 {"type": "image_result", "image_url": f"https://photos.example/{i}.png",
@@ -68,7 +72,16 @@ async def test_browsing_can_choose_a_picture_but_only_save_observed_detail(tmp_p
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("8.8.8.8", 443))])
     config = ScopedConfig(openai_search_api_key="test-only", exploration_daily_media=1)
     assert await browse(diary, config, now=now, allowed=lambda: True, room_allowed=lambda _: True)
-    assert [(r.method, r.url.path) for r in requests] == [("POST", "/v1/responses"), ("GET", "/2.png")]
+    assert (requests[0].method, requests[0].url.path) == ("POST", "/v1/responses")
+    assert sorted((r.method, r.url.path) for r in requests[1:]) in (
+        [("GET", "/2.png")], [("GET", "/1.png"), ("GET", "/2.png")],
+    )
+    chat.assert_awaited_once()
+    assert chat.await_args is not None
+    image = chat.await_args.args[0][-1].content[-1]["image_url"]["url"]
+    with Image.open(BytesIO(base64.b64decode(image.split(",")[1]))) as shown:
+        red, _, blue = shown.getpixel((0, 0))
+        assert blue > red
     assert json.loads(requests[0].content)["input"] == LINKED
     assert "reader-private" not in str(requests[0].content) + str(chat.await_args)
     assert "data:image/jpeg;base64," in str(chat.await_args)

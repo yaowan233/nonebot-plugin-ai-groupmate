@@ -169,6 +169,23 @@ def _clip(doc: Download, speech: bool) -> tuple[list[dict], str]:
     raise Unavailable("clip_unavailable")
 
 
+async def image_preview(url: str, fetch: Fetch, label: str) -> tuple[list[dict], str]:
+    doc = await fetch(url)
+    if not link(doc.url):
+        raise Unavailable("invalid_media")
+    return await asyncio.to_thread(_images, doc, label=label)
+
+
+async def observe_media(page: Page, blocks: list[dict], basis: str, perceive: Perceive,
+                        allowed: Callable[[], bool]) -> Page:
+    if not allowed():
+        raise Unavailable("disabled")
+    text = (await perceive(blocks)).strip()[:800]
+    if len(text) < 4 or text.startswith("UNKNOWN"):
+        raise Unavailable("no_observation")
+    return replace(page, text=text, basis=basis + "，模型辨识", media=[])
+
+
 async def inspect_media(page: Page, media: Media, fetch: Fetch, perceive: Perceive,
                         hub: str = "", allowed: Callable[[], bool] = lambda: True) -> Page:
     if media not in page.media or not allowed():
@@ -177,22 +194,15 @@ async def inspect_media(page: Page, media: Media, fetch: Fetch, perceive: Percei
         text, basis = await _captions(media, fetch, hub)
         if media.cid:
             basis = "第一分 P " + basis
+        return replace(page, text=text, basis=basis, media=[])
+    if media.cid:
+        blocks, basis = await _preview(media, fetch)
+    elif media.kind in ("图片", "检索图片"):
+        label = "检索图片" if media.kind == "检索图片" else "网页配图"
+        blocks, basis = await image_preview(media.url, fetch, label)
     else:
-        if media.cid:
-            blocks, basis = await _preview(media, fetch)
-        else:
-            doc = await fetch(media.url)
-            if not link(doc.url):
-                raise Unavailable("invalid_media")
-            if media.kind in ("图片", "检索图片"):
-                label = "检索图片" if media.kind == "检索图片" else "网页配图"
-                blocks, basis = await asyncio.to_thread(_images, doc, label=label)
-            else:
-                blocks, basis = await asyncio.to_thread(_clip, doc, media.kind == "语音片段")
-        if not allowed():
-            raise Unavailable("disabled")
-        text = (await perceive(blocks)).strip()[:800]
-        if len(text) < 4 or text.startswith("UNKNOWN"):
-            raise Unavailable("no_observation")
-        basis += "，模型辨识"
-    return replace(page, text=text, basis=basis, media=[])
+        doc = await fetch(media.url)
+        if not link(doc.url):
+            raise Unavailable("invalid_media")
+        blocks, basis = await asyncio.to_thread(_clip, doc, media.kind == "语音片段")
+    return await observe_media(page, blocks, basis, perceive, allowed)

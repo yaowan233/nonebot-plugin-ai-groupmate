@@ -367,7 +367,7 @@ _DIRECT_LABELS = {
 }
 _FIELD_HINTS = {
     "exploration_mode": "off 关闭。preview 只浏览和预演。share 还允许在适合的群开启话题。Bot 在与群友聊天时自己选题，回复确认送达后记下想看的细节。空闲时再浏览，没想看的内容就等新对话或订阅更新。模型和搜索可能计费。",
-    "exploration_daily_media": "每账号每天默认 2 次，每轮最多一次，失败也计入。0 关闭自主搜图和媒体查看。图片、抽帧或语音可能调用主模型，图片和抽帧可回退到视觉模型。",
+    "exploration_daily_media": "每账号每天默认 2 次，每轮最多查看一次，成功才计数。自主搜图下载失败可换同批候选，每轮最多尝试 5 张。0 关闭自主搜图和媒体查看。图片、抽帧或语音可能调用主模型，图片和抽帧可回退到视觉模型。",
     "exploration_max_sources": "1 到 48，默认 12。包括话题、网页和订阅源。调低后保留已有关注，超额时暂停新增。话题复查计入每日浏览轮数。",
     "exploration_profile": "只填写可公开的兴趣或偏好，可能用于联网搜索。不要填个人信息、密码或群聊原文。",
     "gatekeeper_provider": "默认使用 Flash 判断接话时机。配置独立密钥后使用 deepseek-flash，也可选择 Decisions 使用 gpt-6-luna。",

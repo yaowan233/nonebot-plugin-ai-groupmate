@@ -3,6 +3,7 @@
 import socket
 import asyncio
 import ipaddress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from urllib.parse import unquote
 from email.message import Message
@@ -10,6 +11,18 @@ from email.message import Message
 import httpx
 
 from .file_workspace import MAX_FILE_BYTES, FileTaskError, clean_filename
+
+
+@dataclass
+class ImageTransfer:
+    """Only set for a single search candidate. Never retain paths, headers or query strings."""
+
+    host: str = "-"
+    stage: str = "url"
+    status: int | None = None
+
+
+image_transfer: ContextVar[ImageTransfer | None] = ContextVar("image_transfer", default=None)
 
 
 @dataclass(frozen=True)
@@ -59,14 +72,25 @@ async def download_public_url(value: str) -> Download:
 
 async def _download(value: str) -> Download:
     url = public_url(value)
+    transfer = image_transfer.get()
     for _ in range(5):
-        ip = await _resolve_public_ip(url)
+        if transfer is not None:
+            transfer.host = url.raw_host.decode("ascii")
+            transfer.stage, transfer.status = "dns", None
+            ip = await asyncio.wait_for(_resolve_public_ip(url), 4)
+            transfer.stage = "connect"
+        else:
+            ip = await _resolve_public_ip(url)
         # Connect to the validated address, while preserving HTTP Host and TLS SNI.
         # Resolving once then connecting to the hostname would allow DNS rebinding.
         pinned = url.copy_with(host=ip)
         headers = {"Host": url.netloc.decode("ascii"), "User-Agent": "AIGroupmate/2 (+public-document-fetch)", "Accept-Encoding": "identity"}
-        async with httpx.AsyncClient(timeout=12, trust_env=False, follow_redirects=False) as client:
+        # A read timeout measures inactivity between chunks, not total transfer time.
+        timeout = httpx.Timeout(7, connect=4) if transfer is not None else 12
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False) as client:
             async with client.stream("GET", pinned, headers=headers, extensions={"sni_hostname": url.host}) as response:
+                if transfer is not None:
+                    transfer.stage, transfer.status = "headers", response.status_code
                 if response.is_redirect:
                     location = response.headers.get("location")
                     if not location:
@@ -81,6 +105,8 @@ async def _download(value: str) -> Download:
                 if length.isdigit() and int(length) > MAX_FILE_BYTES:
                     raise FileTaskError("file_too_large", "远程文件超过 10 MB 限制。")
                 body = bytearray()
+                if transfer is not None:
+                    transfer.stage = "body"
                 async for chunk in response.aiter_bytes(chunk_size=65536):
                     if len(body) + len(chunk) > MAX_FILE_BYTES:
                         raise FileTaskError("file_too_large", "远程文件超过 10 MB 限制。")
@@ -94,5 +120,7 @@ async def _download(value: str) -> Download:
                              "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx"}.get(content_type.split(";")[0].strip(), ".bin")
                 if "." not in name or (extension in {".pdf", ".xlsx", ".docx", ".csv"} and not name.lower().endswith(extension)):
                     name += extension
+                if transfer is not None:
+                    transfer.stage = "decode"
                 return Download(bytes(body), str(url), clean_filename(name), content_type)
     raise FileTaskError("too_many_redirects", "跳转次数过多，未下载文件。")

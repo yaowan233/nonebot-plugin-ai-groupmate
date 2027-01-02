@@ -13,9 +13,10 @@ from collections.abc import Callable, Sequence, Awaitable
 
 from pydantic import Field, BaseModel, ConfigDict
 
-from .reading import Page, Fetch, Media, link, site, alternate
-from .reading_media import Perceive, inspect_media
-from .subscriptions import Search, Source, digest, options, results, video_id, read_item, failure_code
+from .reading import Page, Fetch, link, site, alternate
+from .reading_media import Perceive, image_preview, inspect_media, observe_media
+from .subscriptions import Search, Source, Unavailable, digest, options, results, video_id, read_item, failure_code
+from .image_downloads import MAX_IMAGE_RESULTS, ranked_images
 
 T = TypeVar("T")
 Choose = Callable[[dict], Awaitable[dict]]
@@ -121,7 +122,7 @@ class Journal(BaseModel):
     until: int = 0
     day: int = 0
     sessions: int = 0
-    media_attempts: int = 0
+    media_attempts: int = 0  # Persisted field name. Only completed observations count.
     poll_after: dict[str, int] = Field(default_factory=dict)
     history: list[Visit] = Field(default_factory=list)
     notes: list[Note] = Field(default_factory=list)
@@ -398,6 +399,7 @@ class Decision(BaseModel):
     medium: Literal["web", "image"] = "web"
     look_for: str = Field(default="", max_length=100)
     item: int = 0
+    alternatives: list[int] = Field(default_factory=list, max_length=4)
     interest: str = Field(default="", max_length=40)
     detail: str = Field(default="", max_length=140)
     reaction: str = Field(default="", max_length=140)
@@ -410,13 +412,36 @@ class Decision(BaseModel):
 
 def _image_items(images: list[dict]) -> list[dict]:
     items = []
-    for image in images[:5]:
+    for image in images[:MAX_IMAGE_RESULTS]:
         url = link(image["url"])
         if url:
             items.append({"url": link(image.get("source_url", "")) or url,
                           "kind": "图片", "title": image.get("description", "")[:130],
                           "image_url": url})
     return items
+
+
+async def _pick_image(items: list[dict], decision: Decision, attempted: list[str],
+                      fetch: Fetch, allowed: Callable[[], bool]) -> tuple[str, str, list[dict], str]:
+    # Only this search's already filtered items are eligible. Never take a URL from a decision.
+    sources: dict[str, str] = {}
+    for index in [decision.item, *decision.alternatives, *range(1, len(items) + 1)]:
+        if 1 <= index <= len(items):
+            item = items[index - 1]
+            if (url := item.get("image_url")) and url not in attempted:
+                sources.setdefault(url, item["url"])
+
+    async def active() -> bool:
+        return allowed()
+
+    async def load(url: str) -> tuple[list[dict], str]:
+        return await image_preview(url, fetch, "检索图片")
+
+    ready = await ranked_images(list(sources), load, active=active, source="browse", attempts=attempted)
+    if not ready:
+        raise Unavailable("images_unavailable")
+    winner, (blocks, basis) = next(iter(ready.items()))
+    return winner, sources[winner], blocks, basis
 
 
 async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fetch: Fetch,
@@ -480,18 +505,20 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
         page: Page | None = None
         topic: Source | None = None
         image_query = ""
+        image_attempts: list[str] = []
         can_inspect = perceive is not None and book.media_attempts < daily_media
         for remaining in range(6, 0, -1):
             if not still_allowed():
                 return
             tried = True
+            can_search_images = can_inspect and search_images is not None and len(image_attempts) < MAX_IMAGE_RESULTS
             follows = options(page, items, topic, book.sources)
             observation = {
                 "now_utc": datetime.fromtimestamp(now, timezone.utc).isoformat(),
                 "remaining": remaining, "next_idea": book.next_idea,
                 "starting_points": [p._asdict() for p in points],
                 "has_read": read_focus,
-                "can_search_images": bool(search_images and can_inspect and searches < 2 and (points or read_focus or room_allowed is None)),
+                "can_search_images": bool(can_search_images and searches < 2 and (points or read_focus or room_allowed is None)),
                 "sources": [s.describe() for s in book.sources],
                 "slots": max(0, max_sources - len(book.sources)),
                 "follows": [s.describe() for s in follows], "searches_left": 2 - searches,
@@ -521,7 +548,7 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                 book.log(now, "rejected", "先读本轮订阅更新")
                 continue
             if action == "search" and searches < 2 and decision.queries:
-                if decision.medium == "image" and (not can_inspect or search_images is None):
+                if decision.medium == "image" and not can_search_images:
                     book.log(now, "rejected", "本轮无法继续搜图，可改读网页或休息")
                     continue
                 query = book.pick(decision.queries, hints, now, points)
@@ -556,16 +583,19 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                 page = None
                 try:
                     if image_url:
-                        if not can_inspect or perceive is None:
+                        if not can_search_images or perceive is None:
                             book.log(now, "rejected", "本轮已查看过媒体")
                             continue
+                        image_url, url, blocks, basis = await _pick_image(
+                            items, decision, image_attempts, fetch, still_allowed)
+                        # Only the selected image goes to vision. A failed inference
+                        # ends this round's attempt but does not consume a daily view.
                         can_inspect = False
-                        book.media_attempts += 1
-                        media = Media("检索图片", image_url)
-                        candidate = Page(url, f"图片 · {image_query}", "", media=[media], original=url != image_url)
-                        page = await asyncio.wait_for(inspect_media(candidate, media, fetch, perceive, rsshub, still_allowed), 45)
+                        candidate = Page(url, f"图片 · {image_query}", "", original=url != image_url)
+                        page = await asyncio.wait_for(observe_media(candidate, blocks, basis, perceive, still_allowed), 45)
                         if not still_allowed():
                             return
+                        book.media_attempts += 1
                         book.log(now, "inspect", page.basis, page.url)
                     elif item.get("excerpt") and not video_id(url):
                         page = Page(url, item["title"], item["excerpt"], basis=item["basis"],
@@ -573,6 +603,8 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                     else:
                         page = await read_item(url, fetch)
                 except Exception as error:
+                    if image_url:
+                        items = []
                     book.log(now, "read_failed", failure_code(error), url)
                     continue
                 book.log(now, action, page.title, page.url, guided=bool(points))
@@ -597,12 +629,12 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
             elif (action == "inspect" and page and can_inspect and perceive is not None
                   and 1 <= decision.item <= len(page.media)):
                 can_inspect = False
-                book.media_attempts += 1
                 try:
                     viewed = await asyncio.wait_for(
-                        inspect_media(page, page.media[decision.item - 1], fetch, perceive, rsshub, allowed), 45)
-                    if not allowed():
+                        inspect_media(page, page.media[decision.item - 1], fetch, perceive, rsshub, still_allowed), 45)
+                    if not still_allowed():
                         return
+                    book.media_attempts += 1
                     page = viewed
                     book.log(now, "inspect", page.basis, page.url)
                 except Exception as error:

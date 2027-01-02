@@ -239,17 +239,23 @@ async def test_judge_cannot_invent_negative_reaction_without_related_reply(diary
     assert not (await diary.read()).reviews[-1].feedback
 
 
-async def test_media_attempts_are_bounded_including_failure_and_do_not_require_paid_access(diary):
-    search = AsyncMock(side_effect=[[{"url": SITE}], [{"url": OTHER}]])
+async def test_media_failure_preserves_daily_budget_but_success_uses_it(diary):
+    from test_image_generation import png
+    from nonebot_plugin_ai_groupmate.agent.web_fetch import Download
+
+    third = "https://museum.example/item"
+    search = AsyncMock(side_effect=[[{"url": SITE}], [{"url": OTHER}], [{"url": third}]])
     html = '<img src="/a.png" alt="局部">'
-    fetch = AsyncMock(side_effect=[doc(html), TimeoutError(), doc(html, OTHER)])
-    vision = AsyncMock()
-    for hour in (0, 1):
+    picture = Download(png("red"), "https://archive.example/a.png", "a.png", "image/png")
+    fetch = AsyncMock(side_effect=[doc(html), TimeoutError(), doc(html, OTHER), picture, doc(html, third)])
+    vision = AsyncMock(return_value="红色的局部")
+    for hour in (0, 1, 2):
         views = await run(diary, hour, [find(f"主题{hour}"), READ, INSPECT, REST], search, fetch,
                           perceive=vision, daily_media=1)
-        assert bool(views[2]["page"]["media"]) == (hour == 0)
-    vision.assert_not_awaited()
-    assert fetch.await_count == 3
+        assert bool(views[2]["page"]["media"]) == (hour < 2)
+        assert (await diary.read()).media_attempts == min(hour, 1)
+    vision.assert_awaited_once()
+    assert fetch.await_count == 5
 
 
 async def test_public_preview_uses_chatgpt_plan_before_optional_vision_model(monkeypatch):
