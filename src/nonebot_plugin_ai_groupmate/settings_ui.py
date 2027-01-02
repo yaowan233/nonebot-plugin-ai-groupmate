@@ -347,7 +347,7 @@ _DIRECT_LABELS = {
     "google_web_detection_max_results": "每类最大结果数",
     "tavily_api_key": "Tavily API Key",
     "web_search_provider": "网页搜索服务（Tavily / DeepSeek / OpenAI）",
-    "openai_search_api_key": "OpenAI 网页搜索专用 API Key",
+    "openai_search_api_key": "OpenAI 网页与图片搜索 API Key",
     "openai_search_model": "OpenAI 搜索模型（需支持 Responses web_search）",
     "deepseek_search_api_key": "DeepSeek 搜索 API Key",
     "deepseek_tts_enabled": "启用 DeepSeek 语音合成",
@@ -367,7 +367,7 @@ _DIRECT_LABELS = {
 }
 _FIELD_HINTS = {
     "exploration_mode": "off 关闭。preview 只浏览和预演。share 还允许在适合的群开启话题。Bot 在与群友聊天时自己选题，回复确认送达后记下想看的细节。空闲时再浏览，没想看的内容就等新对话或订阅更新。模型和搜索可能计费。",
-    "exploration_daily_media": "每账号每天默认 2 次，每轮最多一次，失败也计入。0 关闭。图片、抽帧或语音可能调用主模型，图片和抽帧可回退到视觉模型。",
+    "exploration_daily_media": "每账号每天默认 2 次，每轮最多一次，失败也计入。0 关闭自主搜图和媒体查看。图片、抽帧或语音可能调用主模型，图片和抽帧可回退到视觉模型。",
     "exploration_max_sources": "1 到 48，默认 12。包括话题、网页和订阅源。调低后保留已有关注，超额时暂停新增。话题复查计入每日浏览轮数。",
     "exploration_profile": "只填写可公开的兴趣或偏好，可能用于联网搜索。不要填个人信息、密码或群聊原文。",
     "gatekeeper_provider": "默认使用 Flash 判断接话时机。配置独立密钥后使用 deepseek-flash，也可选择 Decisions 使用 gpt-6-luna。",
@@ -376,9 +376,9 @@ _FIELD_HINTS = {
     "decisions_api_key": "留空时复用 OpenAI 官方主模型密钥；主聊天使用其他供应商时需单独配置。",
     "chat_reasoning_effort": "用于 OpenAI 兼容接口，留空保持供应商默认（DeepSeek 默认 low）；须选择当前模型支持的档位。",
     "chat_max_tokens": "主模型输出 Token 上限，留空使用供应商默认（DeepSeek 默认 8192）；推理是否计入由供应商决定。",
-    "google_web_detection_enabled": (
-        "开启后也只会在用户明确说“以图搜图、找原图、找图源、查图片出处”等请求中向 Agent 暴露工具。"
-    ),
+    "openai_search_api_key": "配置后搜图优先用 GPT，独立于网页搜索服务选择。找相似图时会把指定的参考图发给 OpenAI。自主浏览只用公开检索词。",
+    "tavily_api_key": "也可作为搜图备用。GPT 搜图不可用或没有可用结果时，Tavily 只接收关键词。",
+    "google_web_detection_enabled": "用于查原图和出处。已配置 SerpApi 时优先使用 Google Lens。相似图由 GPT 搜索。",
     "google_web_detection_credentials_path": (
         "留空时先复用 Vertex 服务账号路径，再使用 Application Default Credentials。"
     ),

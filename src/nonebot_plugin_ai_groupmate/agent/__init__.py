@@ -1768,7 +1768,7 @@ async def create_chat_graph(
             agent_skills.append(IMAGEGEN_SKILL)
     if ordinary_tool_turn:
         agent_skills.append(AgentSkill(
-            name="web_image_tools", description="在网上搜索并预览指定主题的图片，可用于绘图参考或按需发送。",
+            name="web_image_tools", description="按文字找图或用参考图找相似图片，预览比较后再挑选、用于绘图或发送。查原图出处用 reverse_image_search。",
             prompt=WEB_IMAGE_TOOLS_PROMPT,
         ))
     execution_enabled = plugin_config.agent_file_tools_enabled and plugin_config.agent_execution_backend != "disabled"
@@ -1865,6 +1865,12 @@ async def create_chat_graph(
         create_web_image_tools(
             db_session, session_id, request_id,
             tavily_api_key=plugin_config.tavily_api_key,
+            openai_api_key=plugin_config.openai_search_api_key,
+            openai_model=plugin_config.openai_search_model,
+            pic_dir=None if proactive_observation else pic_dir,
+            platform=resolved_platform,
+            is_private=is_private,
+            max_result_chars=plugin_config.agent_tool_result_max_chars,
             bot_name=plugin_config.bot_name,
             send_target=send_target,
             supports_images=_chat_supports_images(chat_config),

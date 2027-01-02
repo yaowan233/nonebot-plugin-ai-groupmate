@@ -20,6 +20,85 @@ async def saved(diary, now, *, group="room-hobby", subject="天文摄影", aspec
     return item
 
 
+async def test_browsing_can_choose_a_picture_but_only_save_observed_detail(tmp_path, monkeypatch):
+    import json
+    import socket
+    from types import SimpleNamespace
+
+    import httpx
+    from test_image_generation import png
+    from langchain_core.messages import AIMessage
+
+    from nonebot_plugin_ai_groupmate import agent
+    from nonebot_plugin_ai_groupmate.config import ScopedConfig
+    from nonebot_plugin_ai_groupmate.agent.roaming import browse
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary
+
+    now = int(time.time())
+    diary = Diary(tmp_path, "reader-private")
+    await saved(diary, now)
+    caption = "搜索摘要里的流星雨"
+    observed = "星轨在山腰断开"
+    entries = [
+        {"action": "search", "medium": "image", "queries": [OTHER]},
+        {"action": "search", "medium": "image", "queries": [LINKED]},
+        {"action": "read", "item": 2},
+        {"action": "save", "interest": "星轨", "detail": caption, "reaction": "这只是搜索描述"},
+        {"action": "save", "interest": "星轨", "detail": observed, "reaction": "我喜欢这个留白", "taste": "like"},
+        REST,
+    ]
+    chat = AsyncMock(return_value=AIMessage(content=observed))
+    planner = AsyncMock(side_effect=[AIMessage(content=json.dumps(entry)) for entry in entries])
+    monkeypatch.setattr(agent, "get_flash_model", lambda: SimpleNamespace(ainvoke=planner))
+    monkeypatch.setattr(agent, "get_chat_model", lambda: SimpleNamespace(ainvoke=chat))
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, content=png("navy"), headers={"content-type": "image/png"})
+        return httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "web_search_call", "status": "completed", "results": [
+                {"type": "image_result", "image_url": f"https://photos.example/{i}.png",
+                 "source_website_url": f"https://gallery.example/page/{i}", "caption": caption} for i in (1, 2)
+            ]}]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("8.8.8.8", 443))])
+    config = ScopedConfig(openai_search_api_key="test-only", exploration_daily_media=1)
+    assert await browse(diary, config, now=now, allowed=lambda: True, room_allowed=lambda _: True)
+    assert [(r.method, r.url.path) for r in requests] == [("POST", "/v1/responses"), ("GET", "/2.png")]
+    assert json.loads(requests[0].content)["input"] == LINKED
+    assert "reader-private" not in str(requests[0].content) + str(chat.await_args)
+    assert "data:image/jpeg;base64," in str(chat.await_args)
+    report = await diary.read()
+    assert report.media_attempts == 1 and len(report.notes) == 1
+    note = report.notes[0]
+    assert note.detail == observed and note.url == "https://gallery.example/page/2"
+    assert "图片" in note.basis and "模型辨识" in note.basis and caption not in note.model_dump_json()
+    assert not note.share and note.taste == "like"
+
+
+async def test_no_media_budget_disables_autonomous_image_queries_but_leaves_web_available(tmp_path):
+    from nonebot_plugin_ai_groupmate.agent.curiosity import Diary, explore
+
+    now = int(time.time())
+    diary = Diary(tmp_path, "reader-plain")
+    await saved(diary, now)
+    choices = AsyncMock(side_effect=[
+        {"action": "search", "medium": "image", "queries": [LINKED]},
+        {"action": "search", "queries": [LINKED]}, REST,
+    ])
+    images, web = AsyncMock(), AsyncMock(return_value=[])
+    await explore(diary, now=now, choose=choices, search=web, search_images=images,
+                  fetch=AsyncMock(), perceive=AsyncMock(), daily_media=0, room_allowed=lambda _: True)
+    assert not choices.await_args_list[0].args[0]["can_search_images"]
+    images.assert_not_awaited()
+    web.assert_awaited_once_with(LINKED)
+    assert (await diary.read()).media_attempts == 0
+
+
 async def test_real_browse_starts_from_one_conversation_then_can_branch(tmp_path, monkeypatch):
     from nonebot_plugin_ai_groupmate.agent import roaming
     from nonebot_plugin_ai_groupmate.config import ScopedConfig

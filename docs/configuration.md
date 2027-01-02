@@ -113,7 +113,15 @@ AI_GROUPMATE__OPENAI_SEARCH_MODEL=gpt-6.3-astra
 AI_GROUPMATE__OPENAI_SEARCH_API_KEY=替换为有该模型权限的OpenAI密钥
 ```
 
-网页搜索使用单独的 API 密钥，会产生 API 费用。Sound 和 ChatGPT 登录状态不用于搜索。已有实例显式指定的服务继续生效。若此前只填了 Tavily 密钥，升级后要继续用它，请明确设置 `web_search_provider=tavily`。也可选择 `deepseek` 并配置 `deepseek_search_api_key`。图片检索仍使用各自的服务。
+网页搜索使用单独的 API 密钥，会产生 API 费用。Sound 和 ChatGPT 登录状态不用于搜索。已有实例显式指定的服务继续生效。若此前只填了 Tavily 密钥，升级后要继续用它，请明确设置 `web_search_provider=tavily`。也可选择 `deepseek` 并配置 `deepseek_search_api_key`。
+
+**找现成图片**　图片检索独立于 `web_search_provider`。配置了 `openai_search_api_key` 就优先使用同一搜索模型的 [图片结果](https://developers.openai.com/api/docs/guides/tools-web-search#image-search-results)。另配 `tavily_api_key` 可在 GPT 未配置、服务不可用或没有可用图片时按关键词继续查找。
+
+| 想做的事 | Bot 怎么找 |
+| --- | --- |
+| 描述一张想看的图 | 一次最多取 5 个候选，每次预览 1～2 张。画面不合适时可以换图或改词。 |
+| 拿指定图片找风格、主体或构图相近的图 | 将本会话选中的单张参考图和公开检索词传给 OpenAI。可指定当前消息、引用或历史消息里的第几张。Tavily 只收到关键词。 |
+| 找原图、画师或出处 | 优先使用配置好的 SerpApi Google Lens，未配置时可使用 Google Web Detection。再按需查网页核实。候选图所在页面和相似画面都不能证明首发出处。 |
 
 **自主浏览与分享**　默认关闭。配置中心 → 基础行为可热切换。使用已配置的 Flash 判断模型和网页搜索服务，可能产生额外费用。首次可用以下配置只观察结果。
 
@@ -137,6 +145,8 @@ AI_GROUPMATE__EXPLORATION_DAILY_SHARES=2
 浏览需开启 `initiative_enabled`。评估和开场还需要 `proactive_observation_enabled`、本群结构化消息及正数回复概率。管理员登录配置中心后，点击「浏览手记」查看活动。旧版定时研究和作品推送保持移除，旧项目和公开笔记无需迁移。详见[自主行为说明](./agent-autonomy-plan.md)。
 
 `preview` 和 `share` 都允许主模型在与群友聊天时记下自己想看的东西。回复确认送达后才保存，选题复用本轮聊天调用。后台不再按时回看群聊找题，只接收核对过的公开对象和具体侧面。没有待看兴趣或订阅更新时等待。可在「浏览手记 → 聊天时想看的东西」查看待看条目。将某群回复概率设为 0，暂停该群的兴趣记录和取用。
+
+自主搜图只用公开关键词，不取群聊里的参考图。搜图与网页搜索共用每轮两次的预算。选中图片后才消耗一次媒体查看额度。手记会区分检索图片、网页配图和网页正文。设为 `exploration_daily_media=0` 会一起关闭自主搜图和媒体查看。
 
 查看配图、视频抽帧或语音片段会把选中的素材发送给配置的主模型，图片和抽帧还可使用备用视觉模型。预演模式也可能产生费用。字幕无需额外的多模态模型。普通网页视频和语音需要运行环境提供 `ffmpeg` 和相应的模型能力。缺少时仍可读文字、字幕、配图和公开预览帧。
 

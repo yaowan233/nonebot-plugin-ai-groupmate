@@ -625,6 +625,39 @@ async def test_search_quota_does_not_disable_another_provider(exhausted):
 
 
 @pytest.mark.asyncio
+async def test_gpt_web_quota_still_allows_keyword_image_fallback(monkeypatch):
+    import json
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from nonebot_plugin_ai_groupmate.agent import graph, image_search_tools
+    from nonebot_plugin_ai_groupmate.agent.tool_results import tool_failure
+
+    @tool("search_web")
+    async def web(query: str) -> str:
+        """Search public pages."""
+        return tool_failure("quota_exhausted", "额度不足", data={"provider": "openai"})
+
+    web.metadata = {"search_provider": "openai"}
+    backup = AsyncMock()
+    backup.ainvoke.return_value = {"images": ["https://gallery.example.org/image.jpg"]}
+    monkeypatch.setattr(image_search_tools, "TavilySearch", lambda **_: backup)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: pytest.fail("retried exhausted OpenAI"))
+    images, *_ = image_search_tools.create_web_image_tools(
+        None, "group-1", None, bot_name="bot", openai_api_key="primary", tavily_api_key="backup",
+    )
+    tools = [web, images]
+    state = _state(AIMessage(content="", tool_calls=[
+        {"name": "search_web", "args": {"query": "photos"}, "id": "first"},
+        {"name": "search_web_images", "args": {"query": "seascape"}, "id": "image"},
+    ]))
+    result = await graph._make_tool_node({item.name: item for item in tools}, tools, {}, graph.AgentRunLimits())(state)
+    reply = json.loads(result["messages"][-1].content)
+    assert reply["ok"] and reply["data"]["provider"] == "tavily"
+    backup.ainvoke.assert_awaited_once_with({"query": "seascape"})
+
+
+@pytest.mark.asyncio
 async def test_agent_binds_provider_tools_without_registering_them_locally():
     from nonebot_plugin_ai_groupmate.agent.graph import (
         AgentRunLimits,

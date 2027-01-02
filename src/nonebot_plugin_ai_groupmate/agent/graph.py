@@ -743,7 +743,10 @@ def _web_search_quota_failures(messages: Sequence[BaseMessage]) -> dict[str, str
 def _search_tool_quota_failure(tool: BaseTool | None, failures: dict[str, str]) -> str | None:
     if tool is None or tool.name not in WEB_SEARCH_TOOL_NAMES:
         return None
-    provider = (tool.metadata or {}).get("search_provider", "tavily")
+    metadata = tool.metadata or {}
+    provider = metadata.get("search_provider", "tavily")
+    if metadata.get("search_fallback") and metadata["search_fallback"] not in failures:
+        return None
     return failures.get(provider)
 
 
@@ -1663,8 +1666,11 @@ def _make_tool_node(
                             if _tool_accepts_runtime(tool)
                             else args
                         )
+                        # A search with multiple providers may still have a working fallback.
+                        config = (RunnableConfig(configurable={"exhausted_search_providers": list(quota_failures)})
+                                  if quota_failures and name == "search_web_images" else None)
                         result = await asyncio.wait_for(
-                            tool.ainvoke(tool_input, runtime=runtime),
+                            tool.ainvoke(tool_input, config=config, runtime=runtime),
                             timeout=(
                                 min(605.0, max(limits.tool_timeout_seconds, float((getattr(tool, "metadata", None) or {}).get("image_generation_timeout_seconds", limits.tool_timeout_seconds))))
                                 if name == "generate_image" else max(150, limits.tool_timeout_seconds)

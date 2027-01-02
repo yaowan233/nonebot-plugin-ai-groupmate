@@ -222,6 +222,7 @@ async def test_preview_fallback_requires_explicit_unverified_send(monkeypatch, f
 @pytest.mark.asyncio
 async def test_preview_download_validates_images_limits_and_redirects(monkeypatch):
     import io
+    import socket
 
     import httpx
     from PIL import Image
@@ -240,8 +241,8 @@ async def test_preview_download_validates_images_limits_and_redirects(monkeypatc
         return httpx.Response(200, content=payload)
 
     real_client = httpx.AsyncClient
-    monkeypatch.setattr(module.httpx, "AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs))
-    monkeypatch.setattr(module.socket, "getaddrinfo", lambda host, port: [(2, 1, 6, "", ("127.0.0.1" if host == "127.0.0.1" else "8.8.8.8", port))])
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs))
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("127.0.0.1" if host == "127.0.0.1" else "8.8.8.8", port))])
     assert (await module._download_preview("https://example.com/image")).startswith("data:image/")
     with pytest.raises(ValueError, match="non_public"):
         await module._download_preview("https://example.com/redirect")

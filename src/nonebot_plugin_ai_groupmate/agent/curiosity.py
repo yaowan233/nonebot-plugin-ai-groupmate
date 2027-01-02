@@ -13,12 +13,13 @@ from collections.abc import Callable, Sequence, Awaitable
 
 from pydantic import Field, BaseModel, ConfigDict
 
-from .reading import Page, Fetch, site, alternate
+from .reading import Page, Fetch, Media, link, site, alternate
 from .reading_media import Perceive, inspect_media
 from .subscriptions import Search, Source, digest, options, results, video_id, read_item, failure_code
 
 T = TypeVar("T")
 Choose = Callable[[dict], Awaitable[dict]]
+ImageSearch = Callable[[str, Callable[[], bool]], Awaitable[list[dict]]]
 Taste = Literal["like", "mixed", "dislike", "curious"]
 
 
@@ -290,7 +291,7 @@ class Journal(BaseModel):
         def signature(q: str) -> tuple[str, ...]:
             return tuple(sorted(unicodedata.normalize("NFKC", q).casefold().split()))
 
-        recent = {signature(v.label) for v in self.history if v.action == "search" and now - v.at < 86400}
+        recent = {signature(v.label) for v in self.history if v.action in ("search", "image_search") and now - v.at < 86400}
         options = [q.strip() for q in queries if 2 <= len(q.strip()) <= 100 and signature(q) not in recent
                    and not re.search(r"@|://|www\.|\[CQ:|\d{8,}|[\x00-\x1f]|(?:token|password|key)\s*=",
                                      unicodedata.normalize("NFKC", q), re.I)]
@@ -394,6 +395,7 @@ class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     action: Literal["search", "read", "original", "inspect", "revisit", "follow", "unfollow", "reschedule", "save", "private", "rest"]
     queries: list[str] = Field(default_factory=list, max_length=4)
+    medium: Literal["web", "image"] = "web"
     look_for: str = Field(default="", max_length=100)
     item: int = 0
     interest: str = Field(default="", max_length=40)
@@ -406,7 +408,19 @@ class Decision(BaseModel):
     next_idea: str = Field(default="", max_length=140)
 
 
+def _image_items(images: list[dict]) -> list[dict]:
+    items = []
+    for image in images[:5]:
+        url = link(image["url"])
+        if url:
+            items.append({"url": link(image.get("source_url", "")) or url,
+                          "kind": "图片", "title": image.get("description", "")[:130],
+                          "image_url": url})
+    return items
+
+
 async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fetch: Fetch,
+                  search_images: ImageSearch | None = None,
                   hints: Sequence[str] = (), rsshub: str = "", max_sources: int = 12,
                   room_allowed: Callable[[str], bool] | None = None,
                   perceive: Perceive | None = None, daily_media: int = 2,
@@ -465,6 +479,7 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
 
         page: Page | None = None
         topic: Source | None = None
+        image_query = ""
         can_inspect = perceive is not None and book.media_attempts < daily_media
         for remaining in range(6, 0, -1):
             if not still_allowed():
@@ -476,6 +491,7 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                 "remaining": remaining, "next_idea": book.next_idea,
                 "starting_points": [p._asdict() for p in points],
                 "has_read": read_focus,
+                "can_search_images": bool(search_images and can_inspect and searches < 2 and (points or read_focus or room_allowed is None)),
                 "sources": [s.describe() for s in book.sources],
                 "slots": max(0, max_sources - len(book.sources)),
                 "follows": [s.describe() for s in follows], "searches_left": 2 - searches,
@@ -484,7 +500,7 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                 "impressions": book.impressions(now), "leads": book.leads(now),
                 "notes": [n.model_dump() for n in book.notes[-6:]],
                 "recent": [v.model_dump() for v in book.history[-8:]],
-                "items": [{k: v for k, v in row.items() if k not in ("excerpt", "source")} for row in items],
+                "items": [{k: v for k, v in row.items() if k not in ("excerpt", "source", "image_url")} for row in items],
                 "page": {**vars(page), "media": [{"kind": m.kind, "label": m.label}
                                                  for m in page.media if can_inspect]} if page else None,
             }
@@ -505,22 +521,31 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                 book.log(now, "rejected", "先读本轮订阅更新")
                 continue
             if action == "search" and searches < 2 and decision.queries:
+                if decision.medium == "image" and (not can_inspect or search_images is None):
+                    book.log(now, "rejected", "本轮无法继续搜图，可改读网页或休息")
+                    continue
                 query = book.pick(decision.queries, hints, now, points)
                 if not query:
                     book.log(now, "rejected", "请换个与起点相关的新检索词" if points else "duplicate or invalid query")
                     continue
                 searches += 1
-                found = results(await search(query))
+                image_query = query if decision.medium == "image" else ""
+                if image_query and search_images is not None:
+                    found = _image_items(await search_images(query, still_allowed))
+                    topic = None
+                else:
+                    found = results(await search(query))
+                    topic = Source(kind="topic", query=query, minutes=1440, seen=[digest(i["url"]) for i in found])
                 seen = book.recent_videos(now)
                 items = book.available([r for r in found if video_id(r["url"]) not in seen], now)
-                topic = Source(kind="topic", query=query, minutes=1440, seen=[digest(i["url"]) for i in found])
-                book.log(now, action, query, guided=bool(points), look_for=decision.look_for)
+                book.log(now, "image_search" if image_query else action, query, guided=bool(points), look_for=decision.look_for)
                 page = None
             elif ((action == "read" and 1 <= decision.item <= len(items))
                   or (action == "revisit" and 1 <= decision.item <= len(observation["notes"]))):
                 selected = items if action == "read" else observation["notes"]
                 item = selected[decision.item - 1]
-                from_search = action == "read" and topic is not None
+                image_url = item.get("image_url") if action == "read" and image_query else None
+                from_search = action == "read" and (topic is not None or bool(image_url))
                 if points and not from_search and not any(point.fits(item.get("title", "")) for point in points):
                     book.log(now, "rejected", "请从本轮起点出发，或先休息")
                     continue
@@ -530,7 +555,19 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                     continue
                 page = None
                 try:
-                    if item.get("excerpt") and not video_id(url):
+                    if image_url:
+                        if not can_inspect or perceive is None:
+                            book.log(now, "rejected", "本轮已查看过媒体")
+                            continue
+                        can_inspect = False
+                        book.media_attempts += 1
+                        media = Media("检索图片", image_url)
+                        candidate = Page(url, f"图片 · {image_query}", "", media=[media], original=url != image_url)
+                        page = await asyncio.wait_for(inspect_media(candidate, media, fetch, perceive, rsshub, still_allowed), 45)
+                        if not still_allowed():
+                            return
+                        book.log(now, "inspect", page.basis, page.url)
+                    elif item.get("excerpt") and not video_id(url):
                         page = Page(url, item["title"], item["excerpt"], basis=item["basis"],
                                     original=item["basis"] == "订阅正文")
                     else:
@@ -548,6 +585,7 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
                 if bid := video_id(page.url):
                     book.inbox = [r for r in book.inbox if video_id(r["url"]) != bid]
                 items = book.available([{"url": url} for url in dict.fromkeys(page.authors + page.links)], now)
+                image_query = ""
             elif action == "original" and page and page.original:
                 page.original = False
                 try:
@@ -620,7 +658,7 @@ async def explore(diary: Diary, *, now: int, choose: Choose, search: Search, fet
             state.next_idea = book.next_idea
             if room_allowed is not None:
                 if interest and tried:
-                    retry = not read_focus and any(v.at == now and v.action in {"search", "read_failed", "deferred", "rejected", "paused"} for v in book.history)
+                    retry = not read_focus and any(v.at == now and v.action in {"search", "image_search", "read_failed", "deferred", "rejected", "paused"} for v in book.history)
                     state.finish_interest(interest, now, follow_up=follow_up, after=book.wake, retry=retry)
                 if any(i.after <= now and i != interest and room_allowed(i.room) for i in state.interests):
                     state.wake = min(state.wake, now + 1800)

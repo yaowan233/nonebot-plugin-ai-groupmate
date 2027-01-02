@@ -8,7 +8,7 @@ from .agent.curiosity import Journal
 from .agent.subscriptions import NAMES
 
 ACTIONS = {
-    "search": "搜索", "read": "阅读", "save": "收藏", "follow": "关注", "unfollow": "取消关注",
+    "search": "搜索", "image_search": "搜图", "read": "阅读", "save": "收藏", "follow": "关注", "unfollow": "取消关注",
     "revisit": "重读", "private": "收回分享意愿", "read_failed": "网页读取失败",
     "reschedule": "调整间隔（分钟）", "deferred": "留到下次", "inspect": "查看媒体", "media_failed": "媒体不可用",
     "original": "查看原文", "original_failed": "原文不可用",

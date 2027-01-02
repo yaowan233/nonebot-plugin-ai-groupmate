@@ -105,12 +105,12 @@ def _image(im: Image.Image) -> dict:
     return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + jpeg}}
 
 
-def _images(doc: Download, sheet: dict | None = None) -> tuple[list[dict], str]:
+def _images(doc: Download, sheet: dict | None = None, *, label: str = "网页配图") -> tuple[list[dict], str]:
     with Image.open(BytesIO(doc.data), formats=("JPEG", "PNG", "WEBP", "GIF")) as im:
         if im.width * im.height > 20_000_000:
             raise Unavailable("image_too_large")
         if not sheet:
-            return [_image(im)], "网页配图，第一帧"
+            return [_image(im)], f"{label}，第一帧"
         cols, rows, w, h = (sheet[k] for k in ("img_x_len", "img_y_len", "img_x_size", "img_y_size"))
         if (not all(type(n) is int and 0 < n <= 4096 for n in (cols, rows, w, h))
                 or im.size != (cols * w, rows * h) or cols * rows > 400):
@@ -184,8 +184,9 @@ async def inspect_media(page: Page, media: Media, fetch: Fetch, perceive: Percei
             doc = await fetch(media.url)
             if not link(doc.url):
                 raise Unavailable("invalid_media")
-            if media.kind == "图片":
-                blocks, basis = await asyncio.to_thread(_images, doc)
+            if media.kind in ("图片", "检索图片"):
+                label = "检索图片" if media.kind == "检索图片" else "网页配图"
+                blocks, basis = await asyncio.to_thread(_images, doc, label=label)
             else:
                 blocks, basis = await asyncio.to_thread(_clip, doc, media.kind == "语音片段")
         if not allowed():
